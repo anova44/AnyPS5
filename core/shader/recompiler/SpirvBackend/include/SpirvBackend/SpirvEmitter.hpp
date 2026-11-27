@@ -56,6 +56,7 @@ struct SpirvTargetOptions {
     bool spannedUnreachableStays = false;
     bool spannedUnreachableVerify = false;
     bool bindlessImages = false;
+    bool twoLaneSpanReadInline = false;
 };
 
 struct SpirvEmitInfo {
