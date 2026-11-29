@@ -2564,7 +2564,13 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     const bool freed = retireFreesAtOnce(true);
     const auto pinned = pinnedTotal(state);
     const auto retired = pinned - budgetedLive(state);
-    const auto allowance = !freed && importRetireCredit.load(std::memory_order_relaxed) ? budget / 4 : 0;
+    static const std::uint64_t largeImportBytes = [] {
+        const char* value = std::getenv("APS5_LOCAL_LARGE_IMPORT_EVICT_MIB");
+        return value != nullptr ? std::strtoull(value, nullptr, 10) << 20u : std::uint64_t{0};
+    }();
+    const bool largeEvicts = !freed && evict && requester != ImportRequester::Label && largeImportBytes != 0 && bytes >= largeImportBytes && retired <= budget / 4;
+    const auto creditAllowance = !freed && importRetireCredit.load(std::memory_order_relaxed) ? budget / 4 : 0;
+    const auto allowance = largeEvicts ? std::max<std::uint64_t>(creditAllowance, retired + replaced + bytes) : creditAllowance;
     const bool immediate = freed || (allowance != 0 && retired + replaced <= allowance);
     const auto reserved = state.heapOwedBytes != 0 && requester != ImportRequester::Build && (base + bytes <= state.heapOwedBase || base >= state.heapOwedBase + state.heapOwedBytes) ? state.heapOwedBytes : 0;
     const auto live = pinned - (immediate ? replaced : 0) + reserved;
