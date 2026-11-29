@@ -783,25 +783,28 @@ struct PageStates {
     std::once_flag once;
     std::atomic<bool> ready{false};
     PageSpan arena;
+    PageSpan mapper;
     PageSpan image;
 
     void initialize();
 
     PageSpan* spanOf(std::uintptr_t address) {
         if (arena.covers(address)) return &arena;
+        if (mapper.covers(address)) return &mapper;
         if (image.covers(address)) return &image;
         return nullptr;
     }
 
     void forget(std::uintptr_t address, std::size_t bytes) {
         arena.forget(address, bytes);
+        mapper.forget(address, bytes);
         image.forget(address, bytes);
     }
 
     std::atomic<std::uint64_t> accessSerial{0};
 
     void record(std::uintptr_t base, std::uintptr_t regionEnd, bool readable, bool writable, std::uint64_t generation, std::uint64_t access) {
-        for (PageSpan* span : {&arena, &image}) {
+        for (PageSpan* span : {&arena, &mapper, &image}) {
             if (span->size == 0 || regionEnd <= span->base || base >= span->base + span->size) continue;
             const std::uint8_t value = readable ? static_cast<std::uint8_t>(PageReadable | (writable ? PageWritable : 0u)) : PageInaccessible;
             const auto first = std::max(base, span->base);
@@ -812,7 +815,7 @@ struct PageStates {
     }
 
     void forgetInaccessible(std::uintptr_t address, std::size_t bytes) {
-        for (PageSpan* span : {&arena, &image}) {
+        for (PageSpan* span : {&arena, &mapper, &image}) {
             if (span->size == 0 || bytes == 0 || address >= span->base + span->size || address + bytes <= span->base) continue;
             const auto last = std::min(address + bytes, span->base + span->size);
             for (auto at = std::max(address, span->base) & ~static_cast<std::uintptr_t>(PageBytes - 1); at < last; at += PageBytes) {
@@ -888,9 +891,15 @@ void PageStates::initialize() {
     if (ready.load(std::memory_order_acquire)) return;
     std::call_once(once, [&] {
         GuestArena::GuestArenaRange_nid_postfix(&arena.base, &arena.size);
-        const bool arenaCached = arena.allocate();
+        bool arenaCached = arena.allocate();
         bool imageCached = false;
 #ifdef _WIN32
+        if (std::getenv("APS5_NO_MAPPER_PAGE_CACHE") == nullptr) {
+            int mapperError = 0;
+            GuestArena::GuestArenaMapperWindow_nid_no_patch(&mapper.base, &mapper.size, &mapperError);
+            if (mapper.base == 0) mapper.size = 0;
+            arenaCached = mapper.allocate() || arenaCached;
+        }
         // The image extent is the run of regions sharing the module's allocation base, as the registry
         // walks it when it registers the main image.
         static const bool noImageCache = std::getenv("APS5_NO_IMAGE_PAGE_CACHE") != nullptr;
@@ -1422,6 +1431,44 @@ struct WriteTracker {
     std::uintptr_t base = 0;
     std::size_t size = 0;
     WriteWatchCoverage coverage;
+    std::uintptr_t mapperBase = 0;
+    std::size_t mapperSize = 0;
+    WriteWatchCoverage mapperCoverage;
+
+    static bool inside(std::uint64_t address, std::uint64_t bytes, std::uint64_t windowBase, std::uint64_t windowSize) {
+        return windowSize != 0 && bytes <= windowSize && address >= windowBase && address - windowBase <= windowSize - bytes;
+    }
+
+    const WriteWatchCoverage* coverageOf(std::uint64_t address, std::uint64_t bytes) const {
+        if (inside(address, bytes, base, size)) return &coverage;
+        if (inside(address, bytes, mapperBase, mapperSize)) return &mapperCoverage;
+        return nullptr;
+    }
+
+    WriteWatchCoverage* coverageOf(std::uint64_t address, std::uint64_t bytes) {
+        return const_cast<WriteWatchCoverage*>(std::as_const(*this).coverageOf(address, bytes));
+    }
+
+    struct WindowPart {
+        std::uint64_t first = 0;
+        std::uint64_t stop = 0;
+        std::uint64_t windowEnd = 0;
+        WriteWatchCoverage* coverage = nullptr;
+    };
+
+    std::size_t windowParts(std::uint64_t address, std::uint64_t end, std::array<WindowPart, 2>& parts) {
+        std::size_t count = 0;
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 2> windows{{{base, size}, {mapperBase, mapperSize}}};
+        for (std::size_t index = 0; index < windows.size(); ++index) {
+            const auto [windowBase, windowSize] = windows[index];
+            if (windowSize == 0) continue;
+            const auto first = std::max<std::uint64_t>(address, windowBase);
+            const auto stop = std::min<std::uint64_t>(end, windowBase + windowSize);
+            if (first >= stop) continue;
+            parts[count++] = {first, stop, windowBase + windowSize, index == 0 ? &coverage : &mapperCoverage};
+        }
+        return count;
+    }
 #else
     static constexpr std::size_t LeafCount = std::size_t{1} << 15;
 #endif
@@ -1481,8 +1528,22 @@ struct WriteTracker {
         GuestArena::GuestArenaRange_nid_postfix(&base, &size);
         watched = size != 0 && GuestArena::GuestArenaWriteWatched_nid_postfix();
         if (!watched) return;
-        leaves.resize((size / WriteBlockBytes + LeafBlocks) / LeafBlocks);
-        coverage.Initialize(base, size, std::getenv("APS5_NO_COVERAGE_SUMMARY") == nullptr);
+        const bool summarize = std::getenv("APS5_NO_COVERAGE_SUMMARY") == nullptr;
+        std::uint64_t limit = base + size;
+        if (std::getenv("APS5_NO_MAPPER_WRITE_WATCH") == nullptr) {
+            int mapperError = 0;
+            GuestArena::GuestArenaMapperWindow_nid_no_patch(&mapperBase, &mapperSize, &mapperError);
+            if (mapperBase == 0 || mapperSize == 0 || mapperBase % WriteBlockBytes != 0 || mapperSize % WriteBlockBytes != 0 || mapperBase < base + size) {
+                mapperBase = 0;
+                mapperSize = 0;
+            }
+            if (mapperSize != 0) {
+                mapperCoverage.Initialize(mapperBase, mapperSize, summarize);
+                limit = mapperBase + mapperSize;
+            }
+        }
+        leaves.resize((limit / WriteBlockBytes + LeafBlocks) / LeafBlocks);
+        coverage.Initialize(base, size, summarize);
         pages.resize(1u << 16);
         GuestArena::GuestArenaSetPrivateMappingObserver_nid_postfix(&watchPrivateMapping);
 #else
@@ -1497,7 +1558,7 @@ struct WriteTracker {
 
     bool inObservationRange(std::uint64_t first, std::uint64_t stop) const {
 #ifdef _WIN32
-        return first >= base && stop <= base + size;
+        return stop >= first && (inside(first, stop - first, base, size) || inside(first, stop - first, mapperBase, mapperSize));
 #else
         return stop <= LeafCount * LeafBlocks * WriteBlockBytes;
 #endif
@@ -1588,46 +1649,48 @@ struct WriteTracker {
 
     bool covers(std::uint64_t address, std::size_t bytes) const {
 #ifdef _WIN32
-        return coverage.Covers(address, bytes) && !GuestArena::GuestArenaHostRegionOverlaps_nid_postfix(static_cast<std::uintptr_t>(address), bytes);
+        const auto* found = coverageOf(address, bytes);
+        return found != nullptr && found->Covers(address, bytes) && !GuestArena::GuestArenaHostRegionOverlaps_nid_postfix(static_cast<std::uintptr_t>(address), bytes);
 #else
         return address + bytes <= LeafCount * LeafBlocks * WriteBlockBytes && GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(static_cast<std::uintptr_t>(address), bytes);
 #endif
     }
 
     std::uint64_t blockOf(std::uint64_t address) const {
-#ifdef _WIN32
-        return (address - base) / WriteBlockBytes;
-#else
         return address / WriteBlockBytes;
-#endif
     }
 
     std::uint64_t blockBegin(std::uint64_t block) const {
-#ifdef _WIN32
-        return base + block * WriteBlockBytes;
-#else
         return block * WriteBlockBytes;
-#endif
+    }
+
+    bool leafInRange(std::uint64_t block) const {
+        return block / LeafBlocks < leaves.size();
     }
 
 #ifdef _WIN32
     void startHints(std::uint64_t address, std::size_t bytes) {
-        const auto first = std::max<std::uint64_t>(address, base);
-        const auto stop = std::min<std::uint64_t>(address + bytes, base + size);
-        if (first >= stop) return;
+        std::array<WindowPart, 2> parts{};
+        const auto count = windowParts(address, address + bytes, parts);
         bool started = false;
-        for (auto block = blockOf(first); block <= blockOf(stop - 1); ++block) {
-            if (!coverage.Covers(blockBegin(block), static_cast<std::size_t>(std::min<std::uint64_t>(WriteBlockBytes, base + size - blockBegin(block))))) continue;
-            if (!started) ++generation;
-            started = true;
-            stampHint(block);
+        for (std::size_t index = 0; index < count; ++index) {
+            const auto& part = parts[index];
+            for (auto block = blockOf(part.first); block <= blockOf(part.stop - 1); ++block) {
+                if (!part.coverage->Covers(blockBegin(block), static_cast<std::size_t>(std::min<std::uint64_t>(WriteBlockBytes, part.windowEnd - blockBegin(block))))) continue;
+                if (!started) ++generation;
+                started = true;
+                stampHint(block);
+            }
         }
     }
 
     bool hinted(std::uint64_t first, std::uint64_t stop) const {
-        if (first >= stop || first < base || stop > base + size) return false;
+        if (first >= stop) return false;
+        const auto* found = coverageOf(first, stop - first);
+        if (found == nullptr) return false;
+        const auto windowEnd = found == &coverage ? base + size : mapperBase + mapperSize;
         for (auto block = blockOf(first); block <= blockOf(stop - 1); ++block) {
-            if (hintOf(block) == 0 || coverage.Covers(blockBegin(block), static_cast<std::size_t>(std::min<std::uint64_t>(WriteBlockBytes, base + size - blockBegin(block))))) return false;
+            if (hintOf(block) == 0 || found->Covers(blockBegin(block), static_cast<std::size_t>(std::min<std::uint64_t>(WriteBlockBytes, windowEnd - blockBegin(block))))) return false;
         }
         return !GuestArena::GuestArenaHostRegionOverlaps_nid_postfix(static_cast<std::uintptr_t>(first), static_cast<std::size_t>(stop - first));
     }
@@ -1728,13 +1791,17 @@ struct WriteTracker {
 
     void stampWatchedPart(std::uint64_t address, std::uint64_t end, std::uint64_t stampGeneration, bool complete) {
 #ifdef _WIN32
-        address = std::max<std::uint64_t>(address, base);
-        end = std::min<std::uint64_t>(end, base + size);
-        if (address >= end) return;
+        std::array<WindowPart, 2> parts{};
+        const auto count = windowParts(address, end, parts);
+        for (std::size_t index = 0; index < count; ++index) stampWatchedRange(parts[index].first, parts[index].stop, stampGeneration, complete);
 #else
         end = std::min<std::uint64_t>(end, LeafCount * LeafBlocks * WriteBlockBytes);
         if (address >= end || !GuestWriteWatch::GuestWriteWatchOverlaps_nid_postfix(static_cast<std::uintptr_t>(address), static_cast<std::size_t>(end - address))) return;
+        stampWatchedRange(address, end, stampGeneration, complete);
 #endif
+    }
+
+    void stampWatchedRange(std::uint64_t address, std::uint64_t end, std::uint64_t stampGeneration, bool complete) {
         for (auto block = blockOf(address); block <= blockOf(end - 1); ++block) {
             const auto first = std::max(address, blockBegin(block));
             const auto stop = std::min<std::uint64_t>(end, blockBegin(block) + WriteBlockBytes);
@@ -1793,12 +1860,14 @@ struct WriteTracker {
     }
 
     std::uint64_t hintOf(std::uint64_t block) const {
+        if (!leafInRange(block)) return 0;
         const auto& leaf = leaves[block / LeafBlocks];
         return leaf != nullptr ? leaf->hintBlocks[block % LeafBlocks] : 0;
     }
 #endif
 
     std::uint64_t stampOf(std::uint64_t block) const {
+        if (!leafInRange(block)) return 0;
         const auto& leaf = leaves[block / LeafBlocks];
         return leaf != nullptr ? leaf->blocks[block % LeafBlocks] : 0;
     }
@@ -1831,17 +1900,23 @@ struct WriteTracker {
         auto newest = newestUnstampedStamp(address, end);
         if (!watched) return newest;
 #ifdef _WIN32
-        address = std::max<std::uint64_t>(address, base);
-        end = std::min<std::uint64_t>(end, base + size);
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 2> windows{{{base, base + size}, {mapperBase, mapperBase + mapperSize}}};
+        for (const auto& [windowBegin, windowEnd] : windows) {
+            const auto first = std::max<std::uint64_t>(address, windowBegin);
+            const auto stop = std::min<std::uint64_t>(end, windowEnd);
+            if (first >= stop) continue;
+            for (auto block = blockOf(first); block <= blockOf(stop - 1); ++block) newest = std::max(newest, stampOf(block));
+        }
 #else
         end = std::min<std::uint64_t>(end, LeafCount * LeafBlocks * WriteBlockBytes);
-#endif
         if (address >= end) return newest;
         for (auto block = blockOf(address); block <= blockOf(end - 1); ++block) newest = std::max(newest, stampOf(block));
+#endif
         return newest;
     }
 
     std::uint64_t coarseStampOf(std::uint64_t block) const {
+        if (!leafInRange(block)) return 0;
         const auto& leaf = leaves[block / LeafBlocks];
         return leaf != nullptr ? leaf->coarseBlocks[(block % LeafBlocks) / CoarseBlocks] : 0;
     }
@@ -1850,6 +1925,7 @@ struct WriteTracker {
         if (first == last) return stampOf(first) <= since;
         const auto newer = [since](std::uint64_t stamp) { return stamp > since; };
         while (first <= last) {
+            if (!leafInRange(first)) return true;
             const auto& leaf = leaves[first / LeafBlocks];
             if (leaf == nullptr) {
                 first = (first / LeafBlocks + 1) * LeafBlocks;
@@ -1866,6 +1942,7 @@ struct WriteTracker {
     }
 
     std::uint64_t cpuStampOf(std::uint64_t block) const {
+        if (!leafInRange(block)) return 0;
         const auto& leaf = leaves[block / LeafBlocks];
         return leaf != nullptr ? leaf->cpuBlocks[block % LeafBlocks] : 0;
     }
@@ -2084,8 +2161,10 @@ TrackerLock lockTracker(WriteTracker& tracker) {
 void watchPrivateMapping(std::uintptr_t address, std::size_t bytes, std::uint64_t generation) {
     auto& tracker = Tracker();
     const auto lock = lockTracker(tracker);
-    if (!tracker.watched || bytes == 0 || bytes > tracker.size || address < tracker.base || address - tracker.base > tracker.size - bytes) return;
-    tracker.coverage.Restore(address, bytes, generation);
+    if (!tracker.watched || bytes == 0) return;
+    auto* coverage = tracker.coverageOf(address, bytes);
+    if (coverage == nullptr) return;
+    coverage->Restore(address, bytes, generation);
     ++tracker.generation;
     tracker.noteCpuStore(address, address + bytes, tracker.generation);
     for (auto block = tracker.blockOf(address); block <= tracker.blockOf(address + bytes - 1); ++block) {
@@ -2559,7 +2638,7 @@ std::uint64_t CollectWrittenBlocks(std::uint64_t address, std::size_t bytes, std
     tracker.initialize();
     if (!tracker.watched) return 0;
 #ifdef _WIN32
-    if (address < tracker.base || bytes > tracker.size || address - tracker.base > tracker.size - bytes) return 0;
+    if (tracker.coverageOf(address, bytes) == nullptr) return 0;
 #endif
     const auto end = address + bytes;
     const auto first = tracker.blockOf(address);
@@ -2803,7 +2882,15 @@ void beforeUnwatch(std::uint64_t address, std::size_t bytes) {
         auto& tracker = Tracker();
         const auto lock = lockTracker(tracker);
         tracker.initialize();
-        if (!tracker.watched || !tracker.coverage.ExcludedSpan(address, bytes, &begin, &end)) return;
+        if (!tracker.watched) return;
+        std::array<WriteTracker::WindowPart, 2> parts{};
+        const auto count = tracker.windowParts(address, address + bytes, parts);
+        bool found = false;
+        for (std::size_t index = 0; index < count && !found; ++index) {
+            const auto& part = parts[index];
+            found = part.coverage->ExcludedSpan(part.first, static_cast<std::size_t>(part.stop - part.first), &begin, &end);
+        }
+        if (!found) return;
     }
     hook(begin, static_cast<std::size_t>(end - begin));
 #else
@@ -2825,15 +2912,25 @@ void unwatchLocked(WriteTracker& tracker, std::uint64_t address, std::size_t byt
     if (!tracker.watched) return;
 #ifdef _WIN32
     tracker.startHints(address, bytes);
-    if (tracker.coverage.Exclude(address, bytes, GuestArena::GuestArenaCommitGeneration_nid_postfix())) {
+    std::array<WriteTracker::WindowPart, 2> parts{};
+    const auto count = bytes != 0 ? tracker.windowParts(address, address + bytes, parts) : 0;
+    bool excluded = false;
+    const auto commitGeneration = GuestArena::GuestArenaCommitGeneration_nid_postfix();
+    for (std::size_t index = 0; index < count; ++index) {
+        const auto& part = parts[index];
+        excluded = part.coverage->Exclude(part.first, static_cast<std::size_t>(part.stop - part.first), commitGeneration) || excluded;
+    }
+    if (excluded) {
         unwatchSerial.fetch_add(1, std::memory_order_release);
         bumpSubscriptions(address, bytes, WriteBumpSource::Unwatch);
         noteLeftWatch(address, bytes);
     }
-    if (bytes != 0 && (!tracker.rewatchStamps.empty() || !tracker.rewatchPages.empty())) {
-        for (auto block = tracker.blockOf(address); block <= tracker.blockOf(address + bytes - 1); ++block) {
-            tracker.rewatchStamps.erase(block);
-            tracker.forgetRewatchedPages(block, address, address + bytes);
+    if (count != 0 && (!tracker.rewatchStamps.empty() || !tracker.rewatchPages.empty())) {
+        for (std::size_t index = 0; index < count; ++index) {
+            for (auto block = tracker.blockOf(parts[index].first); block <= tracker.blockOf(parts[index].stop - 1); ++block) {
+                tracker.rewatchStamps.erase(block);
+                tracker.forgetRewatchedPages(block, parts[index].first, parts[index].stop);
+            }
         }
     }
 #else
@@ -2963,11 +3060,12 @@ void Rewatch(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
     if (!tracker.watched) return;
     bool restored = false;
     for (const auto& [begin, end] : ranges) {
-        if (end <= begin || begin < tracker.base || end - tracker.base > tracker.size || (begin - tracker.base) % WritePageBytes != 0 || (end - tracker.base) % WritePageBytes != 0) continue;
+        if (end <= begin || begin % WritePageBytes != 0 || end % WritePageBytes != 0) continue;
         const auto bytes = static_cast<std::size_t>(end - begin);
-        if (tracker.coverage.Covers(begin, bytes)) continue;
+        auto* coverage = tracker.coverageOf(begin, bytes);
+        if (coverage == nullptr || coverage->Covers(begin, bytes)) continue;
         GuestArena::GuestArenaCompareWhenShared_nid_no_patch(static_cast<std::uintptr_t>(begin), bytes);
-        if (!walkWrites(tracker, begin, end, StampKind::Cpu) || !tracker.coverage.Restore(begin, bytes)) continue;
+        if (!walkWrites(tracker, begin, end, StampKind::Cpu) || !coverage->Restore(begin, bytes)) continue;
         ++tracker.generation;
         tracker.noteCpuStore(begin, end, tracker.generation);
         tracker.notePages(tracker.rewatchPages, begin, end, tracker.generation);
@@ -3483,7 +3581,7 @@ bool walkHints(WriteTracker& tracker, std::uint64_t first, std::uint64_t stop) {
         for (std::size_t i = 0; i < count; ++i) {
             const auto page = reinterpret_cast<std::uintptr_t>(tracker.pages[i]);
             tracker.stampHint(tracker.blockOf(page));
-            if (tracker.coverage.Covers(page, WritePageBytes)) stampWrittenRun(&runs, page, page + WritePageBytes);
+            if (const auto* coverage = tracker.coverageOf(page, WritePageBytes); coverage != nullptr && coverage->Covers(page, WritePageBytes)) stampWrittenRun(&runs, page, page + WritePageBytes);
         }
         if (count < tracker.pages.size()) break;
         cursor = reinterpret_cast<std::uintptr_t>(tracker.pages[count - 1]) + WritePageBytes;
@@ -4401,10 +4499,7 @@ Compare CompareMapped(std::uint64_t address, std::span<const std::byte> bytes) {
     if (bytes.empty()) return Compare::Equal;
     if (address == 0 || bytes.size() > std::numeric_limits<std::uintptr_t>::max() - address) return Compare::Unmapped;
 #ifdef _WIN32
-    std::uintptr_t arenaBase = 0;
-    std::size_t arenaBytes = 0;
-    GuestArena::GuestArenaRange_nid_postfix(&arenaBase, &arenaBytes);
-    if (address >= arenaBase && bytes.size() <= arenaBytes && address - arenaBase <= arenaBytes - bytes.size() && !GuestArena::GuestArenaHostRegionOverlaps_nid_postfix(static_cast<std::uintptr_t>(address), bytes.size())) {
+    if (GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address)), bytes.size()) && !GuestArena::GuestArenaHostRegionOverlaps_nid_postfix(static_cast<std::uintptr_t>(address), bytes.size())) {
         if (compareMappedHookArmed()) compareMappedHook(address, bytes.size());
         bool same = false;
         if (!GuestArena::GuestArenaCompareOwned_nid_no_patch(address, bytes.data(), bytes.size(), &same)) return Compare::Unmapped;
