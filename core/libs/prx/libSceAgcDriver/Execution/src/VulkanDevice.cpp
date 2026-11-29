@@ -6842,6 +6842,13 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
         const auto path = capture.WriteOptional(directory);
         if (!path.empty()) std::fprintf(stderr, "[compute-capture] %s\n", path.string().c_str());
     }
+    static const std::size_t localBigWords = [] { const char* value = std::getenv("APS5_LOCAL_LOG_BIG_PIPELINES"); return value != nullptr ? static_cast<std::size_t>(std::strtoull(value, nullptr, 10)) : std::size_t{0}; }();
+    const bool localBig = localBigWords != 0 && shader.spirv.size() >= localBigWords;
+    std::uint64_t localSpecHash = 0xcbf29ce484222325ull;
+    if (localBig) {
+        for (const auto& value : shader.specialization) localSpecHash = (localSpecHash ^ ((std::uint64_t{value.id} << 32u) | value.value)) * 0x100000001b3ull;
+        std::fprintf(stderr, "[big-pipeline] creating program 0x%llx: %zu SPIR-V words, %zu specialization constants (hash %016llx), subgroup %u\n", static_cast<unsigned long long>(programAddress), shader.spirv.size(), shader.specialization.size(), static_cast<unsigned long long>(localSpecHash), static_cast<unsigned>(subgroupSize));
+    }
     if (profile && shader.spirv.size() > 100000) AgcDriver::ProfilePrint_nid_no_patch("[dispatch] creating a pipeline for %zu SPIR-V words (program 0x%llx)\n", shader.spirv.size(), static_cast<unsigned long long>(programAddress));
     CreateComputePipeline(state->device, state->DeviceFunction<PFN_vkCreateComputePipelines>("vkCreateComputePipelines"), context.pipelineCache, objects->module, objects->layout, pipelineFlags, stageFlags, specialization.Info(), subgroupSize, &objects->pipeline, context.pipelineCacheSynchronization);
     objects->destroyModule(objects->device, objects->module, nullptr);
@@ -6853,6 +6860,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
         if (buildingAhead) computePipelinesCreatedAhead.fetch_add(1, std::memory_order_relaxed);
     }
     Graphics::LogPipelineStatistics_nid_no_patch(context, objects->pipeline);
+    if (localBig) std::fprintf(stderr, "[big-pipeline] created program 0x%llx (%zu words, hash %016llx) in %.1f s\n", static_cast<unsigned long long>(programAddress), shader.spirv.size(), static_cast<unsigned long long>(localSpecHash), std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
     if (profile && shader.spirv.size() > 100000) AgcDriver::ProfilePrint_nid_no_patch("[dispatch] created a pipeline for %zu SPIR-V words in %.0f ms (program 0x%llx)\n", shader.spirv.size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(), static_cast<unsigned long long>(programAddress));
     return objects;
 }
