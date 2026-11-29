@@ -332,6 +332,7 @@ void eraseTexture(TextureCache& cache, std::list<CachedTexture>::iterator it) {
     cache.index.erase(it->key);
     cache.entries.erase(it);
     ++cache.erasures;
+    OverBudgetReclaimScope::Invalidate();
 }
 
 void dropUncachedViews(TextureCache& cache) {
@@ -1644,6 +1645,7 @@ std::shared_ptr<StorageTexture> evictStorage(StorageTextureCache& cache, std::li
     cache.index.erase(it->key);
     cache.byImage.erase(it->texture.get());
     cache.entries.erase(it);
+    OverBudgetReclaimScope::Invalidate();
     return texture;
 }
 
@@ -2039,6 +2041,7 @@ WriteIndexOutcomes WriteIndexOutcomesCounted() {
 
 void ClearCachedTextures(VkDevice device) {
     Require(device != VK_NULL_HANDLE, "cannot clear textures without a Vulkan device");
+    OverBudgetReclaimScope::Invalidate();
     auto& sampled = Textures();
     {
         std::lock_guard lock(sampled.mutex);
@@ -2200,6 +2203,7 @@ std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
         }
     }
     freed = ImageMemoryReleasedBytes() - releasedBefore;
+    if (sampledSkipped || storageSkipped) OverBudgetReclaimScope::MarkSkipped();
     static std::atomic<std::uint64_t> zeroReleases{0};
     bool report = true;
     char emptySuffix[64] = "";
@@ -6938,6 +6942,7 @@ void resolveTableLayout(VkDevice device, const ShaderRecompiler::DescriptorBindi
 void ShaderResources::resolveImageTables() {
     const auto none = [](const std::array<std::size_t, 2>& set) { return set[0] == std::numeric_limits<std::size_t>::max() && set[1] == std::numeric_limits<std::size_t>::max(); };
     if (none(tableBindings) && none(storageTableBindings)) return;
+    const OverBudgetReclaimScope reclaimScope;
     auto& counters = TextureCounts();
     for (std::size_t set = 0; set < tableBindings.size(); ++set) {
         if (storageTableBindings[set] != std::numeric_limits<std::size_t>::max()) bindings[storageTableBindings[set]].imageAllocations.assign(std::min(tableElements[set], StorageTableCapacity(context)), std::numeric_limits<std::size_t>::max());
