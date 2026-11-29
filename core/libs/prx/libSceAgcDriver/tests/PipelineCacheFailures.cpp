@@ -2,20 +2,13 @@
 #include "prx/libSceAgcDriver/Graphics/src/MappedCacheFile.hpp"
 #include "AllocationFailure.hpp"
 #include "ShaderCacheDirectory.hpp"
-#include "ShaderDiskCache.hpp"
-#include "ShaderDiskCache.hpp"
-#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
-#include <cstdint>
-#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <filesystem>
-#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <limits>
@@ -67,7 +60,7 @@ std::size_t initialBytes = 64;
 
 std::vector<std::byte> Payload() {
     std::vector<std::byte> bytes(initialBytes);
-    const std::array<std::uint32_t, 4> header{32, VK_PIPELINE_CACHE_HEADER_VERSION_ONE, 13, payloadDevice};
+    const std::array<std::uint32_t, 4> header{32, VK_PIPELINE_CACHE_HEADER_VERSION_ONE, 13, 42};
     std::memcpy(bytes.data(), header.data(), sizeof(header));
     return bytes;
 }
@@ -414,8 +407,6 @@ int main(int argc, char** argv) {
     VkPhysicalDeviceProperties properties{};
     properties.vendorID = 13;
     properties.deviceID = 42;
-    if (std::find(SeedingModes.begin(), SeedingModes.end(), mode) != SeedingModes.end()) return RunSeeding(mode, root, context, properties);
-    SetEnvironment("APS5_NO_PIPELINE_CACHE_SEED", "1");
     if (mode == "startup") {
         failStartup = true;
         bool failed = false;
