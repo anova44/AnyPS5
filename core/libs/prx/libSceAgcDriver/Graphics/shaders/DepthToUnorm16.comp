@@ -7,7 +7,7 @@ layout(set = 0, binding = 1, std430) writeonly buffer Packed { uint words[]; } p
 layout(push_constant) uniform Push {
     uint width;
     uint height;
-    uint mode;
+    uint rowThreads;
 } push;
 
 uint unorm16(uint element) {
@@ -18,7 +18,7 @@ uint unorm16(uint element) {
 
 void main() {
     const uint count = push.width * push.height;
-    const uint pair = gl_GlobalInvocationID.x;
+    const uint pair = gl_GlobalInvocationID.y * push.rowThreads + gl_GlobalInvocationID.x;
     const uint first = pair * 2u;
     if (first >= count) return;
     uint word = unorm16(first);
