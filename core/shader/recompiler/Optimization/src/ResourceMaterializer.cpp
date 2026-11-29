@@ -2447,6 +2447,7 @@ std::uint64_t mixBindlessInterface(std::uint64_t hash, const ImageResource& imag
     mix((image.volumeArraySampleCompatible ? 1u : 0u) | (image.adjustedSample ? 2u : 0u) | (image.dimensionQueryOnly ? 4u : 0u) | (image.sampledOnly ? 8u : 0u) | (image.convertedSamples ? 16u : 0u) | (image.remappedDepth1D ? 32u : 0u) | (image.gathered ? 64u : 0u) | (image.layerRowsCompatible ? 128u : 0u));
     mix((image.layerRows ? 1u : 0u) | (image.optionalDescriptor ? 2u : 0u) | (image.volumeGather ? 4u : 0u) | (image.nestedTable ? 8u : 0u) | (image.targetMerge ? 16u : 0u) | (image.overwrite.proved ? 32u : 0u));
     mix(image.maxArrayLayers);
+    mix(image.narrowAtomicCompatible ? 1u : 0u);
     mix(image.overwrite.fullGroups);
     for (const auto& axis : image.overwrite.axes) {
         mix(axis.groupAxis);
