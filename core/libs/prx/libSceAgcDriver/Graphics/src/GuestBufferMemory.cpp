@@ -7632,7 +7632,18 @@ void GuestBufferMemory::copyRegion(Region& region, bool addressable) {
     // A buffer made by UploadPrepare for a GPU copy that fell back here (its import went) is kept.
     const bool shared = region.buffer == nullptr && !region.hostBacked && !region.writable && !region.sparse && region.bufferEnd == 0 && region.snapshot.size() == bytes;
     if (shared) region.buffer = snapshotCopy(context, region.begin, region.snapshot, usage);
-    else if (region.buffer == nullptr) region.buffer = std::make_shared<Buffer>(context, static_cast<std::size_t>(allocated), usage);
+    else if (region.buffer == nullptr) {
+        if (allocated >= (std::uint64_t{1} << 30)) {
+            static std::atomic<std::uint64_t> bigCopies{0};
+            const auto count = bigCopies.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (count <= 32 || (count & (count - 1)) == 0) {
+                std::uint64_t backedBytes = 0;
+                for (const auto& [first, last] : region.backed) backedBytes += last - first;
+                std::fprintf(stderr, "[bigcopy] #%llu copy of 0x%llx+0x%llx (%llu MiB) region 0x%llx+0x%llx sparse=%d written=%d writable=%d hostBacked=%d addressable=%d inImport=%d backed=%llu MiB pieces=%zu\n", static_cast<unsigned long long>(count), static_cast<unsigned long long>(region.begin), static_cast<unsigned long long>(allocated), static_cast<unsigned long long>(allocated >> 20), static_cast<unsigned long long>(region.begin), static_cast<unsigned long long>(bytes), region.sparse ? 1 : 0, written ? 1 : 0, region.writable ? 1 : 0, region.hostBacked ? 1 : 0, addressable ? 1 : 0, inImport ? 1 : 0, static_cast<unsigned long long>(backedBytes >> 20), region.backed.size());
+            }
+        }
+        region.buffer = std::make_shared<Buffer>(context, static_cast<std::size_t>(allocated), usage);
+    }
     const auto readStart = std::chrono::steady_clock::now();
     if (profile) allocateUs.fetch_add(microsecondsSince(allocateStart), std::memory_order_relaxed);
     // Named for the [hooksync] attribution: the reads below go through the flush hook.

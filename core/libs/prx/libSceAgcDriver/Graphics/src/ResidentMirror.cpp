@@ -565,6 +565,11 @@ void ResidentBuffer::Store(std::uint64_t guest, std::span<const std::byte> bytes
 
 std::shared_ptr<Buffer> ResidentBuffer::RecordReadback(VkCommandBuffer commands, std::uint64_t guest, std::uint64_t bytes) const {
     Require(guest >= origin && bytes <= size && guest - origin <= size - bytes, "heap mirror readback outside its buffer");
+    if (bytes >= (std::uint64_t{1} << 30)) {
+        static std::atomic<std::uint64_t> bigReadbacks{0};
+        const auto count = bigReadbacks.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (count <= 32 || (count & (count - 1)) == 0) std::fprintf(stderr, "[bigcopy] #%llu heap mirror readback of 0x%llx+0x%llx (%llu MiB) from a mirror at 0x%llx+0x%llx\n", static_cast<unsigned long long>(count), static_cast<unsigned long long>(guest), static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(bytes >> 20), static_cast<unsigned long long>(origin), static_cast<unsigned long long>(size));
+    }
     auto staging = std::make_shared<Buffer>(context, static_cast<std::size_t>(bytes), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     CopyBuffer(context, commands, buffer, guest - origin, staging->Handle(), 0, bytes);
     return staging;
