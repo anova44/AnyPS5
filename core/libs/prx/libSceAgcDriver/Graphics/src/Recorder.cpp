@@ -5248,7 +5248,7 @@ void Recorder::FlushDeferredReleases() {
 }
 
 void Recorder::ReleaseFinishedKeeps() {
-    ReleaseDeferredKeeps();
+    DestroyDeferred(TakeDeferred(), false);
 }
 
 void Recorder::SyncThrough(std::uint64_t address, std::size_t bytes, bool waitUnlocked) {
