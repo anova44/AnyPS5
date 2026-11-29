@@ -33,6 +33,7 @@ constexpr std::size_t BlockBytes = 65536;
 alignas(4096) std::array<std::uint8_t, BlockBytes * 2> Storage{};
 constexpr std::uint32_t Format32Float = 22;
 constexpr std::uint32_t Format8Uint = 5;
+constexpr std::uint32_t Format16Unorm = 7;
 
 class Device {
 public:
@@ -422,6 +423,100 @@ std::vector<std::uint32_t> RoundTrip(Context context, std::uint8_t* block, VkFor
     return words;
 }
 
+VkPhysicalDevice RealPhysical = VK_NULL_HANDLE;
+PFN_vkGetPhysicalDeviceFormatProperties RealFormatProperties = nullptr;
+PFN_vkGetPhysicalDeviceImageFormatProperties RealImageFormatProperties = nullptr;
+
+VKAPI_ATTR void VKAPI_CALL FormatPropertiesWithoutD16S8(VkPhysicalDevice, VkFormat format, VkFormatProperties* properties) {
+    RealFormatProperties(RealPhysical, format, properties);
+    if (format == VK_FORMAT_D16_UNORM_S8_UINT) properties->optimalTilingFeatures = 0u;
+}
+
+VKAPI_ATTR void VKAPI_CALL FormatPropertiesOnlyD32S8(VkPhysicalDevice, VkFormat format, VkFormatProperties* properties) {
+    RealFormatProperties(RealPhysical, format, properties);
+    if (format == VK_FORMAT_D16_UNORM_S8_UINT || format == VK_FORMAT_D24_UNORM_S8_UINT) properties->optimalTilingFeatures = 0u;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL ForwardImageFormatProperties(VkPhysicalDevice, VkFormat format, VkImageType type, VkImageTiling tiling, VkImageUsageFlags usage, VkImageCreateFlags flags, VkImageFormatProperties* properties) {
+    return RealImageFormatProperties(RealPhysical, format, type, tiling, usage, flags, properties);
+}
+
+std::uint16_t D16Pattern(std::size_t texel) {
+    constexpr std::array<std::uint16_t, 8> edges{0u, 1u, 255u, 256u, 32767u, 32768u, 65534u, 65535u};
+    if (texel < edges.size()) return edges[texel];
+    return static_cast<std::uint16_t>((texel * 2654435761u) >> 16u);
+}
+
+void RunD16RoundTrip(Context context, std::uint8_t* block, const char* mode) {
+    const auto address = reinterpret_cast<std::uint64_t>(block);
+    const auto submit = [&](Recorder& recorder) {
+        recorder.Submit();
+        Check(context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(context.queue), "vkQueueWaitIdle");
+    };
+    Recorder recorder(context);
+    recorder.Activate();
+    const auto geometry = DescribeSurface(PlaneResource(address, Format16Unorm));
+    const std::size_t pitch = geometry.mips.at(0).pitchBytes;
+    Require(pitch >= Side * 2 && geometry.guestBytes <= BlockBytes / 2, "the D16 round trip's plane does not fit below its stencil plane");
+    const auto at = [&](std::size_t texel) { return block + texel / Side * pitch + texel % Side * 2; };
+    for (std::size_t texel = 0; texel < Side * Side; ++texel) {
+        const auto value = D16Pattern(texel);
+        std::memcpy(at(texel), &value, 2);
+    }
+    const DepthTarget target{address, address + BlockBytes / 2, {Side, Side}, VK_FORMAT_D16_UNORM_S8_UINT, 0.25f, 7};
+    Require(DepthSurfaceView(context, target) != VK_NULL_HANDLE, "the D16 round trip's depth surface was not created");
+    const auto stored = StorageTexture::Create(context, *context.detiler, PlaneResource(address, Format16Unorm), 0);
+    submit(recorder);
+    Require(DepthSurfaceStoreBack(context, *stored), "the D16 round trip's storage image was not stored into the depth surface");
+    submit(recorder);
+    constexpr std::uint16_t sentinel = 0xa5a5u;
+    for (std::size_t offset = 0; offset + 2 <= geometry.guestBytes; offset += 2) std::memcpy(block + offset, &sentinel, 2);
+    auto layered = PlaneResource(address, Format16Unorm);
+    layered.dimension = TextureDimension::k2DArray;
+    const auto read = DepthSurfaceStorage(context, {}, layered, 0);
+    Require(read != nullptr, "the D16 round trip's depth plane has no storage image");
+    submit(recorder);
+    read->MarkDirty();
+    read->WriteBack();
+    submit(recorder);
+    for (std::size_t texel = 0; texel < Side * Side; ++texel) {
+        std::uint16_t value = 0;
+        std::memcpy(&value, at(texel), 2);
+        if (value == D16Pattern(texel)) continue;
+        char text[192];
+        std::snprintf(text, sizeof(text), "%s: D16 texel %zu came back as 0x%04x instead of 0x%04x", mode, texel, static_cast<unsigned>(value), static_cast<unsigned>(D16Pattern(texel)));
+        throw std::runtime_error(text);
+    }
+    ClearDepthSurfaces(context.device);
+    std::printf("D16 depth plane round trip (%s, host vk format %d) passed\n", mode, static_cast<int>(HostDepthFormat(context, VK_FORMAT_D16_UNORM_S8_UINT)));
+}
+
+void RunD16RoundTrips(Context context, std::uint8_t* block) {
+    RealPhysical = context.physical;
+    RealFormatProperties = context.formatProperties;
+    RealImageFormatProperties = context.imageFormatProperties;
+    RunD16RoundTrip(context, block, "default host format");
+    VkFormatProperties properties{};
+    RealFormatProperties(RealPhysical, VK_FORMAT_D24_UNORM_S8_UINT, &properties);
+    if ((properties.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0u) {
+        auto d24 = context;
+        d24.physical = reinterpret_cast<VkPhysicalDevice>(static_cast<std::uintptr_t>(0xD2416u));
+        d24.memoryProperties2 = nullptr;
+        d24.formatProperties = FormatPropertiesWithoutD16S8;
+        d24.imageFormatProperties = ForwardImageFormatProperties;
+        RunD16RoundTrip(d24, block, "forced D24S8 host format");
+    }
+    RealFormatProperties(RealPhysical, VK_FORMAT_D32_SFLOAT_S8_UINT, &properties);
+    if ((properties.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0u) {
+        auto d32 = context;
+        d32.physical = reinterpret_cast<VkPhysicalDevice>(static_cast<std::uintptr_t>(0xD3216u));
+        d32.memoryProperties2 = nullptr;
+        d32.formatProperties = FormatPropertiesOnlyD32S8;
+        d32.imageFormatProperties = ForwardImageFormatProperties;
+        RunD16RoundTrip(d32, block, "forced D32S8 host format");
+    }
+}
+
 void RunRoundTrips(Context context, std::uint8_t* block) {
     const bool passesOff = std::getenv("APS5_NO_DEPTH_TRANSFER_PASS") != nullptr;
     for (const auto format : {VK_FORMAT_D32_SFLOAT, VK_FORMAT_D32_SFLOAT_S8_UINT}) {
@@ -480,6 +575,8 @@ int main(int argc, char** argv) {
             RunPairings(context, block);
             ClearDepthSurfaces(context.device);
             RunRoundTrips(context, block);
+            ClearDepthSurfaces(context.device);
+            RunD16RoundTrips(context, block);
         }
         const bool passesOff = std::getenv("APS5_NO_DEPTH_TRANSFER_PASS") != nullptr;
         Require(passesOff ? DepthTransferPassCount() == 0 : !context.pushDescriptors || DepthTransferPassCount() > 0, passesOff ? "a depth plane transfer ran in shader passes with APS5_NO_DEPTH_TRANSFER_PASS set" : "the device enables VK_KHR_push_descriptor but no depth plane transfer ran in shader passes");
