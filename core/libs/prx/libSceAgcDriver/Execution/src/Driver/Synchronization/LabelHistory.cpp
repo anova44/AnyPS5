@@ -195,7 +195,11 @@ void Driver::traceLabel(std::span<const std::uint32_t> packet, std::uint32_t que
         auto& entry = writeHistory()[order % writeHistory().size()];
         entry = {target, length, queue, opcode, order, value, valued};
     }
-    if (watched == 0 || target + length + 0x100 < watched || target > watched + 0x100) return;
+    static const std::uint64_t span = [] {
+        const char* value = std::getenv("APS5_LOCAL_TRACE_LABEL_SPAN");
+        return value ? std::strtoull(value, nullptr, 16) : 0x100ull;
+    }();
+    if (watched == 0 || target + length + span < watched || target > watched + span) return;
     std::fprintf(stderr, "[label] %lld ms queue 0x%x %s 0x%llx:", static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()), queue, kind, static_cast<unsigned long long>(target));
     for (std::size_t i = 1; i < packet.size() && i < 9; ++i) std::fprintf(stderr, " %08x", packet[i]);
     std::fprintf(stderr, "\n");
