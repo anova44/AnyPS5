@@ -810,6 +810,14 @@ void EmitUnlessInvocationFaulted(SpirvValueEmitContext& ctx, StructuredFunctionS
     ctx.definitions.Emplace(&inst, result);
 }
 
+bool BranchlessNanRepair() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("APS5_BRANCHLESS_NAN_REPAIR");
+        return text != nullptr && *text != '\0' && std::string_view(text) != "0";
+    }();
+    return enabled;
+}
+
 const IrValue* RegionNanCondition(const IrValue* test) {
     std::vector<const IrValue*> pending{test};
     std::unordered_set<const IrValue*> visited;
@@ -1266,7 +1274,7 @@ void EmitStructuredBlock(SpirvValueEmitContext& ctx, StructuredFunctionState& fu
     std::unordered_map<const IrValue*, std::vector<const IrValue*>> regions;
     std::unordered_set<const IrValue*> grouped;
     const auto* info = BlockInfoFor(state.program, block);
-    if (state.laneCount == 1u && !state.continueTarget && info != nullptr && !info->terminator.loopHeader) {
+    if (state.laneCount == 1u && !state.continueTarget && info != nullptr && !info->terminator.loopHeader && !BranchlessNanRepair()) {
         std::vector<const IrValue*> region;
         const auto finish = [&] {
             if (region.size() > 1u) {
@@ -1531,11 +1539,7 @@ std::uint32_t EmitNanPropagateF32(SpirvValueEmitContext& ctx, const IrValue& ins
         if (quiet) propagated = Binary(state, spv::OpBitwiseOr, u32, propagated, ConstantU32(state, 0x00400000u));
         return propagated;
     };
-    static const bool branchless = [] {
-        const char* text = std::getenv("APS5_BRANCHLESS_NAN_REPAIR");
-        return text != nullptr && *text != '\0' && std::string_view(text) != "0";
-    }();
-    if (branchless) return Unary(state, spv::OpBitcast, TypeF32(state), Select(state, u32, resultNan, propagation(), bits));
+    if (BranchlessNanRepair()) return Unary(state, spv::OpBitcast, TypeF32(state), Select(state, u32, resultNan, propagation(), bits));
     const auto entry = state.currentLabel;
     const auto propagate = state.module.AllocateId();
     const auto merge = state.module.AllocateId();

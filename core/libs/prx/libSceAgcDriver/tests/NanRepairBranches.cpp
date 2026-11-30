@@ -73,6 +73,14 @@ std::uint32_t NanRepairBranches(const Module& module) {
     return branches;
 }
 
+std::uint32_t DontFlattenSelections(const Module& module) {
+    std::uint32_t selections = 0;
+    for (const auto& instruction : module.sequence) {
+        if (instruction.opcode == spv::OpSelectionMerge && instruction.operands.size() == 2 && instruction.operands[1] == spv::SelectionControlDontFlattenMask) ++selections;
+    }
+    return selections;
+}
+
 std::uint32_t PropagatingNanSelects(const Module& module) {
     std::uint32_t selects = 0;
     for (const auto& [id, instruction] : module.definitions) {
@@ -84,16 +92,16 @@ std::uint32_t PropagatingNanSelects(const Module& module) {
     return selects;
 }
 
-std::vector<std::uint32_t> Recompiled(std::span<const std::uint32_t> code) {
+std::vector<std::uint32_t> Recompiled(std::span<const std::uint32_t> code, std::uint32_t waveSize = 64u) {
     const std::array<std::uint32_t, 4> userData{0x10000000u, 0x00100000u, 0x40u, 0x00027facu};
     const std::array<std::uint32_t, 2> capabilities{1u, 61u};
     const std::array<std::string_view, 1> extensions{"SPV_KHR_storage_buffer_storage_class"};
     RecompileRequest request{};
     request.shader = {ShaderStage::Compute, 0x20000u, code, 0, {}};
-    request.context.waveSize = 64;
+    request.context.waveSize = waveSize;
     request.context.userDataBaseRegister = 0;
     request.context.userData = userData;
-    request.context.compute = ShaderComputeStageInfo{{64u, 1u, 1u}, 0u, {false, false, false}, false, 1u};
+    request.context.compute = ShaderComputeStageInfo{{waveSize, 1u, 1u}, 0u, {false, false, false}, false, 1u};
     request.target.vulkanVersion = 0x00403000u;
     request.target.spirvVersion = 0x00010600u;
     request.target.subgroupSize = 32u;
@@ -116,11 +124,48 @@ alignas(256) constexpr std::array<std::uint32_t, 10> Chain{
     0xe0701000u, 0x80000801u, 0xbf810000u,
 };
 
+// v_add_f32 v8, v4, v5; v_add_f32 v8, v8, v6; v_sub_f32 v8, v8, v7 between Chain's load and store.
+// At wave32 each invocation holds one lane, so the three repairs form one NaN-guarded region.
+alignas(256) constexpr std::array<std::uint32_t, 10> Sums{
+    0x34020084u, 0xe0381000u, 0x80000401u, 0xbf8c3f70u,
+    0x06100b04u, 0x06100d08u, 0x08100f08u,
+    0xe0701000u, 0x80000801u, 0xbf810000u,
+};
+
+int RegionTest(bool branchless) {
+    const auto module = Parse(Recompiled(Sums, 32u));
+    const auto selections = DontFlattenSelections(module);
+    const auto repairs = NanRepairBranches(module);
+    const auto selects = PropagatingNanSelects(module);
+    bool passed = true;
+    if (branchless) {
+        if (selections != 0u) {
+            std::printf("FAIL: %u DontFlatten selections remain in a region of three f32 repairs with the select form switched on\n", selections);
+            passed = false;
+        }
+        if (selects < 3u) {
+            std::printf("FAIL: %u NaN repairs select a propagated source NaN, expected one for each of the three operations\n", selects);
+            passed = false;
+        }
+    } else if (selections <= repairs) {
+        std::printf("FAIL: no region branch (%u DontFlatten selections, %u of them single repairs); three f32 repairs at wave32 should form a NaN-guarded region\n", selections, repairs);
+        passed = false;
+    }
+    if (passed) std::printf("PASS: %s region (%u DontFlatten selections, %u single repair branches, %u propagating selects)\n", branchless ? "select-form" : "speculated", selections, repairs, selects);
+    return passed ? 0 : 1;
+}
+
 }
 
 int main(int argc, char** argv) {
     try {
-        const bool branchless = argc > 1 && std::string_view(argv[1]) == "branchless";
+        bool branchless = false;
+        bool region = false;
+        for (int index = 1; index < argc; ++index) {
+            branchless = branchless || std::string_view(argv[index]) == "branchless";
+            region = region || std::string_view(argv[index]) == "region";
+        }
+        if (region) return RegionTest(branchless);
         const auto module = Parse(Recompiled(Chain));
         const auto branches = NanRepairBranches(module);
         const auto selects = PropagatingNanSelects(module);

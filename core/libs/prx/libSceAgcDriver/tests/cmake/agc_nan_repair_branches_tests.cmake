@@ -8,8 +8,11 @@ if(BUILD_TESTING)
     add_test(NAME agc_nan_repair_branches COMMAND agc_nan_repair_branches_tests)
     add_test(NAME agc_nan_repair_branches_selects COMMAND agc_nan_repair_branches_tests branchless)
     set_tests_properties(agc_nan_repair_branches_selects PROPERTIES ENVIRONMENT "APS5_BRANCHLESS_NAN_REPAIR=1")
+    add_test(NAME agc_nan_region_branches COMMAND agc_nan_repair_branches_tests region)
+    add_test(NAME agc_nan_region_branches_selects COMMAND agc_nan_repair_branches_tests region branchless)
+    set_tests_properties(agc_nan_region_branches_selects PROPERTIES ENVIRONMENT "APS5_BRANCHLESS_NAN_REPAIR=1")
     if(WIN32)
-        set_tests_properties(agc_nan_repair_branches agc_nan_repair_branches_selects PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(agc_nan_repair_branches agc_nan_repair_branches_selects agc_nan_region_branches agc_nan_region_branches_selects PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 endif()
