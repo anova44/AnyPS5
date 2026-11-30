@@ -199,7 +199,6 @@ struct DepthClearStatistics {
 };
 DepthClearStatistics DepthClearCounts();
 void SetDepthPlaneClearForTest(bool enabled);
-std::vector<std::uint32_t> DepthPlaneWordsForTest(const Context& context, const DepthTarget& target);
 
 }
 
