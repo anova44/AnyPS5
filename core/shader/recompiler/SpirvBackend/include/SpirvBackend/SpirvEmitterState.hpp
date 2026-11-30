@@ -111,9 +111,24 @@ struct SpirvBindlessProbe {
     std::uint32_t base = 0;
 };
 
+struct SpirvInlineSite {
+    std::size_t offset = 0;
+    std::size_t words = 0;
+    std::uint32_t result = 0;
+    std::uint32_t merge = 0;
+    std::vector<std::uint32_t> arguments;
+    std::vector<std::uint32_t> defined;
+};
+
+struct SpirvOutlinedRegion {
+    std::uint32_t function = 0;
+    std::vector<SpirvInlineSite> sites;
+};
+
 struct SpirvEmitterState {
     const ImageResource* runtimeImage = nullptr;
     SpirvTableAccess tableAccess;
+    std::map<std::vector<std::uint32_t>, SpirvOutlinedRegion> outlinedRegions;
     SpirvEmitterState(const IrProgram& program, const ShaderStageInputInfo& inputInfo);
 
     SpirvModule module;
