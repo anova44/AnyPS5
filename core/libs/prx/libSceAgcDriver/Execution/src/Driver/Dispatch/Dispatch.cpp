@@ -18,6 +18,11 @@
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include <algorithm>
+#include <vector>
+#include <string>
+#include <list>
+#include <chrono>
+#include <array>
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
@@ -30,6 +35,133 @@
 namespace AgcDriver::DriverDetail {
 
 namespace {
+
+constexpr std::size_t GiantSpirvWords = 500000;
+
+template <typename Words>
+void KeepGiantSpirv(std::uint64_t specialization, const Words& words) {
+    static const std::size_t limit = [] {
+        const char* text = std::getenv("APS5_KEEP_DISPATCH_SPIRV_MIB");
+        return static_cast<std::size_t>(text != nullptr ? std::strtoull(text, nullptr, 10) : 1536ull) << 20u;
+    }();
+    if (limit == 0 || specialization == 0 || words.size() < GiantSpirvWords) return;
+    struct Kept {
+        std::uint64_t specialization;
+        Words words;
+        std::size_t bytes;
+    };
+    static std::mutex mutex;
+    static std::list<Kept> kept;
+    static std::size_t keptBytes = 0;
+    std::lock_guard lock(mutex);
+    const auto found = std::find_if(kept.begin(), kept.end(), [&](const Kept& entry) { return entry.specialization == specialization; });
+    if (found != kept.end()) {
+        kept.splice(kept.begin(), kept, found);
+        return;
+    }
+    const auto bytes = words.size() * sizeof(std::uint32_t);
+    kept.push_front({specialization, words, bytes});
+    keptBytes += bytes;
+    while (keptBytes > limit && kept.size() > 1) {
+        keptBytes -= kept.back().bytes;
+        kept.pop_back();
+    }
+}
+
+struct GiantSnapshotDiff {
+    static constexpr std::size_t Classes = 14;
+    static constexpr std::array<const char*, Classes> Names{"image address", "image other", "sampler", "buffer address", "buffer size", "buffer other", "user data values", "user data size", "flattened SRT values", "flattened SRT size", "uniform fill", "registered views", "image tables", "poison/generation"};
+    std::mutex mutex;
+    std::map<std::pair<std::uint64_t, std::size_t>, ShaderRecompiler::ResourceSnapshot> previous;
+    std::array<std::uint64_t, Classes> counts{};
+    std::uint64_t compared = 0;
+    std::uint64_t identical = 0;
+    std::vector<std::string> examples;
+    std::chrono::steady_clock::time_point printed = std::chrono::steady_clock::now();
+};
+
+void DiffGiantSnapshot(std::uint64_t address, std::size_t words, const ShaderRecompiler::ResourceSnapshot& snapshot) {
+    static GiantSnapshotDiff state;
+    if (words < GiantSpirvWords) return;
+    std::lock_guard lock(state.mutex);
+    const auto key = std::make_pair(address, words);
+    const auto found = state.previous.find(key);
+    if (found != state.previous.end()) {
+        const auto& old = found->second;
+        std::array<bool, GiantSnapshotDiff::Classes> differs{};
+        const auto example = [&](std::size_t kind, std::size_t index, std::uint32_t before, std::uint32_t after) {
+            if (differs[kind] || state.examples.size() >= 8) return;
+            char text[160];
+            std::snprintf(text, sizeof(text), "0x%llx (%zu words) %s [%zu]: 0x%08x -> 0x%08x", static_cast<unsigned long long>(address), words, GiantSnapshotDiff::Names[kind], index, before, after);
+            state.examples.emplace_back(text);
+        };
+        const auto compareDescriptors = [&](const std::vector<ShaderRecompiler::DescriptorValue>& before, const std::vector<ShaderRecompiler::DescriptorValue>& after, bool images) {
+            for (std::size_t index = 0; index < std::min(before.size(), after.size()); ++index) {
+                const auto& a = before[index];
+                const auto& b = after[index];
+                for (std::size_t dword = 0; dword < a.dwords.size(); ++dword) {
+                    if (a.dwords[dword] == b.dwords[dword]) continue;
+                    std::size_t kind = 0;
+                    if (images) kind = dword == 0 || (dword == 1 && ((a.dwords[1] ^ b.dwords[1]) & ~0xffu) == 0) ? 0u : 1u;
+                    else kind = dword == 0 || (dword == 1 && ((a.dwords[1] ^ b.dwords[1]) & ~0xffffu) == 0) ? 3u : dword == 2 ? 4u : 5u;
+                    example(kind, index * 8 + dword, a.dwords[dword], b.dwords[dword]);
+                    differs[kind] = true;
+                }
+                if (a.dwordCount != b.dwordCount || a.availableDwordMask != b.availableDwordMask) {
+                    const std::size_t kind = images ? 1u : 5u;
+                    example(kind, index * 8, a.availableDwordMask, b.availableDwordMask);
+                    differs[kind] = true;
+                }
+            }
+            if (before.size() != after.size()) differs[images ? 1u : 5u] = true;
+        };
+        compareDescriptors(old.images, snapshot.images, true);
+        compareDescriptors(old.buffers, snapshot.buffers, false);
+        if (old.samplers != snapshot.samplers) differs[2] = true;
+        const auto compareWords = [&](const std::vector<std::uint32_t>& before, const std::vector<std::uint32_t>& after, std::size_t values, std::size_t sizes) {
+            if (before.size() != after.size()) {
+                example(sizes, 0, static_cast<std::uint32_t>(before.size()), static_cast<std::uint32_t>(after.size()));
+                differs[sizes] = true;
+            }
+            for (std::size_t index = 0; index < std::min(before.size(), after.size()); ++index) {
+                if (before[index] == after[index]) continue;
+                example(values, index, before[index], after[index]);
+                differs[values] = true;
+            }
+        };
+        compareWords(old.userData, snapshot.userData, 6, 7);
+        compareWords(old.flattenedSrt, snapshot.flattenedSrt, 8, 9);
+        if (!(old.uniformFill == snapshot.uniformFill)) differs[10] = true;
+        if (old.registeredImages != snapshot.registeredImages) differs[11] = true;
+        if (!(old.tables == snapshot.tables)) differs[12] = true;
+        if (old.srtPoison.size() != snapshot.srtPoison.size() || old.nullRootReads != snapshot.nullRootReads || old.imageAllocationGeneration != snapshot.imageAllocationGeneration) differs[13] = true;
+        ++state.compared;
+        bool any = false;
+        for (std::size_t kind = 0; kind < differs.size(); ++kind) {
+            if (!differs[kind]) continue;
+            any = true;
+            ++state.counts[kind];
+        }
+        if (!any) ++state.identical;
+        found->second = snapshot;
+    } else {
+        state.previous.emplace(key, snapshot);
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (state.compared == 0 || now - state.printed < std::chrono::seconds(10)) return;
+    state.printed = now;
+    std::string line = "[giant-snapshot] (10 s) " + std::to_string(state.compared) + " repeats of a giant program compared, " + std::to_string(state.identical) + " identical; differing:";
+    for (std::size_t kind = 0; kind < state.counts.size(); ++kind) {
+        if (state.counts[kind] != 0) line += " " + std::string(GiantSnapshotDiff::Names[kind]) + " " + std::to_string(state.counts[kind]) + ",";
+    }
+    line += "\n";
+    for (const auto& text : state.examples) line += "[giant-snapshot]   " + text + "\n";
+    AgcDriver::ProfilePrint_nid_no_patch("%s", line.c_str());
+    state.counts = {};
+    state.compared = 0;
+    state.identical = 0;
+    state.examples.clear();
+}
 
 struct PipelineSkips {
     std::mutex mutex;
@@ -723,6 +855,8 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                 const auto total = totalMs.fetch_add(elapsed, std::memory_order_relaxed) + elapsed;
                 if (elapsed > 200) AgcDriver::ProfilePrint_nid_no_patch("[gpu] compute shader 0x%llx recompile took %.0f ms (%zu SPIR-V words, %zu captured regions, total %.1f s)\n", static_cast<unsigned long long>(address), elapsed, compiledResult->spirv.size(), captured.size(), total / 1000);
             }
+            KeepGiantSpirv(compiledResult->specializationId, compiledResult->spirv);
+            if (profile && capture != nullptr) DiffGiantSnapshot(address, compiledResult->spirv.size(), capture->snapshot);
             if (const auto limit = MaxComputeSpirvWords(); limit != 0 && compiledResult->spirv.size() > limit)
                 throw std::runtime_error(std::to_string(compiledResult->spirv.size()) + " SPIR-V words, above APS5_MAX_COMPUTE_SPIRV_WORDS (" + std::to_string(limit) + ")");
         } catch (const DrawCompilePending&) {
