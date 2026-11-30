@@ -24,7 +24,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <map>
 #include <optional>
+#include <string>
 
 namespace AgcDriver::DriverDetail {
 
@@ -498,6 +500,72 @@ ReferencedProgramScan ReferencedPrograms(std::span<const std::uint32_t> commands
     return scan;
 }
 
+static void TraceUpcomingPrograms(const Submission& submission, const char* kind, std::uint64_t source) {
+    static const std::size_t minimum = [] {
+        const char* text = std::getenv("APS5_TRACE_UPCOMING_PROGRAMS");
+        return text != nullptr ? static_cast<std::size_t>(std::strtoull(text, nullptr, 10)) : std::size_t{0};
+    }();
+    static std::atomic<std::uint64_t> lastHash{0};
+    static std::atomic<std::uint32_t> reports{0};
+    if (minimum == 0 || submission.queue != 0) return;
+    std::optional<std::uint32_t> low;
+    std::optional<std::uint32_t> high;
+    std::vector<std::uint64_t> order;
+    std::map<std::uint64_t, std::uint32_t> dispatches;
+    std::size_t total = 0;
+    std::size_t unset = 0;
+    std::size_t conditional = 0;
+    std::size_t guardedEnd = 0;
+    std::uint64_t hash = 0xcbf29ce484222325ull;
+    const std::span<const std::uint32_t> commands(submission.commands);
+    const auto write = [&](std::uint32_t offset, std::uint32_t value) {
+        if (offset == 0x20cu) low = value;
+        else if (offset == 0x20du) high = value;
+    };
+    for (std::size_t cursor = 0; cursor < commands.size(); cursor += Pm4::PacketWords(commands[cursor])) {
+        const auto header = commands[cursor];
+        if ((header >> 30u) != 3u) continue;
+        const auto opcode = (header >> 8u) & 0xffu;
+        const auto words = std::min<std::size_t>(Pm4::PacketWords(header), commands.size() - cursor);
+        if (opcode == 0x22u && words == 5) guardedEnd = std::max(guardedEnd, cursor + words + Pm4::ConditionalWords(commands.subspan(cursor, words)));
+        if (opcode == 0x76u && words >= 3) {
+            const auto packet = commands.subspan(cursor, words);
+            const auto offset = packet[1] & ~0x70000000u;
+            for (std::size_t i = 2; i < words; ++i) write(offset + static_cast<std::uint32_t>(i - 2), packet[i]);
+        } else if (opcode == 0x63u) {
+            const auto list = submission.registerLists.find(cursor);
+            if (list == submission.registerLists.end() || !Pm4::IndirectRegistersValid(list->second)) continue;
+            for (std::size_t i = 0; i + 1 < list->second.size(); i += 2) write(list->second[i] & ~0x70000000u, list->second[i + 1]);
+        } else if (opcode == 0x15u || opcode == 0x16u) {
+            ++total;
+            if ((header & 1u) != 0 || cursor < guardedEnd) ++conditional;
+            if (!low || !high) {
+                ++unset;
+                continue;
+            }
+            const auto program = (static_cast<std::uint64_t>(*low) << 8u) | (static_cast<std::uint64_t>(*high & 0xffu) << 40u);
+            if (dispatches[program]++ == 0) order.push_back(program);
+            hash = (hash ^ program) * 0x100000001b3ull;
+        }
+    }
+    if (total < minimum || lastHash.exchange(hash) == hash || reports.fetch_add(1) >= 256) return;
+    std::string line = "[upcoming] queue 0x0 " + std::string(kind) + " at 0x";
+    char number[32];
+    std::snprintf(number, sizeof(number), "%llx", static_cast<unsigned long long>(source));
+    line += number;
+    line += ": " + std::to_string(commands.size()) + " dwords, " + std::to_string(total) + " dispatches (" + std::to_string(conditional) + " conditional, " + std::to_string(unset) + " without a program), " + std::to_string(order.size()) + " programs in first-use order\n";
+    for (std::size_t index = 0; index < order.size(); index += 8) {
+        line += "[upcoming]  ";
+        for (std::size_t item = index; item < std::min(order.size(), index + 8); ++item) {
+            std::snprintf(number, sizeof(number), " 0x%llx", static_cast<unsigned long long>(order[item]));
+            line += number;
+            if (const auto count = dispatches[order[item]]; count > 1) line += "x" + std::to_string(count);
+        }
+        line += "\n";
+    }
+    std::fputs(line.c_str(), stderr);
+}
+
 void Driver::readRegisterLists(Submission& submission) {
     submission.registerLists.clear();
     for (std::size_t cursor = 0; cursor < submission.commands.size(); cursor += Pm4::PacketWords(submission.commands[cursor])) {
@@ -824,6 +892,7 @@ void Driver::executeRewindTail(const Submission& stalled) {
     if (APS5_ENABLE_TIMING_LOG) tail.copiedAt = std::chrono::steady_clock::now();
     validate(tail, stalled.rewindTail);
     readRegisterLists(tail);
+    TraceUpcomingPrograms(tail, "rewind tail", reinterpret_cast<std::uintptr_t>(stalled.rewindTail));
     const auto scan = ReferencedPrograms(tail.commands, tail.registerLists);
     std::shared_ptr<const ShaderRegistry> registry;
     {
@@ -893,6 +962,7 @@ void Driver::Submit(const Packet* packet, std::uint32_t queue, bool cpuFlip) {
     if (APS5_ENABLE_TIMING_LOG) submission.copiedAt = std::chrono::steady_clock::now();
     validate(submission, descriptor.addr);
     readRegisterLists(submission);
+    TraceUpcomingPrograms(submission, "submit", reinterpret_cast<std::uintptr_t>(descriptor.addr));
     if (APS5_ENABLE_TIMING_LOG) submission.validatedAt = std::chrono::steady_clock::now();
     waitForFlipRoom(submission);
     const bool holdsWork = holdFlipBehindWorker(submission, cpuFlip);
