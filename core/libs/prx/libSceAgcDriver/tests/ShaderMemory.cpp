@@ -36,6 +36,9 @@
 #include "BdaAbi.hpp"
 #include "ImageTableAbi.hpp"
 #include "ShaderDiskCache.hpp"
+#include "RdnaDecoder/DiagnosticSink.hpp"
+#include <cstdio>
+#include <mutex>
 #include <limits>
 #include <spirv/unified1/spirv.hpp>
 #include <algorithm>
@@ -6338,6 +6341,230 @@ void verifyResultMemoImageAddress() {
         }
         std::cout << label << (masking ? "moved, swapped and relocated images were patched" : "moved, swapped and relocated images were materialized") << " into results equal to fresh ones; " << std::size(changes) << " other T# changes and a repeated image missed\n";
     }
+}
+
+TableGuest& resultMemoTableGuest() {
+    static TableTexture textures[2];
+    alignas(4096) static TableGuest guest;
+    auto& heap = guest.heap;
+    std::fill(heap.begin(), heap.end(), std::array<std::uint32_t, 8>{});
+    heap[0] = TableT(textures[0].bytes.data(), TableFormat8888UNorm, TableType2D);
+    heap[1] = TableT(textures[1].bytes.data(), TableFormat8888UNorm, TableType2D);
+    heap[3] = heap[0];
+    FillTableSrt(guest, heap.data(), 32u, 4u);
+    return guest;
+}
+
+void verifyResultMemoDifference() {
+    using namespace ShaderRecompiler;
+    auto& guest = resultMemoTableGuest();
+    const auto userData = TableUserData(guest);
+    const auto compiled = CompileTable(TableRequest(TableWholeCode, userData));
+    const auto& full = *compiled.result;
+    const auto* images = TableBinding(full, DescriptorRole::ImageTable);
+    require(images != nullptr && !full.imageTableReadRanges.empty() && !full.imageTableRanges.empty() && !full.spirv.empty(), "result memo difference: the table program has no module, image table binding or table ranges");
+    require(images->count != 0u && images->imageShapes.size() == images->count && images->imageSamplers.size() == images->count && !images->guestDescriptor.empty(), "result memo difference: the image table binding has no descriptor words, per-element shapes or sampler masks to change");
+    const auto table = static_cast<std::size_t>(images - full.bindings.data());
+    require(PatchedResultDifference(full, full).empty(), "result memo difference: a result differs from itself");
+    auto toggled = full;
+    toggled.cacheHit = !toggled.cacheHit;
+    require(PatchedResultDifference(toggled, full).empty(), "result memo difference: a result that differs only in whether its variant came from the cache was reported");
+    std::vector<std::string> wrong;
+    const auto expect = [&](const std::string& field, const std::string& change, const RecompileResult& changed, const RecompileResult& base) {
+        const auto difference = PatchedResultDifference(changed, base);
+        if (difference != field) wrong.push_back(change + " was reported as " + (difference.empty() ? std::string("nothing") : difference));
+    };
+    const auto flip = [](ElementFlags& flags) {
+        if (flags.empty()) flags.push_back(true);
+        else flags[0] = !flags[0];
+    };
+    using Change = std::pair<const char*, std::function<void(RecompileResult&)>>;
+    const Change changes[] = {
+        {"vertexInputPatches", [](RecompileResult& result) { result.vertexInputPatches.push_back({.location = 1u, .word = 2u, .values = {3u, 4u, 5u}}); }},
+        {"spirv", [](RecompileResult& result) {
+             auto words = result.spirv.Copy();
+             words.back() ^= 1u;
+             result.spirv = InternSpirv(std::move(words));
+         }},
+        {"memoryOffsetDword", [](RecompileResult& result) { ++result.memoryOffsetDword; }},
+        {"shaderDataDwords", [](RecompileResult& result) { ++result.shaderDataDwords; }},
+        {"imageMetadataDword", [](RecompileResult& result) { ++result.imageMetadataDword; }},
+        {"runtimeImageCount", [](RecompileResult& result) { ++result.runtimeImageCount; }},
+        {"runtimeImageResources", [](RecompileResult& result) { result.runtimeImageResources.push_back(7u); }},
+        {"registrationModule", [](RecompileResult& result) { result.registrationModule = !result.registrationModule; }},
+        {"bdaAbiVersion", [](RecompileResult& result) { ++result.bdaAbiVersion; }},
+        {"windowLaneGuards", [](RecompileResult& result) { ++result.windowLaneGuards; }},
+        {"descriptorFaults", [](RecompileResult& result) { ++result.descriptorFaults; }},
+        {"runtimeAbiVersion", [](RecompileResult& result) { ++result.runtimeAbiVersion; }},
+        {"vertexInputs", [](RecompileResult& result) { result.vertexInputs.push_back({.location = 1u, .components = 4u, .fetchIndex = 2u}); }},
+        {"vertexOffsetSgpr", [](RecompileResult& result) { ++result.vertexOffsetSgpr; }},
+        {"instanceOffsetSgpr", [](RecompileResult& result) { ++result.instanceOffsetSgpr; }},
+        {"vertexOffsetShared", [](RecompileResult& result) { result.vertexOffsetShared = !result.vertexOffsetShared; }},
+        {"instanceOffsetShared", [](RecompileResult& result) { result.instanceOffsetShared = !result.instanceOffsetShared; }},
+        {"vertexOffsetConflict", [](RecompileResult& result) { result.vertexOffsetConflict = !result.vertexOffsetConflict; }},
+        {"instanceOffsetConflict", [](RecompileResult& result) { result.instanceOffsetConflict = !result.instanceOffsetConflict; }},
+        {"hostSubgroupSize", [](RecompileResult& result) { result.hostSubgroupSize ^= 96u; }},
+        {"fullSubgroups", [](RecompileResult& result) { result.fullSubgroups = !result.fullSubgroups; }},
+        {"functionLdsBuffer", [](RecompileResult& result) { result.functionLdsBuffer = !result.functionLdsBuffer; }},
+        {"meshWindowBuffer", [](RecompileResult& result) { result.meshWindowBuffer = !result.meshWindowBuffer; }},
+        {"dispatchThreadLimit", [](RecompileResult& result) { result.dispatchThreadLimit = !result.dispatchThreadLimit; }},
+        {"splitStateLanes", [](RecompileResult& result) { ++result.splitStateLanes; }},
+        {"scratchPoolSlotDwords", [](RecompileResult& result) { ++result.scratchPoolSlotDwords; }},
+        {"parameterExports", [](RecompileResult& result) { result.parameterExports.push_back(3u); }},
+        {"fragmentParameters", [](RecompileResult& result) { result.fragmentParameters.push_back({.location = 1u, .sourceLocation = 2u, .flat = true, .perVertex = false}); }},
+        {"barycentricEmulation", [](RecompileResult& result) { result.barycentricEmulation.active = !result.barycentricEmulation.active; }},
+        {"meshBarycentrics", [](RecompileResult& result) {
+             if (result.meshBarycentrics) result.meshBarycentrics.reset();
+             else result.meshBarycentrics.emplace();
+         }},
+        {"stencilReferences", [](RecompileResult& result) { result.stencilReferences.push_back(5u); }},
+        {"stencilReplaySafe", [](RecompileResult& result) { result.stencilReplaySafe = !result.stencilReplaySafe; }},
+        {"bdaWrites", [](RecompileResult& result) { result.bdaWrites = !result.bdaWrites; }},
+        {"layerReplaySafe", [](RecompileResult& result) { result.layerReplaySafe = !result.layerReplaySafe; }},
+        {"stencilReferenceDword", [](RecompileResult& result) { result.stencilReferenceDword ^= 1u; }},
+        {"bindlessHeap", [](RecompileResult& result) { result.bindlessHeap = !result.bindlessHeap; }},
+        {"variantId", [](RecompileResult& result) { result.variantId ^= 1u; }},
+        {"specialization", [](RecompileResult& result) { result.specialization.push_back({.id = 7u, .value = 1u}); }},
+        {"specializationId", [](RecompileResult& result) { result.specializationId ^= 1u; }},
+        {"pushConstants", [](RecompileResult& result) { result.pushConstants.push_back(std::byte{1}); }},
+        {"readsDepthRemapPush", [](RecompileResult& result) { result.readsDepthRemapPush = !result.readsDepthRemapPush; }},
+        {"vertexAttributes", [](RecompileResult& result) { result.vertexAttributes.push_back({0u, 4u, {{1u, 2u, 3u, 4u}}, 0u}); }},
+        {"userDataRegisterReads", [](RecompileResult& result) { result.userDataRegisterReads ^= 1u << 5u; }},
+        {"poisonedSrtReads", [](RecompileResult& result) { ++result.poisonedSrtReads; }},
+        {"imageTablePoison", [](RecompileResult& result) { result.imageTablePoison.push_back({}); }},
+        {"imageTableRanges", [](RecompileResult& result) { result.imageTableRanges[0].second += 32u; }},
+        {"imageTableReadRanges", [](RecompileResult& result) {
+             if (result.imageTableReadRanges[0].empty()) result.imageTableReadRanges[0].push_back({0u, 32u});
+             else result.imageTableReadRanges[0][0].second += 32u;
+         }},
+        {"imageTableShader", [](RecompileResult& result) { result.imageTableShader ^= 1u; }},
+        {"imageTableFaults", [](RecompileResult& result) { ++result.imageTableFaults; }},
+        {"bindlessTables", [](RecompileResult& result) { result.bindlessTables.push_back({.base = 0x10000u, .records = 4u}); }},
+        {"workgroupMemoryDwords", [](RecompileResult& result) { ++result.workgroupMemoryDwords; }},
+        {"shaderDataUserWords", [](RecompileResult& result) { result.shaderDataUserWords.push_back(9u); }},
+        {"bindings", [](RecompileResult& result) {
+             auto extra = result.bindings.front();
+             result.bindings.push_back(std::move(extra));
+         }},
+    };
+    for (const auto& [field, change] : changes) {
+        auto changed = full;
+        change(changed);
+        expect(field, field, changed, full);
+    }
+    using BindingChange = std::pair<const char*, std::function<void(DescriptorBinding&)>>;
+    const BindingChange bindingChanges[] = {
+        {"kind", [](DescriptorBinding& changed) { changed.kind = changed.kind == DescriptorKind::SampledImage ? DescriptorKind::StorageImage : DescriptorKind::SampledImage; }},
+        {"role", [](DescriptorBinding& changed) { changed.role = changed.role == DescriptorRole::ImageTable ? DescriptorRole::SamplerTable : DescriptorRole::ImageTable; }},
+        {"descriptorSet", [](DescriptorBinding& changed) { changed.descriptorSet ^= 1u; }},
+        {"binding", [](DescriptorBinding& changed) { changed.binding ^= 1u; }},
+        {"count", [](DescriptorBinding& changed) { ++changed.count; }},
+        {"guestDescriptor", [](DescriptorBinding& changed) { changed.guestDescriptor[0] ^= 1u; }},
+        {"readOnly", [](DescriptorBinding& changed) { changed.readOnly = !changed.readOnly; }},
+        {"imageShape", [](DescriptorBinding& changed) { changed.imageShape = changed.imageShape == DescriptorImageShape::Image3D ? DescriptorImageShape::Image2D : DescriptorImageShape::Image3D; }},
+        {"samplerDepthCompare", [&](DescriptorBinding& changed) { flip(changed.samplerDepthCompare); }},
+        {"imageWritten", [&](DescriptorBinding& changed) { flip(changed.imageWritten); }},
+        {"imageDepthCompare", [&](DescriptorBinding& changed) { flip(changed.imageDepthCompare); }},
+        {"imageAtomic", [&](DescriptorBinding& changed) { flip(changed.imageAtomic); }},
+        {"imageAtomic64", [&](DescriptorBinding& changed) { flip(changed.imageAtomic64); }},
+        {"imageUintStorage", [&](DescriptorBinding& changed) { flip(changed.imageUintStorage); }},
+        {"imageShapes", [](DescriptorBinding& changed) { changed.imageShapes[0] = changed.imageShapes[0] == DescriptorImageShape::Image3D ? DescriptorImageShape::Image2D : DescriptorImageShape::Image3D; }},
+        {"bufferAtomic", [&](DescriptorBinding& changed) { flip(changed.bufferAtomic); }},
+        {"bufferWritten", [&](DescriptorBinding& changed) { flip(changed.bufferWritten); }},
+        {"samplerUnnormalized", [&](DescriptorBinding& changed) { flip(changed.samplerUnnormalized); }},
+        {"samplerIntegerBorder", [&](DescriptorBinding& changed) { flip(changed.samplerIntegerBorder); }},
+        {"samplerCoordinatesIgnored", [&](DescriptorBinding& changed) { flip(changed.samplerCoordinatesIgnored); }},
+        {"imageUnnormalized", [&](DescriptorBinding& changed) { flip(changed.imageUnnormalized); }},
+        {"imageUnnormalizedBaseLevel", [&](DescriptorBinding& changed) { flip(changed.imageUnnormalizedBaseLevel); }},
+        {"imageSamplers", [](DescriptorBinding& changed) { changed.imageSamplers[0] ^= 2u; }},
+        {"bufferRead", [&](DescriptorBinding& changed) { flip(changed.bufferRead); }},
+        {"bufferExtent", [](DescriptorBinding& changed) { changed.bufferExtent.push_back(64u); }},
+        {"bufferReadBound", [](DescriptorBinding& changed) { changed.bufferReadBound.push_back(64u); }},
+        {"imageOverwrites", [](DescriptorBinding& changed) { changed.imageOverwrites.push_back({.proved = true}); }},
+    };
+    for (const auto& [field, change] : bindingChanges) {
+        auto changed = full;
+        change(changed.bindings.at(table));
+        const auto name = "bindings[" + std::to_string(table) + "]." + field;
+        expect(name, name, changed, full);
+    }
+    auto withElements = full;
+    withElements.imageTablePoison.push_back({.words = {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u}, .dwordCount = 8u, .resource = 3u, .reason = 2u});
+    withElements.vertexAttributes.push_back({.location = 1u, .components = 4u, .resource = {{1u, 2u, 3u, 4u}}, .fetchIndex = 2u, .formatComponents = 4u});
+    require(PatchedResultDifference(withElements, withElements).empty(), "result memo difference: a result with an image table poison entry and a vertex attribute differs from itself");
+    struct ElementChange {
+        const char* field;
+        const char* member;
+        std::function<void(ImageTableEntryPoison&, VertexAttribute&)> change;
+    };
+    const ElementChange elementChanges[] = {
+        {"imageTablePoison", "words", [](ImageTableEntryPoison& poison, VertexAttribute&) { poison.words[7] ^= 1u; }},
+        {"imageTablePoison", "dwordCount", [](ImageTableEntryPoison& poison, VertexAttribute&) { --poison.dwordCount; }},
+        {"imageTablePoison", "resource", [](ImageTableEntryPoison& poison, VertexAttribute&) { ++poison.resource; }},
+        {"imageTablePoison", "reason", [](ImageTableEntryPoison& poison, VertexAttribute&) { poison.reason ^= 1u; }},
+        {"vertexAttributes", "location", [](ImageTableEntryPoison&, VertexAttribute& attribute) { ++attribute.location; }},
+        {"vertexAttributes", "components", [](ImageTableEntryPoison&, VertexAttribute& attribute) { --attribute.components; }},
+        {"vertexAttributes", "resource.fields", [](ImageTableEntryPoison&, VertexAttribute& attribute) { attribute.resource.fields[3] ^= 1u; }},
+        {"vertexAttributes", "fetchIndex", [](ImageTableEntryPoison&, VertexAttribute& attribute) { ++attribute.fetchIndex; }},
+        {"vertexAttributes", "formatComponents", [](ImageTableEntryPoison&, VertexAttribute& attribute) { --attribute.formatComponents; }},
+    };
+    for (const auto& [field, member, change] : elementChanges) {
+        auto changed = withElements;
+        change(changed.imageTablePoison.back(), changed.vertexAttributes.back());
+        expect(field, std::string(field) + " element " + member, changed, withElements);
+    }
+    std::string report;
+    for (const auto& line : wrong) report += "\n  " + line;
+    require(wrong.empty(), ("result memo difference: " + std::to_string(wrong.size()) + " single-field changes were not named by the field that changed:" + report).c_str());
+    std::cout << "result memo difference: " << std::size(changes) << " result fields, " << std::size(bindingChanges) << " binding fields and " << std::size(elementChanges) << " table poison and vertex attribute members, each changed alone on a materialized image table result, are each named, and a copy that differs only in cacheHit is equal\n";
+}
+
+void verifyResultMemoProfile() {
+    using namespace ShaderRecompiler;
+    static std::mutex linesMutex;
+    static std::vector<std::string> lines;
+    static const DiagnosticSink sink{.profileLine = [](const char* text) {
+        std::lock_guard lock(linesMutex);
+        lines.emplace_back(text);
+    }};
+    SetDiagnosticSink(&sink);
+    auto& guest = resultMemoTableGuest();
+    auto& srt = guest.srt;
+    const auto userData = TableUserData(guest);
+    const auto request = TableRequest(TableWholeCode, userData);
+    const auto first = CompileTable(request);
+    alignas(16) static std::array<std::uint32_t, 4> otherOutput{};
+    const auto otherOutputV = TableV(otherOutput.data(), 0u, static_cast<std::uint32_t>(sizeof(otherOutput)));
+    const std::array<std::uint32_t, 4> outputV{srt[12], srt[13], srt[14], srt[15]};
+    std::copy(otherOutputV.begin(), otherOutputV.end(), srt.begin() + 12);
+    const auto second = CompileTable(request);
+    std::copy(outputV.begin(), outputV.end(), srt.begin() + 12);
+    require(second.result != first.result, "result memo profile: a dispatch with another output buffer was served from the memo");
+    std::this_thread::sleep_for(std::chrono::milliseconds(10500));
+    const auto repeat = CompileTable(request);
+    SetDiagnosticSink(nullptr);
+    require(repeat.result == first.result, "result memo profile: the first dispatch repeated missed the memo");
+    std::string line;
+    {
+        std::lock_guard lock(linesMutex);
+        for (const auto& candidate : lines) {
+            if (candidate.starts_with("[recompile] result memo (10 s): ")) line = candidate;
+        }
+    }
+    require(!line.empty(), "result memo profile: no result memo line was printed 10 s after the first miss");
+    unsigned long long hits = 0, patched = 0, misses = 0, evictions = 0, mismatches = 0, trimmed = 0, held = 0, full = 0, shared = 0;
+    double hitShare = 0, patchedShare = 0, populate = 0, populateTotal = 0, patch = 0, patchTotal = 0, mebibytes = 0;
+    std::array<double, 5> perMiss{}, inTotal{};
+    const auto fields = std::sscanf(line.c_str(), "[recompile] result memo (10 s): %llu hits, %llu patched, %llu misses (%lf%% hits, %lf%% patched), Populate %lf us per miss / %lf ms in total, patch %lf us each / %lf ms in total, %llu evictions, %llu patch mismatches, %llu trimmed; %llu results held, %lf MiB; split per miss / in total: plan %lf us / %lf ms, tables %lf us / %lf ms, builder %lf us / %lf ms, bindless %lf us / %lf ms, other %lf us / %lf ms; table resolutions %llu in full, %llu shared",
+        &hits, &patched, &misses, &hitShare, &patchedShare, &populate, &populateTotal, &patch, &patchTotal, &evictions, &mismatches, &trimmed, &held, &mebibytes,
+        &perMiss[0], &inTotal[0], &perMiss[1], &inTotal[1], &perMiss[2], &inTotal[2], &perMiss[3], &inTotal[3], &perMiss[4], &inTotal[4], &full, &shared);
+    require(fields == 26, ("result memo profile: the line does not keep its fields and end with the materialization split (" + std::to_string(fields) + " of 26 fields read): " + line).c_str());
+    require(misses == 2u && hits >= 1u && patched == 0u, ("result memo profile: the line does not count two misses and a hit: " + line).c_str());
+    require(perMiss[0] > 0.0 && perMiss[1] > 0.0 && perMiss[2] > 0.0, ("result memo profile: the plan, table resolution or binding builder time is zero: " + line).c_str());
+    require(full == 1u && shared == 1u, ("result memo profile: the first miss did not resolve its table in full and the second take the shared resolution: " + line).c_str());
+    const auto split = perMiss[0] + perMiss[1] + perMiss[2] + perMiss[3] + perMiss[4];
+    require(split <= populate + 0.3 && split >= populate - 0.3, ("result memo profile: the split does not add up to the Populate time per miss: " + line).c_str());
+    std::cout << "result memo profile: " << line;
 }
 
 void verifyImageTableSrtKey() {
@@ -14319,6 +14546,16 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--result-memo-image-address") {
             verifyResultMemoImageAddress();
             std::cout << "A dispatch whose images differ from a memoized one only in their base and metadata addresses gets the memoized result with those addresses, equal to a fresh one\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--result-memo-difference") {
+            verifyResultMemoDifference();
+            std::cout << "The masked result memo verifier names every result field that differs from a fresh materialization\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--result-memo-profile") {
+            verifyResultMemoProfile();
+            std::cout << "The result memo report splits the materialization time of a miss and counts full and shared table resolutions\n";
             return 0;
         }
         if (argc == 2 && (std::string_view(argv[1]) == "--region-merge" || std::string_view(argv[1]) == "--region-merge-bench")) {

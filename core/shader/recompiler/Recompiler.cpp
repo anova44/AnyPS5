@@ -463,6 +463,15 @@ struct MemoPatch {
     bool valid = false;
 };
 
+struct MaterializeTimes {
+    std::uint64_t plan = 0;
+    std::uint64_t tables = 0;
+    std::uint64_t builder = 0;
+    std::uint64_t bindless = 0;
+    bool resolved = false;
+    bool shared = false;
+};
+
 struct ResultMemoEntry {
     std::uint64_t variantId = 0;
     std::uint64_t hash = 0;
@@ -1622,7 +1631,15 @@ bool declaresAtomicLockTable(std::span<const std::uint32_t> words) {
     return false;
 }
 
-RecompileResult materializeResult(const CompiledVariant& variant, const RecompileRequest& request, const ResourceSnapshot& captured, bool registrationDefaults = false, MemoPatch* patch = nullptr) {
+std::uint64_t lapNanoseconds(std::chrono::steady_clock::time_point& mark) {
+    const auto now = std::chrono::steady_clock::now();
+    const auto elapsed = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - mark).count());
+    mark = now;
+    return elapsed;
+}
+
+RecompileResult materializeResult(const CompiledVariant& variant, const RecompileRequest& request, const ResourceSnapshot& captured, bool registrationDefaults = false, MemoPatch* patch = nullptr, MaterializeTimes* times = nullptr) {
+    auto mark = times != nullptr ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     ResourceSnapshot merged;
     const auto& snapshot = mergeTargetImage(variant, request, captured, registrationDefaults, merged);
     RecompileResult result;
@@ -1791,10 +1808,16 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
     } else {
         result.spirv = artifact.spirv;
     }
-    const auto resolved = ResourceMaterializer::ResolveImageTablesShared(variant.info.info, snapshot, artifact.variantId);
+    if (times != nullptr) times->plan = lapNanoseconds(mark);
+    const auto resolved = ResourceMaterializer::ResolveImageTablesShared(variant.info.info, snapshot, artifact.variantId, times != nullptr ? &times->shared : nullptr);
+    if (times != nullptr) {
+        times->tables = lapNanoseconds(mark);
+        times->resolved = !snapshot.tables.tables.empty();
+    }
     const auto& tables = *resolved;
     BindingAllocationResult bindings;
     DescriptorBindingBuilder{}.Populate(bindings, variant.bindings, *bindingPlan, variant.info.userDataBase, snapshot, partialThreads(request), &tables);
+    if (times != nullptr) times->builder = lapNanoseconds(mark);
     if (patch != nullptr) recordMemoPatch(*patch, *bindingPlan, variant, captured.images.size());
     result.workgroupMemoryDwords = WorkgroupMemoryStrideDwords(variant.info.info);
     result.bindings = std::move(bindings.bindings);
@@ -1849,7 +1872,11 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
         result.imageTableFaults = tables.faults;
     }
     dumpFinalSpirv(request, result);
-    if (artifact.bindlessHeap) result.bindlessTables = ResourceMaterializer::BindlessTables(variant.info.info, variant.info.stage, snapshot);
+    if (artifact.bindlessHeap) {
+        if (times != nullptr) static_cast<void>(lapNanoseconds(mark));
+        result.bindlessTables = ResourceMaterializer::BindlessTables(variant.info.info, variant.info.stage, snapshot);
+        if (times != nullptr) times->bindless = lapNanoseconds(mark);
+    }
     return result;
 }
 
@@ -2095,6 +2122,7 @@ ResultMemoEntry* memoSet(const std::unique_ptr<ResultMemoTable>& table, std::uin
 
 struct ResultMemoCounters {
     std::atomic<std::uint64_t> hits{0}, patched{0}, misses{0}, evictions{0}, trimmed{0}, populateNanoseconds{0}, patchNanoseconds{0}, mismatches{0};
+    std::atomic<std::uint64_t> planNanoseconds{0}, tableNanoseconds{0}, builderNanoseconds{0}, bindlessNanoseconds{0}, fullResolutions{0}, sharedResolutions{0};
     std::atomic<std::int64_t> lastReport{0};
     std::atomic<std::uint64_t> clock{0}, heldBytes{0}, heldEntries{0};
 };
@@ -2147,21 +2175,38 @@ void applyMemoPatch(RecompileResult& result, const MemoPatch& patch, const Resou
     result.poisonedSrtReads = static_cast<std::uint32_t>(snapshot.srtPoison.size()) + snapshot.nullRootReads;
 }
 
-const char* patchedResultDifference(const RecompileResult& patched, const RecompileResult& full) {
-    if (patched.bindings.size() != full.bindings.size()) return "binding count";
-    if (patched.pushConstants != full.pushConstants) return "push constants";
-    if (patched.specializationId != full.specializationId || patched.spirv.ContentHash() != full.spirv.ContentHash()) return "module";
-    if (patched.poisonedSrtReads != full.poisonedSrtReads) return "poisoned SRT reads";
-    if (patched.shaderDataUserWords != full.shaderDataUserWords) return "shader data user words";
-    if (patched.specialization.size() != full.specialization.size()) return "specialization";
-    for (std::size_t index = 0; index < patched.specialization.size(); ++index) {
-        if (patched.specialization[index].id != full.specialization[index].id || patched.specialization[index].value != full.specialization[index].value) return "specialization";
-    }
-    for (std::size_t index = 0; index < patched.bindings.size(); ++index) {
-        const auto& left = patched.bindings[index];
-        const auto& right = full.bindings[index];
-        if (left.role != right.role || left.binding != right.binding || left.count != right.count) return "binding shape";
-        if (left.guestDescriptor != right.guestDescriptor) return "binding words";
+const char* bindingDifference(const DescriptorBinding& left, const DescriptorBinding& right) {
+    const std::pair<const char*, bool> fields[] = {
+        {"kind", left.kind == right.kind},
+        {"role", left.role == right.role},
+        {"descriptorSet", left.descriptorSet == right.descriptorSet},
+        {"binding", left.binding == right.binding},
+        {"count", left.count == right.count},
+        {"guestDescriptor", left.guestDescriptor == right.guestDescriptor},
+        {"readOnly", left.readOnly == right.readOnly},
+        {"imageShape", left.imageShape == right.imageShape},
+        {"samplerDepthCompare", left.samplerDepthCompare == right.samplerDepthCompare},
+        {"imageWritten", left.imageWritten == right.imageWritten},
+        {"imageDepthCompare", left.imageDepthCompare == right.imageDepthCompare},
+        {"imageAtomic", left.imageAtomic == right.imageAtomic},
+        {"imageAtomic64", left.imageAtomic64 == right.imageAtomic64},
+        {"imageUintStorage", left.imageUintStorage == right.imageUintStorage},
+        {"imageShapes", left.imageShapes == right.imageShapes},
+        {"bufferAtomic", left.bufferAtomic == right.bufferAtomic},
+        {"bufferWritten", left.bufferWritten == right.bufferWritten},
+        {"samplerUnnormalized", left.samplerUnnormalized == right.samplerUnnormalized},
+        {"samplerIntegerBorder", left.samplerIntegerBorder == right.samplerIntegerBorder},
+        {"samplerCoordinatesIgnored", left.samplerCoordinatesIgnored == right.samplerCoordinatesIgnored},
+        {"imageUnnormalized", left.imageUnnormalized == right.imageUnnormalized},
+        {"imageUnnormalizedBaseLevel", left.imageUnnormalizedBaseLevel == right.imageUnnormalizedBaseLevel},
+        {"imageSamplers", left.imageSamplers == right.imageSamplers},
+        {"bufferRead", left.bufferRead == right.bufferRead},
+        {"bufferExtent", left.bufferExtent == right.bufferExtent},
+        {"bufferReadBound", left.bufferReadBound == right.bufferReadBound},
+        {"imageOverwrites", left.imageOverwrites == right.imageOverwrites},
+    };
+    for (const auto& [name, same] : fields) {
+        if (!same) return name;
     }
     return nullptr;
 }
@@ -2294,11 +2339,11 @@ void trimResultMemo(std::uint64_t budget) {
 }
 
 void verifyPatchedResult(const RecompileResult& patched, const RecompileResult& full, std::uint64_t variantId) {
-    const auto* difference = patchedResultDifference(patched, full);
-    if (difference == nullptr) return;
+    const auto difference = PatchedResultDifference(patched, full);
+    if (difference.empty()) return;
     resultMemoCounters().mismatches.fetch_add(1, std::memory_order_relaxed);
     static std::atomic<std::uint32_t> printed{0};
-    if (const auto index = printed.fetch_add(1, std::memory_order_relaxed); index < 20u) std::fprintf(stderr, "[recompile] masked result memo mismatch %u: variant %016llx differs in its %s\n", index + 1u, static_cast<unsigned long long>(variantId), difference);
+    if (const auto index = printed.fetch_add(1, std::memory_order_relaxed); index < 20u) std::fprintf(stderr, "[recompile] masked result memo mismatch %u: variant %016llx differs in its %s\n", index + 1u, static_cast<unsigned long long>(variantId), difference.c_str());
 }
 
 void reportResultMemo() {
@@ -2320,8 +2365,18 @@ void reportResultMemo() {
     const auto populate = counters.populateNanoseconds.exchange(0, std::memory_order_relaxed);
     const auto patching = counters.patchNanoseconds.exchange(0, std::memory_order_relaxed);
     const auto mismatches = counters.mismatches.exchange(0, std::memory_order_relaxed);
+    const auto plan = counters.planNanoseconds.exchange(0, std::memory_order_relaxed);
+    const auto tables = counters.tableNanoseconds.exchange(0, std::memory_order_relaxed);
+    const auto builder = counters.builderNanoseconds.exchange(0, std::memory_order_relaxed);
+    const auto bindless = counters.bindlessNanoseconds.exchange(0, std::memory_order_relaxed);
+    const auto fullResolutions = counters.fullResolutions.exchange(0, std::memory_order_relaxed);
+    const auto sharedResolutions = counters.sharedResolutions.exchange(0, std::memory_order_relaxed);
+    const auto split = plan + tables + builder + bindless;
+    const auto other = populate > split ? populate - split : 0u;
     const auto total = static_cast<double>(hits + patched + misses);
-    ProfileLine("[recompile] result memo (10 s): %llu hits, %llu patched, %llu misses (%.1f%% hits, %.1f%% patched), Populate %.1f us per miss / %.1f ms in total, patch %.1f us each / %.1f ms in total, %llu evictions, %llu patch mismatches, %llu trimmed; %llu results held, %.1f MiB\n", static_cast<unsigned long long>(hits), static_cast<unsigned long long>(patched), static_cast<unsigned long long>(misses), total != 0.0 ? 100.0 * static_cast<double>(hits) / total : 0.0, total != 0.0 ? 100.0 * static_cast<double>(patched) / total : 0.0, misses != 0 ? static_cast<double>(populate) / 1000.0 / static_cast<double>(misses) : 0.0, static_cast<double>(populate) / 1e6, patched != 0 ? static_cast<double>(patching) / 1000.0 / static_cast<double>(patched) : 0.0, static_cast<double>(patching) / 1e6, static_cast<unsigned long long>(evictions), static_cast<unsigned long long>(mismatches), static_cast<unsigned long long>(trimmed), static_cast<unsigned long long>(counters.heldEntries.load(std::memory_order_relaxed)), static_cast<double>(counters.heldBytes.load(std::memory_order_relaxed)) / 1048576.0);
+    const auto perMiss = [&](std::uint64_t nanoseconds) { return misses != 0 ? static_cast<double>(nanoseconds) / 1000.0 / static_cast<double>(misses) : 0.0; };
+    const auto milliseconds = [](std::uint64_t nanoseconds) { return static_cast<double>(nanoseconds) / 1e6; };
+    ProfileLine("[recompile] result memo (10 s): %llu hits, %llu patched, %llu misses (%.1f%% hits, %.1f%% patched), Populate %.1f us per miss / %.1f ms in total, patch %.1f us each / %.1f ms in total, %llu evictions, %llu patch mismatches, %llu trimmed; %llu results held, %.1f MiB; split per miss / in total: plan %.1f us / %.1f ms, tables %.1f us / %.1f ms, builder %.1f us / %.1f ms, bindless %.1f us / %.1f ms, other %.1f us / %.1f ms; table resolutions %llu in full, %llu shared\n", static_cast<unsigned long long>(hits), static_cast<unsigned long long>(patched), static_cast<unsigned long long>(misses), total != 0.0 ? 100.0 * static_cast<double>(hits) / total : 0.0, total != 0.0 ? 100.0 * static_cast<double>(patched) / total : 0.0, perMiss(populate), milliseconds(populate), patched != 0 ? static_cast<double>(patching) / 1000.0 / static_cast<double>(patched) : 0.0, milliseconds(patching), static_cast<unsigned long long>(evictions), static_cast<unsigned long long>(mismatches), static_cast<unsigned long long>(trimmed), static_cast<unsigned long long>(counters.heldEntries.load(std::memory_order_relaxed)), static_cast<double>(counters.heldBytes.load(std::memory_order_relaxed)) / 1048576.0, perMiss(plan), milliseconds(plan), perMiss(tables), milliseconds(tables), perMiss(builder), milliseconds(builder), perMiss(bindless), milliseconds(bindless), perMiss(other), milliseconds(other), static_cast<unsigned long long>(fullResolutions), static_cast<unsigned long long>(sharedResolutions));
     auto& plans = resourcePlans();
     const auto interval = TakeResourcePlanInterval();
     ProfileLine("[recompile] resource plans (10 s): %llu reloaded, %llu evicted; %llu plans held, %.1f MiB of a %.1f MiB budget\n", static_cast<unsigned long long>(interval.reloads), static_cast<unsigned long long>(interval.evictions), static_cast<unsigned long long>(plans.heldPlans.load(std::memory_order_relaxed)), static_cast<double>(plans.heldBytes.load(std::memory_order_relaxed)) / 1048576.0, static_cast<double>(resourcePlanBudgetBytes().load(std::memory_order_relaxed)) / 1048576.0);
@@ -2556,8 +2611,16 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
         counters.patched.fetch_add(1, std::memory_order_relaxed);
     } else {
         if (masking) patch = std::make_shared<MemoPatch>();
-        result = std::make_shared<RecompileResult>(materializeResult(*variant, request, snapshot, false, patch.get()));
-        if (profile) counters.populateNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count()), std::memory_order_relaxed);
+        MaterializeTimes times;
+        result = std::make_shared<RecompileResult>(materializeResult(*variant, request, snapshot, false, patch.get(), profile ? &times : nullptr));
+        if (profile) {
+            counters.populateNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count()), std::memory_order_relaxed);
+            counters.planNanoseconds.fetch_add(times.plan, std::memory_order_relaxed);
+            counters.tableNanoseconds.fetch_add(times.tables, std::memory_order_relaxed);
+            counters.builderNanoseconds.fetch_add(times.builder, std::memory_order_relaxed);
+            counters.bindlessNanoseconds.fetch_add(times.bindless, std::memory_order_relaxed);
+            if (times.resolved) (times.shared ? counters.sharedResolutions : counters.fullResolutions).fetch_add(1, std::memory_order_relaxed);
+        }
         counters.misses.fetch_add(1, std::memory_order_relaxed);
     }
     result->cacheHit = cacheHit;
@@ -2695,6 +2758,73 @@ auto recompileReporting(const RecompileRequest& request, Impl&& impl) -> decltyp
     }
 }
 
+}
+
+std::string PatchedResultDifference(const RecompileResult& patched, const RecompileResult& full) {
+    const auto samePoison = std::ranges::equal(patched.imageTablePoison, full.imageTablePoison, [](const ImageTableEntryPoison& left, const ImageTableEntryPoison& right) { return left.words == right.words && left.dwordCount == right.dwordCount && left.resource == right.resource && left.reason == right.reason; });
+    const auto sameAttributes = std::ranges::equal(patched.vertexAttributes, full.vertexAttributes, [](const VertexAttribute& left, const VertexAttribute& right) { return left.location == right.location && left.components == right.components && left.resource.fields == right.resource.fields && left.fetchIndex == right.fetchIndex && left.formatComponents == right.formatComponents; });
+    const std::pair<const char*, bool> fields[] = {
+        {"vertexInputPatches", patched.vertexInputPatches == full.vertexInputPatches},
+        {"spirv", patched.spirv.ContentHash() == full.spirv.ContentHash()},
+        {"memoryOffsetDword", patched.memoryOffsetDword == full.memoryOffsetDword},
+        {"shaderDataDwords", patched.shaderDataDwords == full.shaderDataDwords},
+        {"imageMetadataDword", patched.imageMetadataDword == full.imageMetadataDword},
+        {"runtimeImageCount", patched.runtimeImageCount == full.runtimeImageCount},
+        {"runtimeImageResources", patched.runtimeImageResources == full.runtimeImageResources},
+        {"registrationModule", patched.registrationModule == full.registrationModule},
+        {"bdaAbiVersion", patched.bdaAbiVersion == full.bdaAbiVersion},
+        {"windowLaneGuards", patched.windowLaneGuards == full.windowLaneGuards},
+        {"descriptorFaults", patched.descriptorFaults == full.descriptorFaults},
+        {"runtimeAbiVersion", patched.runtimeAbiVersion == full.runtimeAbiVersion},
+        {"vertexInputs", patched.vertexInputs == full.vertexInputs},
+        {"vertexOffsetSgpr", patched.vertexOffsetSgpr == full.vertexOffsetSgpr},
+        {"instanceOffsetSgpr", patched.instanceOffsetSgpr == full.instanceOffsetSgpr},
+        {"vertexOffsetShared", patched.vertexOffsetShared == full.vertexOffsetShared},
+        {"instanceOffsetShared", patched.instanceOffsetShared == full.instanceOffsetShared},
+        {"vertexOffsetConflict", patched.vertexOffsetConflict == full.vertexOffsetConflict},
+        {"instanceOffsetConflict", patched.instanceOffsetConflict == full.instanceOffsetConflict},
+        {"hostSubgroupSize", patched.hostSubgroupSize == full.hostSubgroupSize},
+        {"fullSubgroups", patched.fullSubgroups == full.fullSubgroups},
+        {"functionLdsBuffer", patched.functionLdsBuffer == full.functionLdsBuffer},
+        {"meshWindowBuffer", patched.meshWindowBuffer == full.meshWindowBuffer},
+        {"dispatchThreadLimit", patched.dispatchThreadLimit == full.dispatchThreadLimit},
+        {"splitStateLanes", patched.splitStateLanes == full.splitStateLanes},
+        {"scratchPoolSlotDwords", patched.scratchPoolSlotDwords == full.scratchPoolSlotDwords},
+        {"parameterExports", patched.parameterExports == full.parameterExports},
+        {"fragmentParameters", patched.fragmentParameters == full.fragmentParameters},
+        {"barycentricEmulation", patched.barycentricEmulation == full.barycentricEmulation},
+        {"meshBarycentrics", patched.meshBarycentrics == full.meshBarycentrics},
+        {"stencilReferences", patched.stencilReferences == full.stencilReferences},
+        {"stencilReplaySafe", patched.stencilReplaySafe == full.stencilReplaySafe},
+        {"bdaWrites", patched.bdaWrites == full.bdaWrites},
+        {"layerReplaySafe", patched.layerReplaySafe == full.layerReplaySafe},
+        {"stencilReferenceDword", patched.stencilReferenceDword == full.stencilReferenceDword},
+        {"bindlessHeap", patched.bindlessHeap == full.bindlessHeap},
+        {"variantId", patched.variantId == full.variantId},
+        {"specialization", patched.specialization == full.specialization},
+        {"specializationId", patched.specializationId == full.specializationId},
+        {"pushConstants", patched.pushConstants == full.pushConstants},
+        {"readsDepthRemapPush", patched.readsDepthRemapPush == full.readsDepthRemapPush},
+        {"vertexAttributes", sameAttributes},
+        {"userDataRegisterReads", patched.userDataRegisterReads == full.userDataRegisterReads},
+        {"poisonedSrtReads", patched.poisonedSrtReads == full.poisonedSrtReads},
+        {"imageTablePoison", samePoison},
+        {"imageTableRanges", patched.imageTableRanges == full.imageTableRanges},
+        {"imageTableReadRanges", patched.imageTableReadRanges == full.imageTableReadRanges},
+        {"imageTableShader", patched.imageTableShader == full.imageTableShader},
+        {"imageTableFaults", patched.imageTableFaults == full.imageTableFaults},
+        {"bindlessTables", patched.bindlessTables == full.bindlessTables},
+        {"workgroupMemoryDwords", patched.workgroupMemoryDwords == full.workgroupMemoryDwords},
+        {"shaderDataUserWords", patched.shaderDataUserWords == full.shaderDataUserWords},
+        {"bindings", patched.bindings.size() == full.bindings.size()},
+    };
+    for (const auto& [name, same] : fields) {
+        if (!same) return name;
+    }
+    for (std::size_t index = 0; index < patched.bindings.size(); ++index) {
+        if (const auto* field = bindingDifference(patched.bindings[index], full.bindings[index])) return "bindings[" + std::to_string(index) + "]." + field;
+    }
+    return {};
 }
 
 std::uint64_t MetadataBytes(const RecompileResult& result) {

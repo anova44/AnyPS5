@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -19,6 +20,8 @@ struct CompiledVariant {
     CompiledBindingLayout bindings;
     CompiledShaderArtifact artifact;
 };
+
+[[nodiscard]] std::string PatchedResultDifference(const RecompileResult& patched, const RecompileResult& full);
 
 }
 
