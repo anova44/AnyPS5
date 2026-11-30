@@ -4969,6 +4969,35 @@ void SetDepthPlaneClearForTest(bool enabled) {
     depthPlaneClearEnabled.store(enabled, std::memory_order_relaxed);
 }
 
+std::vector<std::uint32_t> DepthPlaneWordsForTest(const Context& context, const DepthTarget& target) {
+    std::lock_guard gpu(GuestMemory::GpuMutex());
+    std::lock_guard lock(surfacesMutex());
+    const auto found = std::find_if(surfaces().begin(), surfaces().end(), [&](const auto& surface) { return surface->context.device == context.device && surface->target.address == target.address; });
+    Require(found != surfaces().end(), "DepthPlaneWordsForTest: no depth surface at the target address");
+    const auto& surface = **found;
+    Require(surface.target.samples == 1, "DepthPlaneWordsForTest: the depth surface is multisampled");
+    const auto texels = static_cast<std::size_t>(surface.target.extent.width) * surface.target.extent.height;
+    Buffer words(context, texels * 4u, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    auto* recorder = RecorderFor(context);
+    std::unique_ptr<CommandBatch> batch;
+    if (recorder == nullptr) batch = std::make_unique<CommandBatch>(context);
+    const auto commands = recorder != nullptr ? recorder->Commands() : batch->Handle();
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    const VkBufferImageCopy region{0, 0, 0, {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1}, {0, 0, 0}, {surface.target.extent.width, surface.target.extent.height, 1}};
+    context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(commands, surface.image, VK_IMAGE_LAYOUT_GENERAL, words.Handle(), 1, &region);
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+    if (batch) {
+        batch->SubmitAndWait();
+    } else {
+        recorder->Submit();
+        Check(context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(context.queue), "vkQueueWaitIdle");
+    }
+    words.Invalidate();
+    std::vector<std::uint32_t> result(texels);
+    std::memcpy(result.data(), words.Bytes().data(), texels * 4u);
+    return result;
+}
+
 std::size_t HtileDepthClearBytes_nid_no_patch(std::span<const std::uint32_t> code, std::span<const std::uint32_t> userData, const ShaderRecompiler::ShaderComputeStageInfo& compute, std::span<const std::uint32_t> packet, std::uint64_t indirectArguments) {
     if (userData.size() != 6u || packet.size() < 5u || indirectArguments != 0u || compute.PartialGroups() || !compute.groupIdEnable[0] || compute.threadIdComponentCount == 0u || compute.threadIdComponentCount > 3u) return 0u;
     if (packet[1] == 0u || packet[1] > 0x400000u || packet[2] != 1u || packet[3] != 1u || (packet[4] & 0x23u) != 1u) return 0u;
