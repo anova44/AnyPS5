@@ -6,6 +6,7 @@
 #include <limits>
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstring>
 #include <atomic>
 #include <chrono>
@@ -453,6 +454,8 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
 struct MemoPatch {
     static constexpr std::uint32_t NoBinding = ~0u;
     std::vector<std::pair<std::uint32_t, std::vector<std::uint32_t>>> buffers;
+    std::vector<std::pair<std::uint32_t, std::vector<std::uint32_t>>> images;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> imageMetadata;
     std::vector<std::uint32_t> userWords;
     std::uint32_t shaderData = NoBinding;
     std::uint32_t flattenedSrt = NoBinding;
@@ -1558,7 +1561,7 @@ const ResourceSnapshot& mergeTargetImage(const CompiledVariant& variant, const R
     return merged;
 }
 
-void recordMemoPatch(MemoPatch& patch, const DescriptorBindingPlan& plan, const CompiledVariant& variant) {
+void recordMemoPatch(MemoPatch& patch, const DescriptorBindingPlan& plan, const CompiledVariant& variant, std::size_t capturedImages) {
     const auto& layout = variant.bindings.layout;
     patch = {};
     for (std::size_t index = 0; index < plan.bindings.size(); ++index) {
@@ -1566,6 +1569,12 @@ void recordMemoPatch(MemoPatch& patch, const DescriptorBindingPlan& plan, const 
         const auto position = static_cast<std::uint32_t>(index);
         if (binding.descriptor.role == DescriptorRole::GuestBuffers) {
             patch.buffers.push_back({position, binding.resources});
+        } else if (binding.descriptor.role == DescriptorRole::GuestImages) {
+            std::vector<std::uint32_t> resources(binding.resources.size(), MemoPatch::NoBinding);
+            for (std::size_t element = 0; element < resources.size(); ++element) {
+                if ((binding.inactive.empty() || !binding.inactive[element]) && binding.resources[element] < capturedImages) resources[element] = binding.resources[element];
+            }
+            patch.images.push_back({position, std::move(resources)});
         } else if (binding.descriptor.role == DescriptorRole::FlattenedSrt) {
             patch.flattenedSrt = position;
         } else if (binding.descriptor.role == DescriptorRole::ShaderData) {
@@ -1575,6 +1584,10 @@ void recordMemoPatch(MemoPatch& patch, const DescriptorBindingPlan& plan, const 
     patch.pushData = layout.UsesPushData();
     if (patch.pushData || plan.storageData) {
         for (const auto reg : layout.userDataRegisters) patch.userWords.push_back(reg - variant.info.userDataBase);
+        constexpr auto descriptorDword = static_cast<std::uint32_t>(offsetof(RuntimeAbi::ResourceMetadata, descriptor) / sizeof(std::uint32_t));
+        for (const auto& entry : plan.imageMetadata) {
+            if (entry.resource < capturedImages) patch.imageMetadata.push_back({entry.offset + descriptorDword, entry.resource});
+        }
     }
     patch.valid = layout.userDataRegisters.size() <= layout.DispatchThreadLimitDword() && (patch.userWords.empty() || patch.pushData || patch.shaderData != MemoPatch::NoBinding);
 }
@@ -1782,7 +1795,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
     const auto& tables = *resolved;
     BindingAllocationResult bindings;
     DescriptorBindingBuilder{}.Populate(bindings, variant.bindings, *bindingPlan, variant.info.userDataBase, snapshot, partialThreads(request), &tables);
-    if (patch != nullptr) recordMemoPatch(*patch, *bindingPlan, variant);
+    if (patch != nullptr) recordMemoPatch(*patch, *bindingPlan, variant, captured.images.size());
     result.workgroupMemoryDwords = WorkgroupMemoryStrideDwords(variant.info.info);
     result.bindings = std::move(bindings.bindings);
     static const bool reporting = [] {
@@ -2086,11 +2099,39 @@ struct ResultMemoCounters {
     std::atomic<std::uint64_t> clock{0}, heldBytes{0}, heldEntries{0};
 };
 
+void patchImageAddress(std::span<std::uint32_t, 8> words, const DescriptorValue& descriptor) {
+    if (descriptor.dwordCount != 8u) throw std::runtime_error("a patched guest image descriptor is not eight dwords");
+    words[0] = descriptor.dwords[0];
+    words[1] = (words[1] & ~0xffu) | (descriptor.dwords[1] & 0xffu);
+    words[7] = descriptor.dwords[7];
+}
+
 void applyMemoPatch(RecompileResult& result, const MemoPatch& patch, const ResourceSnapshot& snapshot) {
     for (const auto& [binding, resources] : patch.buffers) {
         auto& words = result.bindings.at(binding).guestDescriptor;
         if (words.size() != resources.size() * 4u) throw std::runtime_error("a patched guest buffer binding changed its width");
         for (std::size_t element = 0; element < resources.size(); ++element) std::copy_n(snapshot.buffers.at(resources[element]).dwords.begin(), 4u, words.begin() + element * 4u);
+    }
+    for (const auto& [binding, resources] : patch.images) {
+        auto& words = result.bindings.at(binding).guestDescriptor;
+        if (words.size() != resources.size() * 8u) throw std::runtime_error("a patched guest image binding changed its width");
+        for (std::size_t element = 0; element < resources.size(); ++element) {
+            if (resources[element] != MemoPatch::NoBinding) patchImageAddress(std::span<std::uint32_t, 8>(words.data() + element * 8u, 8u), snapshot.images.at(resources[element]));
+        }
+    }
+    for (const auto& [dword, resource] : patch.imageMetadata) {
+        const auto& descriptor = snapshot.images.at(resource);
+        if (patch.pushData) {
+            if ((static_cast<std::size_t>(dword) + 8u) * sizeof(std::uint32_t) > result.pushConstants.size()) throw std::runtime_error("patched image metadata lies outside the push data");
+            std::array<std::uint32_t, 8> words{};
+            std::memcpy(words.data(), result.pushConstants.data() + dword * sizeof(std::uint32_t), sizeof(words));
+            patchImageAddress(words, descriptor);
+            std::memcpy(result.pushConstants.data() + dword * sizeof(std::uint32_t), words.data(), sizeof(words));
+        } else {
+            auto& words = result.bindings.at(patch.shaderData).guestDescriptor;
+            if (static_cast<std::size_t>(dword) + 8u > words.size()) throw std::runtime_error("patched image metadata lies outside the shader data");
+            patchImageAddress(std::span<std::uint32_t, 8>(words.data() + dword, 8u), descriptor);
+        }
     }
     if (!patch.userWords.empty()) {
         if (patch.pushData) {
@@ -2160,8 +2201,9 @@ std::uint64_t resultBytes(const RecompileResult& result) {
 }
 
 std::uint64_t patchBytes(const MemoPatch& patch) {
-    auto total = static_cast<std::uint64_t>(sizeof(MemoPatch)) + vectorBytes(patch.buffers) + vectorBytes(patch.userWords);
+    auto total = static_cast<std::uint64_t>(sizeof(MemoPatch)) + vectorBytes(patch.buffers) + vectorBytes(patch.images) + vectorBytes(patch.imageMetadata) + vectorBytes(patch.userWords);
     for (const auto& buffer : patch.buffers) total += vectorBytes(buffer.second);
+    for (const auto& image : patch.images) total += vectorBytes(image.second);
     return total;
 }
 
@@ -2288,7 +2330,8 @@ void reportResultMemo() {
 // Everything materializeResult reads besides the variant: the snapshot (the descriptor words, the
 // flattened SRT, the user data, the uniform fill) and, for the vertex family, the V# table the
 // attributes are resolved from.
-std::uint64_t snapshotHash(const RecompileRequest& request, const ResourceSnapshot& snapshot, bool masked) {
+std::uint64_t snapshotHash(const RecompileRequest& request, const ResourceSnapshot& snapshot, const ShaderInfo* maskedInfo) {
+    const bool masked = maskedInfo != nullptr;
     std::uint64_t hash = 0xcbf29ce484222325ull;
     const auto mix = [&](std::uint64_t value) {
         hash ^= value;
@@ -2321,7 +2364,33 @@ std::uint64_t snapshotHash(const RecompileRequest& request, const ResourceSnapsh
     } else {
         mixDescriptors(snapshot.buffers);
     }
-    mixDescriptors(snapshot.images);
+    if (masked) {
+        const bool metadataAddress = !GcnGuestShaders();
+        mix(snapshot.images.size());
+        for (std::size_t index = 0; index < snapshot.images.size(); ++index) {
+            const auto& value = snapshot.images[index];
+            mix(value.dwordCount);
+            mix(value.availableDwordMask);
+            if (index >= maskedInfo->images.size() || maskedInfo->images[index].table != NoTable || value.dwordCount != 8u) {
+                for (std::uint32_t i = 0; i < value.dwordCount && i < value.dwords.size(); ++i) mix(value.dwords[i]);
+                continue;
+            }
+            mix(value.dwords[0] != 0u || (value.dwords[1] & 0xffu) != 0u ? 1u : 0u);
+            mix(value.dwords[1] & ~0xffu);
+            for (std::uint32_t i = 2; i < 7u; ++i) mix(value.dwords[i]);
+            mix(metadataAddress ? (value.dwords[7] != 0u ? 1u : 0u) : value.dwords[7]);
+            auto same = index;
+            for (std::size_t other = 0; other < index; ++other) {
+                if (snapshot.images[other] == value) {
+                    same = other;
+                    break;
+                }
+            }
+            mix(same);
+        }
+    } else {
+        mixDescriptors(snapshot.images);
+    }
     mixDescriptors(snapshot.samplers);
     mix(snapshot.registeredImages.size());
     for (const auto& view : snapshot.registeredImages) {
@@ -2429,7 +2498,7 @@ std::uint64_t snapshotHash(const RecompileRequest& request, const ResourceSnapsh
 std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& source, const std::shared_ptr<const CompiledVariant>& variant, const RecompileRequest& request, const ResourceSnapshot& snapshot, bool cacheHit, bool* memoHit, bool memoOnly = false, bool* contended = nullptr) {
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     const auto variantId = variant->artifact.variantId;
-    const auto hash = snapshotHash(request, snapshot, false);
+    const auto hash = snapshotHash(request, snapshot, nullptr);
     const auto index = (variantId * 0x9e3779b97f4a7c15ull) ^ hash;
     auto& counters = resultMemoCounters();
     const auto acquire = [&](std::unique_lock<std::mutex>& lock) {
@@ -2457,7 +2526,7 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
         }
     }
     const bool masking = MaskedResultMemo();
-    const auto maskedHash = masking ? snapshotHash(request, snapshot, true) : 0u;
+    const auto maskedHash = masking ? snapshotHash(request, snapshot, &variant->info.info) : 0u;
     const auto maskedIndex = (variantId * 0x9e3779b97f4a7c15ull) ^ maskedHash;
     std::shared_ptr<const RecompileResult> donor;
     std::shared_ptr<const MemoPatch> donorPatch;
@@ -2803,7 +2872,7 @@ PreparedShaderInvocation PreparedShaderInvocation::Rebound(const RecompileReques
 
 std::uint64_t PreparedShaderInvocation::SnapshotKey(const ResourceCapture& capture) const {
     if (capture.source != handle->source) throw std::runtime_error("ShaderRecompiler: resource capture belongs to another prepared shader");
-    std::uint64_t key = snapshotHash(request, capture.snapshot, false);
+    std::uint64_t key = snapshotHash(request, capture.snapshot, nullptr);
     for (const std::uint64_t value : {static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(handle.get())), static_cast<std::uint64_t>(handle->artifact->artifact.variantId), static_cast<std::uint64_t>(request.layout.descriptorSet), static_cast<std::uint64_t>(request.layout.pushConstantSizeBytes)}) {
         key ^= value;
         key *= 0x100000001b3ull;

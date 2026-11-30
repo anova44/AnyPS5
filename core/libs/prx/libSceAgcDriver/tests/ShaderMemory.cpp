@@ -6066,6 +6066,280 @@ void verifyImageLimits(std::string_view part) {
     std::cout << "image limits: 129 images are refused by the tracker and by the binding builder\n";
 }
 
+std::string ResultBindingDifference(const ShaderRecompiler::DescriptorBinding& a, const ShaderRecompiler::DescriptorBinding& b) {
+    const std::pair<const char*, bool> fields[] = {
+        {"shape", a.kind == b.kind && a.role == b.role && a.descriptorSet == b.descriptorSet && a.binding == b.binding && a.count == b.count && a.readOnly == b.readOnly},
+        {"words", a.guestDescriptor == b.guestDescriptor},
+        {"image shapes", a.imageShape == b.imageShape && a.imageShapes == b.imageShapes},
+        {"image flags", a.imageWritten == b.imageWritten && a.imageDepthCompare == b.imageDepthCompare && a.imageAtomic == b.imageAtomic && a.imageAtomic64 == b.imageAtomic64 && a.imageUintStorage == b.imageUintStorage && a.imageUnnormalized == b.imageUnnormalized && a.imageUnnormalizedBaseLevel == b.imageUnnormalizedBaseLevel},
+        {"image samplers", a.imageSamplers == b.imageSamplers},
+        {"image overwrites", a.imageOverwrites == b.imageOverwrites},
+        {"sampler flags", a.samplerDepthCompare == b.samplerDepthCompare && a.samplerUnnormalized == b.samplerUnnormalized && a.samplerIntegerBorder == b.samplerIntegerBorder && a.samplerCoordinatesIgnored == b.samplerCoordinatesIgnored},
+        {"buffer flags", a.bufferAtomic == b.bufferAtomic && a.bufferWritten == b.bufferWritten && a.bufferRead == b.bufferRead && a.bufferExtent == b.bufferExtent && a.bufferReadBound == b.bufferReadBound},
+    };
+    for (const auto& [name, same] : fields) {
+        if (!same) return name;
+    }
+    return {};
+}
+
+std::string ResultDifference(const ShaderRecompiler::RecompileResult& a, const ShaderRecompiler::RecompileResult& b) {
+    const auto samePoison = std::ranges::equal(a.imageTablePoison, b.imageTablePoison, [](const auto& left, const auto& right) { return left.words == right.words && left.dwordCount == right.dwordCount && left.resource == right.resource && left.reason == right.reason; });
+    const std::pair<const char*, bool> fields[] = {
+        {"SPIR-V", a.spirv == b.spirv && a.spirv.ContentHash() == b.spirv.ContentHash() && std::ranges::equal(a.spirv.Words(), b.spirv.Words())},
+        {"variant", a.variantId == b.variantId && a.specializationId == b.specializationId && a.cacheHit == b.cacheHit && a.registrationModule == b.registrationModule},
+        {"specialization", a.specialization == b.specialization},
+        {"identity", a.Identity() == b.Identity()},
+        {"shader data layout", a.memoryOffsetDword == b.memoryOffsetDword && a.shaderDataDwords == b.shaderDataDwords && a.imageMetadataDword == b.imageMetadataDword && a.runtimeImageCount == b.runtimeImageCount && a.runtimeImageResources == b.runtimeImageResources},
+        {"ABI", a.bdaAbiVersion == b.bdaAbiVersion && a.bdaWrites == b.bdaWrites && a.runtimeAbiVersion == b.runtimeAbiVersion && a.windowLaneGuards == b.windowLaneGuards && a.descriptorFaults == b.descriptorFaults},
+        {"vertex interface", a.vertexInputPatches.size() == b.vertexInputPatches.size() && a.vertexInputs.size() == b.vertexInputs.size() && a.vertexAttributes.size() == b.vertexAttributes.size() && a.vertexOffsetSgpr == b.vertexOffsetSgpr && a.instanceOffsetSgpr == b.instanceOffsetSgpr && a.vertexOffsetShared == b.vertexOffsetShared && a.instanceOffsetShared == b.instanceOffsetShared && a.vertexOffsetConflict == b.vertexOffsetConflict && a.instanceOffsetConflict == b.instanceOffsetConflict},
+        {"workgroup", a.hostSubgroupSize == b.hostSubgroupSize && a.fullSubgroups == b.fullSubgroups && a.functionLdsBuffer == b.functionLdsBuffer && a.meshWindowBuffer == b.meshWindowBuffer && a.dispatchThreadLimit == b.dispatchThreadLimit && a.splitStateLanes == b.splitStateLanes && a.scratchPoolSlotDwords == b.scratchPoolSlotDwords && a.workgroupMemoryDwords == b.workgroupMemoryDwords},
+        {"fragment interface", a.parameterExports == b.parameterExports && a.fragmentParameters.size() == b.fragmentParameters.size() && a.meshBarycentrics.has_value() == b.meshBarycentrics.has_value() && a.stencilReferences == b.stencilReferences && a.stencilReplaySafe == b.stencilReplaySafe && a.stencilReferenceDword == b.stencilReferenceDword && a.layerReplaySafe == b.layerReplaySafe},
+        {"push constants", a.pushConstants == b.pushConstants && a.readsDepthRemapPush == b.readsDepthRemapPush},
+        {"user data", a.userDataRegisterReads == b.userDataRegisterReads && a.shaderDataUserWords == b.shaderDataUserWords && a.poisonedSrtReads == b.poisonedSrtReads},
+        {"image tables", samePoison && a.imageTableRanges == b.imageTableRanges && a.imageTableReadRanges == b.imageTableReadRanges && a.imageTableShader == b.imageTableShader && a.imageTableFaults == b.imageTableFaults},
+        {"bindless tables", a.bindlessHeap == b.bindlessHeap && a.bindlessTables == b.bindlessTables},
+        {"binding count", a.bindings.size() == b.bindings.size()},
+    };
+    for (const auto& [name, same] : fields) {
+        if (!same) return name;
+    }
+    for (std::size_t index = 0; index < a.bindings.size(); ++index) {
+        if (const auto difference = ResultBindingDifference(a.bindings[index], b.bindings[index]); !difference.empty()) return "binding " + std::to_string(index) + " " + difference;
+    }
+    return {};
+}
+
+std::vector<std::uint32_t> ResultWords(const ShaderRecompiler::RecompileResult& result) {
+    std::vector<std::uint32_t> words(result.pushConstants.size() / sizeof(std::uint32_t));
+    std::memcpy(words.data(), result.pushConstants.data(), words.size() * sizeof(std::uint32_t));
+    for (const auto& binding : result.bindings) words.insert(words.end(), binding.guestDescriptor.begin(), binding.guestDescriptor.end());
+    return words;
+}
+
+void verifyResultMemoImageAddress() {
+    using namespace ShaderRecompiler;
+    using ImageWords = std::array<std::uint32_t, 8>;
+    const bool masking = std::getenv("APS5_NO_MASKED_RESULT_MEMO") == nullptr;
+    struct Compiled {
+        std::shared_ptr<const RecompileResult> result;
+        bool hit = false;
+        bool inserted = false;
+    };
+    const auto compileRequest = [](RecompileRequest request) {
+        AgcDriver::ShaderMemory memory({});
+        const auto capture = memory.Capture(request);
+        const auto regions = memory.Regions();
+        request.context.memory = regions;
+        const auto before = ResultMemoBytes();
+        Compiled out;
+        out.result = Recompile(request, *capture, &out.hit);
+        out.inserted = ResultMemoBytes() > before;
+        return out;
+    };
+    const auto clearMemo = [] {
+        SetResultMemoBudget(1u);
+        SetResultMemoBudget(0u);
+        require(ResultMemoBytes() == 0u, "result memo image address: a trim to one byte left results in the memo");
+    };
+    const auto image = [](std::uint64_t address, std::uint32_t metadata, std::uint32_t format) {
+        auto words = TableT(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address)), format, TableType2D, 4u);
+        words[6] = 0x00200000u;
+        words[7] = metadata;
+        return words;
+    };
+    const auto userDataOf = [](const void* srt) {
+        const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(srt));
+        return std::array<std::uint32_t, 2>{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u)};
+    };
+
+    alignas(4096) static ImageLimitGuest computeGuest;
+    computeGuest.srt = {};
+    const auto heapV = TableV(computeGuest.record.data(), static_cast<std::uint32_t>(computeGuest.record.size() * 4u), 1u);
+    const auto outputV = TableV(computeGuest.output.data(), 0u, 16u);
+    std::copy(heapV.begin(), heapV.end(), computeGuest.srt.begin());
+    std::copy(outputV.begin(), outputV.end(), computeGuest.srt.begin() + 4);
+    computeGuest.srt[SamplerLimitDirectSamplerWord] = 0x92u;
+    const auto computeUserData = userDataOf(computeGuest.srt.data());
+    const auto computeCode = ImageLimitCode(0u, 2u);
+    alignas(4096) static std::array<std::uint32_t, 1024> pixelSrt{};
+    const auto pixelUserData = userDataOf(pixelSrt.data());
+    static const std::vector<std::uint32_t> pixelCode{0xf40c0200u, 0xfa000000u, 0xf40c0400u, 0xfa000020u, 0xbf8cc07fu, 0x7e000280u, 0x7e020280u, 0xf0000f08u, 0x00020400u, 0xf0000f08u, 0x00040800u, 0xbf8c3f70u, 0x06081104u, 0xf800180fu, 0x07060504u, 0xbf810000u};
+    const auto pixelRequest = [&](bool registration, std::uint32_t pushBytes) {
+        auto request = FrontendRequest(pixelCode, pixelUserData);
+        request.shader.stage = ShaderStage::Fragment;
+        request.context.compute.reset();
+        request.context.pixel = ShaderPixelStageInfo{};
+        request.context.pixel->wave32 = true;
+        request.context.pixel->targetOutputMode[0] = 9u;
+        request.context.waveSize = 32u;
+        request.target.registrationModules = registration;
+        request.layout.pushConstantSizeBytes = pushBytes;
+        request.useCache = true;
+        return request;
+    };
+    const auto placePixel = [&](const ImageWords& first, const ImageWords& second) {
+        std::copy(first.begin(), first.end(), pixelSrt.begin());
+        std::copy(second.begin(), second.end(), pixelSrt.begin() + 8);
+    };
+    struct Shader {
+        const char* name;
+        std::function<void(const ImageWords&, const ImageWords&)> place;
+        std::function<Compiled()> compile;
+        bool metadata;
+        bool shaderData = false;
+        std::array<std::uint32_t, 2> formats{TableFormat8888UNorm, TableFormat8888UNorm};
+        std::size_t inactive = 0u;
+    };
+    const Shader shaders[] = {
+        {"compute, sampled", [&](const ImageWords& first, const ImageWords& second) {
+             std::copy(first.begin(), first.end(), computeGuest.srt.begin() + ImageLimitDirectWord);
+             std::copy(second.begin(), second.end(), computeGuest.srt.begin() + ImageLimitDirectWord + 8u);
+         }, [&] { return compileRequest(TableRequest(computeCode, computeUserData)); }, false},
+        {"pixel, loaded", placePixel, [&] { return compileRequest(pixelRequest(false, 128u)); }, false},
+        {"pixel, loaded, registration module", placePixel, [&] { return compileRequest(pixelRequest(true, 128u)); }, true},
+        {"pixel, loaded, registration module, metadata in shader data", placePixel, [&] { return compileRequest(pixelRequest(true, 0u)); }, true, true},
+        {"pixel, loaded, registration module, float and uint images", placePixel, [&] { return compileRequest(pixelRequest(true, 128u)); }, true, false, {TableFormat8888UNorm, TableFormat32UInt}, 2u},
+    };
+    for (const auto& shader : shaders) {
+        const std::string label = std::string("result memo image address (") + shader.name + "): ";
+        const auto& place = shader.place;
+        const auto& compile = shader.compile;
+        const auto slotImage = [&](std::size_t slot, std::uint64_t address, std::uint32_t metadata) { return image(address, metadata, shader.formats[slot]); };
+        const auto a0 = slotImage(0u, 0x00000a1234567800ull, 0x00fb849du);
+        const auto a1 = slotImage(1u, 0x00000a1234590000ull, 0x00fb84a0u);
+        const auto b0 = slotImage(0u, 0x00000b7654321000ull, 0x00fb7fe3u);
+        const auto b1 = slotImage(1u, 0x00000b7654400000ull, 0x00fb7ff0u);
+        const auto swapped0 = slotImage(0u, 0x00000b7654400000ull, 0x00fb7ff0u);
+        const auto swapped1 = slotImage(1u, 0x00000b7654321000ull, 0x00fb7fe3u);
+        const auto again1 = slotImage(1u, 0x00000a1234567800ull, 0x00fb849du);
+        const auto check = [&](bool condition, const std::string& message) { require(condition, (label + message).c_str()); };
+        const auto expectPatched = [&](const Compiled& compiled, const std::string& what) {
+            check(!compiled.hit, what + " hit the full memo");
+            check(compiled.inserted != masking, masking ? what + " was materialized instead of patched from a memoized result" : what + " was patched although the masked memo is off");
+        };
+        const auto expectMiss = [&](const Compiled& compiled, const std::string& what) { check(!compiled.hit && compiled.inserted, what + " was served from the memo"); };
+        const auto expectFresh = [&](const Compiled& patched, const std::string& what) {
+            clearMemo();
+            const auto fresh = compile();
+            expectMiss(fresh, what + " after the memo was cleared");
+            const auto difference = ResultDifference(*patched.result, *fresh.result);
+            check(difference.empty(), what + " differs from a fresh materialization in its " + difference);
+        };
+        const auto shaderDataWords = [&](const RecompileResult& result) {
+            std::vector<std::uint32_t> words;
+            if (!shader.shaderData) {
+                words.resize(result.pushConstants.size() / sizeof(std::uint32_t));
+                std::memcpy(words.data(), result.pushConstants.data(), words.size() * sizeof(std::uint32_t));
+            }
+            for (const auto& binding : result.bindings) {
+                if (binding.role == DescriptorRole::ShaderData) words.insert(words.end(), binding.guestDescriptor.begin(), binding.guestDescriptor.end());
+            }
+            return words;
+        };
+        const auto inactiveElements = [](const RecompileResult& result) {
+            std::size_t count = 0;
+            for (const auto& binding : result.bindings) {
+                if (binding.role != DescriptorRole::GuestImages) continue;
+                for (std::size_t element = 0; element + 8u <= binding.guestDescriptor.size(); element += 8u) {
+                    const auto first = binding.guestDescriptor.begin() + static_cast<std::ptrdiff_t>(element);
+                    if (std::all_of(first, first + 8, [](std::uint32_t word) { return word == 0u; })) ++count;
+                }
+            }
+            return count;
+        };
+        const auto expectWords = [&](const RecompileResult& result, const std::array<const ImageWords*, 2>& bound, const std::array<const ImageWords*, 2>& stale, const std::string& what) {
+            const auto words = ResultWords(result);
+            const auto data = shaderDataWords(result);
+            if (shader.metadata) {
+                const bool storageData = std::ranges::any_of(result.bindings, [](const DescriptorBinding& binding) { return binding.role == DescriptorRole::ShaderData; });
+                check(storageData == shader.shaderData && result.pushConstants.empty() == shader.shaderData, what + (shader.shaderData ? " keeps its runtime image metadata in push data instead of a shader data binding" : " keeps its runtime image metadata in a shader data binding instead of push data"));
+            }
+            check(inactiveElements(result) == shader.inactive, what + " has " + std::to_string(inactiveElements(result)) + " zeroed heap elements of inactive images instead of " + std::to_string(shader.inactive));
+            for (std::size_t slot = 0; slot < bound.size(); ++slot) {
+                const auto& expected = *bound[slot];
+                const bool held = std::ranges::any_of(result.bindings, [&](const DescriptorBinding& binding) {
+                    if (binding.role != DescriptorRole::GuestImages) return false;
+                    for (std::size_t element = 0; element + 8u <= binding.guestDescriptor.size(); element += 8u) {
+                        if (std::equal(expected.begin(), expected.end(), binding.guestDescriptor.begin() + static_cast<std::ptrdiff_t>(element))) return true;
+                    }
+                    return false;
+                });
+                check(held, what + " does not bind image " + std::to_string(slot) + "'s T#");
+                if (shader.metadata) check(!std::ranges::search(data, expected).empty(), what + " does not hold image " + std::to_string(slot) + "'s T# in its runtime image metadata");
+                if (stale[slot] == nullptr) continue;
+                for (const std::size_t word : {0u, 7u}) {
+                    if ((*stale[slot])[word] != expected[word]) check(std::ranges::find(words, (*stale[slot])[word]) == words.end(), what + " still holds address word " + std::to_string(word) + " of the image it replaced");
+                }
+            }
+        };
+        clearMemo();
+        place(a0, a1);
+        const auto first = compile();
+        expectMiss(first, "the first dispatch");
+        check(first.result->registrationModule == shader.metadata && (first.result->runtimeImageCount != 0u) == shader.metadata, "the first dispatch's registration module and runtime image metadata disagree with the case");
+        expectWords(*first.result, {&a0, &a1}, {nullptr, nullptr}, "the first dispatch");
+        const auto repeat = compile();
+        check(repeat.hit && repeat.result == first.result, "an unchanged dispatch missed the full memo");
+
+        place(b0, b1);
+        const auto moved = compile();
+        expectPatched(moved, "a dispatch whose images moved and whose metadata addresses changed");
+        expectWords(*moved.result, {&b0, &b1}, {&a0, &a1}, "the moved dispatch");
+        check(std::ranges::equal(moved.result->spirv.Words(), first.result->spirv.Words()) && moved.result->specialization == first.result->specialization, "the moved dispatch runs another module");
+        place(a0, a1);
+        check(compile().hit, "the first images back did not hit the full memo");
+        place(b0, b1);
+        expectFresh(moved, "the moved dispatch");
+
+        place(swapped0, swapped1);
+        const auto swapped = compile();
+        expectPatched(swapped, "a dispatch whose two images swapped");
+        expectWords(*swapped.result, {&swapped0, &swapped1}, {nullptr, nullptr}, "the swapped dispatch");
+        expectFresh(swapped, "the swapped dispatch");
+
+        place(b0, b0);
+        expectMiss(compile(), "a dispatch binding one image twice, where its donor binds two");
+        place(b0, again1);
+        const auto distinct = compile();
+        expectPatched(distinct, "a dispatch binding two images again");
+        expectWords(*distinct.result, {&b0, &again1}, {nullptr, nullptr}, "the dispatch binding two images again");
+        expectFresh(distinct, "the dispatch binding two images again");
+
+        auto metadataOnly = b0;
+        metadataOnly[7] = 0x00fb0001u;
+        place(metadataOnly, b1);
+        const auto relocated = compile();
+        expectPatched(relocated, "a dispatch whose metadata address alone changed");
+        expectWords(*relocated.result, {&metadataOnly, &b1}, {&b0, nullptr}, "the dispatch whose metadata address changed");
+        expectFresh(relocated, "the dispatch whose metadata address changed");
+
+        auto taller = b0;
+        taller[2] = 5u << 14u;
+        auto swizzled = b0;
+        swizzled[3] = (swizzled[3] & ~0xfffu) | 0xc0cu;
+        auto reformatted = b0;
+        reformatted[1] = (reformatted[1] & ~(0x1ffu << 20u)) | (TableFormat16UNorm << 20u);
+        auto unmetadata = b0;
+        unmetadata[7] = 0u;
+        auto compressed = b0;
+        compressed[6] = 0u;
+        auto unbound = b0;
+        unbound[0] = 0u;
+        unbound[1] &= ~0xffu;
+        const std::pair<const ImageWords*, const char*> changes[] = {{&taller, "height"}, {&swizzled, "swizzle"}, {&reformatted, "format"}, {&compressed, "dword 6"}, {&unmetadata, "metadata presence"}, {&unbound, "null base address"}};
+        for (const auto& [changed, what] : changes) {
+            place(b0, b1);
+            static_cast<void>(compile());
+            place(*changed, b1);
+            const auto other = compile();
+            expectMiss(other, std::string("a dispatch whose image 0 changed its ") + what);
+            if (changed != &unbound) expectWords(*other.result, {changed, &b1}, {nullptr, nullptr}, std::string("the dispatch whose image 0 changed its ") + what);
+        }
+        std::cout << label << (masking ? "moved, swapped and relocated images were patched" : "moved, swapped and relocated images were materialized") << " into results equal to fresh ones; " << std::size(changes) << " other T# changes and a repeated image missed\n";
+    }
+}
+
 void verifyImageTableSrtKey() {
     using namespace ShaderRecompiler;
     namespace Abi = ImageTableAbi;
@@ -14040,6 +14314,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--result-memo-ways-masked") {
             verifyResultMemoMaskedWays();
             std::cout << "Each masked result memo set keeps 16 donors and evicts the least recently used entry\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--result-memo-image-address") {
+            verifyResultMemoImageAddress();
+            std::cout << "A dispatch whose images differ from a memoized one only in their base and metadata addresses gets the memoized result with those addresses, equal to a fresh one\n";
             return 0;
         }
         if (argc == 2 && (std::string_view(argv[1]) == "--region-merge" || std::string_view(argv[1]) == "--region-merge-bench")) {
