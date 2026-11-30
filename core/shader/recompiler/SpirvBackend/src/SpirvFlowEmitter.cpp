@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <string_view>
 #include <spirv/unified1/spirv.hpp>
 #include <cstdint>
 #include <stdexcept>
@@ -1510,13 +1511,6 @@ std::uint32_t EmitNanPropagateF32(SpirvValueEmitContext& ctx, const IrValue& ins
     const auto bits = Unary(state, spv::OpBitcast, u32, result);
     const auto resultNan = isNan(bits);
     if (!anySource) return Unary(state, spv::OpBitcast, TypeF32(state), Select(state, u32, resultNan, ConstantU32(state, 0xffc00000u), bits));
-    const auto entry = state.currentLabel;
-    const auto propagate = state.module.AllocateId();
-    const auto merge = state.module.AllocateId();
-    state.module.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlDontFlattenMask);
-    state.module.AddFunction(spv::OpBranchConditional, resultNan, propagate, merge);
-    EmitLabel(state, propagate);
-    auto propagated = ConstantU32(state, 0xffc00000u);
     const bool guardedAddend = count == 3u && !(inst.Argument(2)->Resolve()->HasImmediate() && !inst.Argument(2)->Resolve()->ImmediateBool());
     const auto repeatsEarlier = [&](std::uint32_t index) {
         for (std::uint32_t earlier = 0; earlier < index; ++earlier) {
@@ -1524,15 +1518,31 @@ std::uint32_t EmitNanPropagateF32(SpirvValueEmitContext& ctx, const IrValue& ins
         }
         return false;
     };
-    for (auto index = count; index-- > 0u;) {
-        if (!mayBeNan(index) || repeatsEarlier(index)) continue;
-        const IrValue* source = inst.Argument(3u + index)->Resolve();
-        const auto sourceBits = source->HasImmediate() ? ConstantU32(state, source->ImmediateU32()) : Unary(state, spv::OpBitcast, u32, sources[index]);
-        auto selected = isNan(sourceBits);
-        if (guardedAddend && index == 2u) selected = Binary(state, spv::OpLogicalAnd, boolean, selected, Unary(state, spv::OpLogicalNot, boolean, invalid));
-        propagated = Select(state, u32, selected, sourceBits, propagated);
-    }
-    if (quiet) propagated = Binary(state, spv::OpBitwiseOr, u32, propagated, ConstantU32(state, 0x00400000u));
+    const auto propagation = [&] {
+        auto propagated = ConstantU32(state, 0xffc00000u);
+        for (auto index = count; index-- > 0u;) {
+            if (!mayBeNan(index) || repeatsEarlier(index)) continue;
+            const IrValue* source = inst.Argument(3u + index)->Resolve();
+            const auto sourceBits = source->HasImmediate() ? ConstantU32(state, source->ImmediateU32()) : Unary(state, spv::OpBitcast, u32, sources[index]);
+            auto selected = isNan(sourceBits);
+            if (guardedAddend && index == 2u) selected = Binary(state, spv::OpLogicalAnd, boolean, selected, Unary(state, spv::OpLogicalNot, boolean, invalid));
+            propagated = Select(state, u32, selected, sourceBits, propagated);
+        }
+        if (quiet) propagated = Binary(state, spv::OpBitwiseOr, u32, propagated, ConstantU32(state, 0x00400000u));
+        return propagated;
+    };
+    static const bool branchless = [] {
+        const char* text = std::getenv("APS5_BRANCHLESS_NAN_REPAIR");
+        return text != nullptr && *text != '\0' && std::string_view(text) != "0";
+    }();
+    if (branchless) return Unary(state, spv::OpBitcast, TypeF32(state), Select(state, u32, resultNan, propagation(), bits));
+    const auto entry = state.currentLabel;
+    const auto propagate = state.module.AllocateId();
+    const auto merge = state.module.AllocateId();
+    state.module.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlDontFlattenMask);
+    state.module.AddFunction(spv::OpBranchConditional, resultNan, propagate, merge);
+    EmitLabel(state, propagate);
+    const auto propagated = propagation();
     const auto propagateExit = state.currentLabel;
     state.module.AddFunction(spv::OpBranch, merge);
     EmitLabel(state, merge);

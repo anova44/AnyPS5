@@ -1,0 +1,15 @@
+add_test_executable(agc_nan_repair_branches_tests EXCLUDE_FROM_ALL tests/NanRepairBranches.cpp)
+target_link_libraries(agc_nan_repair_branches_tests PRIVATE shader_recompiler_agc_driver libc)
+set_target_properties(agc_nan_repair_branches_tests PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_nan_repair_branches_tests)
+
+if(BUILD_TESTING)
+    set_target_properties(agc_nan_repair_branches_tests PROPERTIES EXCLUDE_FROM_ALL OFF)
+    add_test(NAME agc_nan_repair_branches COMMAND agc_nan_repair_branches_tests)
+    add_test(NAME agc_nan_repair_branches_selects COMMAND agc_nan_repair_branches_tests branchless)
+    set_tests_properties(agc_nan_repair_branches_selects PROPERTIES ENVIRONMENT "APS5_BRANCHLESS_NAN_REPAIR=1")
+    if(WIN32)
+        set_tests_properties(agc_nan_repair_branches agc_nan_repair_branches_selects PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()
