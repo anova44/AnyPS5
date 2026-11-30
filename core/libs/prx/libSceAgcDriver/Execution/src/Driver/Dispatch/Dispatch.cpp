@@ -18,6 +18,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include <algorithm>
+#include <set>
 #include <vector>
 #include <string>
 #include <list>
@@ -77,8 +78,69 @@ struct GiantSnapshotDiff {
     std::uint64_t compared = 0;
     std::uint64_t identical = 0;
     std::vector<std::string> examples;
+    std::uint64_t patchable = 0;
+    std::uint64_t tablesOnly = 0;
+    std::map<std::string, std::uint64_t> blockers;
+    std::map<std::string, std::uint64_t> tableFields;
+    std::vector<std::string> tableExamples;
     std::chrono::steady_clock::time_point printed = std::chrono::steady_clock::now();
 };
+
+void DiffImageTables(GiantSnapshotDiff& state, std::uint64_t address, std::size_t words, const ShaderRecompiler::ImageTableSnapshot& before, const ShaderRecompiler::ImageTableSnapshot& after) {
+    std::set<std::string> fields;
+    const auto note = [&](const std::string& name, std::uint64_t from, std::uint64_t to) {
+        if (!fields.insert(name).second || state.tableExamples.size() >= 8) return;
+        char line[200];
+        std::snprintf(line, sizeof(line), "0x%llx (%zu words) %s: 0x%llx -> 0x%llx", static_cast<unsigned long long>(address), words, name.c_str(), static_cast<unsigned long long>(from), static_cast<unsigned long long>(to));
+        state.tableExamples.emplace_back(line);
+    };
+    const auto columns = [&](const std::string& group, const std::vector<ShaderRecompiler::ImageTableColumnSnapshot>& left, const std::vector<ShaderRecompiler::ImageTableColumnSnapshot>& right) {
+        if (left.size() != right.size()) note(group + " column count", left.size(), right.size());
+        for (std::size_t column = 0; column < std::min(left.size(), right.size()); ++column) {
+            const auto& a = left[column];
+            const auto& b = right[column];
+            if (a.base != b.base) note(group + " base", a.base, b.base);
+            if (a.size != b.size) note(group + " size", a.size, b.size);
+            if (a.records != b.records) note(group + " records", a.records, b.records);
+            if (a.keys != b.keys) note(group + " keys", a.keys, b.keys);
+            if (a.fault != b.fault) note(group + " fault", a.fault, b.fault);
+            if (a.outside != b.outside || a.nested != b.nested || a.pointerKeyed != b.pointerKeyed || a.pointer != b.pointer || a.indirect != b.indirect) note(group + " flags", 0, column);
+            if (a.addend != b.addend || a.stride != b.stride || a.offset != b.offset || a.dwords != b.dwords) note(group + " layout", a.stride, b.stride);
+            if (!(a.pointers == b.pointers)) {
+                const auto count = std::min(a.pointers.size(), b.pointers.size());
+                std::size_t index = 0;
+                while (index < count && a.pointers[index] == b.pointers[index]) ++index;
+                if (index < count) note(group + " pointers", a.pointers[index], b.pointers[index]);
+                else note(group + " pointer count", a.pointers.size(), b.pointers.size());
+            }
+            if (!(a.codes == b.codes)) note(group + " codes", a.codes.size(), b.codes.size());
+            if (!(a.words == b.words)) {
+                if (a.words.size() != b.words.size()) note(group + " record count", a.words.size(), b.words.size());
+                for (std::size_t record = 0; record < std::min(a.words.size(), b.words.size()); ++record) {
+                    const auto& x = a.words[record];
+                    const auto& y = b.words[record];
+                    if (x.dwordCount != y.dwordCount || x.availableDwordMask != y.availableDwordMask) note(group + " record shape", x.dwordCount, y.dwordCount);
+                    for (std::size_t dword = 0; dword < x.dwords.size(); ++dword) {
+                        if (x.dwords[dword] == y.dwords[dword]) continue;
+                        std::string kind;
+                        if (x.dwordCount == 8u && (dword == 0 || (dword == 1 && ((x.dwords[1] ^ y.dwords[1]) & ~0xffu) == 0))) kind = " T# base address";
+                        else if (x.dwordCount == 8u && dword == 7 && x.dwords[7] != 0u && y.dwords[7] != 0u) kind = " T# metadata address";
+                        else kind = " record dword " + std::to_string(dword) + " of " + std::to_string(x.dwordCount);
+                        note(group + kind, x.dwords[dword], y.dwords[dword]);
+                    }
+                }
+            }
+            if (!(a.readRanges == b.readRanges)) note(group + " read ranges", a.readRanges.empty() ? 0u : a.readRanges[0].first, b.readRanges.empty() ? 0u : b.readRanges[0].first);
+            if (a.resourceViews != b.resourceViews) note(group + " resource views", a.resourceViews.size(), b.resourceViews.size());
+            if (a.addresses != b.addresses) note(group + " addresses", a.addresses.empty() ? 0u : a.addresses[0], b.addresses.empty() ? 0u : b.addresses[0]);
+        }
+    };
+    columns("table", before.tables, after.tables);
+    columns("nested", before.nested, after.nested);
+    if (before.ranges != after.ranges) note("ranges", before.ranges.empty() ? 0u : before.ranges[0].first, after.ranges.empty() ? 0u : after.ranges[0].first);
+    if (before.shader != after.shader) note("shader", before.shader, after.shader);
+    for (const auto& field : fields) ++state.tableFields[field];
+}
 
 void DiffGiantSnapshot(std::uint64_t address, std::size_t words, const ShaderRecompiler::ResourceSnapshot& snapshot) {
     static GiantSnapshotDiff state;
@@ -89,6 +151,7 @@ void DiffGiantSnapshot(std::uint64_t address, std::size_t words, const ShaderRec
     if (found != state.previous.end()) {
         const auto& old = found->second;
         std::array<bool, GiantSnapshotDiff::Classes> differs{};
+        bool imageBlocking = false;
         const auto example = [&](std::size_t kind, std::size_t index, std::uint32_t before, std::uint32_t after) {
             if (differs[kind] || state.examples.size() >= 8) return;
             char text[160];
@@ -103,17 +166,22 @@ void DiffGiantSnapshot(std::uint64_t address, std::size_t words, const ShaderRec
                     if (a.dwords[dword] == b.dwords[dword]) continue;
                     std::size_t kind = 0;
                     if (images) kind = dword == 0 || (dword == 1 && ((a.dwords[1] ^ b.dwords[1]) & ~0xffu) == 0) ? 0u : 1u;
+                    if (images && kind == 1u && !(dword == 7 && a.dwords[7] != 0u && b.dwords[7] != 0u)) imageBlocking = true;
                     else kind = dword == 0 || (dword == 1 && ((a.dwords[1] ^ b.dwords[1]) & ~0xffffu) == 0) ? 3u : dword == 2 ? 4u : 5u;
                     example(kind, index * 8 + dword, a.dwords[dword], b.dwords[dword]);
                     differs[kind] = true;
                 }
                 if (a.dwordCount != b.dwordCount || a.availableDwordMask != b.availableDwordMask) {
                     const std::size_t kind = images ? 1u : 5u;
+                    if (images) imageBlocking = true;
                     example(kind, index * 8, a.availableDwordMask, b.availableDwordMask);
                     differs[kind] = true;
                 }
             }
-            if (before.size() != after.size()) differs[images ? 1u : 5u] = true;
+            if (before.size() != after.size()) {
+                differs[images ? 1u : 5u] = true;
+                if (images) imageBlocking = true;
+            }
         };
         compareDescriptors(old.images, snapshot.images, true);
         compareDescriptors(old.buffers, snapshot.buffers, false);
@@ -133,7 +201,10 @@ void DiffGiantSnapshot(std::uint64_t address, std::size_t words, const ShaderRec
         compareWords(old.flattenedSrt, snapshot.flattenedSrt, 8, 9);
         if (!(old.uniformFill == snapshot.uniformFill)) differs[10] = true;
         if (old.registeredImages != snapshot.registeredImages) differs[11] = true;
-        if (!(old.tables == snapshot.tables)) differs[12] = true;
+        if (!(old.tables == snapshot.tables)) {
+            differs[12] = true;
+            DiffImageTables(state, address, words, old.tables, snapshot.tables);
+        }
         if (old.srtPoison.size() != snapshot.srtPoison.size() || old.nullRootReads != snapshot.nullRootReads || old.imageAllocationGeneration != snapshot.imageAllocationGeneration) differs[13] = true;
         ++state.compared;
         bool any = false;
@@ -143,6 +214,14 @@ void DiffGiantSnapshot(std::uint64_t address, std::size_t words, const ShaderRec
             ++state.counts[kind];
         }
         if (!any) ++state.identical;
+        std::vector<std::string> blocking;
+        if (imageBlocking) blocking.emplace_back("image other than addresses");
+        for (const std::size_t kind : {2u, 5u, 7u, 9u, 10u, 11u, 12u, 13u}) {
+            if (differs[kind]) blocking.emplace_back(GiantSnapshotDiff::Names[kind]);
+        }
+        if (blocking.empty()) ++state.patchable;
+        else if (blocking.size() == 1 && differs[12]) ++state.tablesOnly;
+        for (const auto& name : blocking) ++state.blockers[name];
         found->second = snapshot;
     } else {
         state.previous.emplace(key, snapshot);
@@ -154,13 +233,25 @@ void DiffGiantSnapshot(std::uint64_t address, std::size_t words, const ShaderRec
     for (std::size_t kind = 0; kind < state.counts.size(); ++kind) {
         if (state.counts[kind] != 0) line += " " + std::string(GiantSnapshotDiff::Names[kind]) + " " + std::to_string(state.counts[kind]) + ",";
     }
+    line += "\n[giant-snapshot] (10 s) repeats patchable by address: " + std::to_string(state.patchable) + ", blocked only by image tables: " + std::to_string(state.tablesOnly) + "; repeats blocked by:";
+    for (const auto& [name, count] : state.blockers) line += " " + name + " " + std::to_string(count) + ",";
+    if (!state.tableFields.empty()) {
+        line += "\n[giant-snapshot] (10 s) image table fields differing:";
+        for (const auto& [name, count] : state.tableFields) line += " " + name + " " + std::to_string(count) + ",";
+    }
     line += "\n";
     for (const auto& text : state.examples) line += "[giant-snapshot]   " + text + "\n";
+    for (const auto& text : state.tableExamples) line += "[giant-snapshot]   table " + text + "\n";
     AgcDriver::ProfilePrint_nid_no_patch("%s", line.c_str());
     state.counts = {};
     state.compared = 0;
     state.identical = 0;
     state.examples.clear();
+    state.patchable = 0;
+    state.tablesOnly = 0;
+    state.blockers.clear();
+    state.tableFields.clear();
+    state.tableExamples.clear();
 }
 
 struct PipelineSkips {
