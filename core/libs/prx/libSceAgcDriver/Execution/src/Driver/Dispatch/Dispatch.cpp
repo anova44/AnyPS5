@@ -80,13 +80,14 @@ struct GiantSnapshotDiff {
     std::vector<std::string> examples;
     std::uint64_t patchable = 0;
     std::uint64_t tablesOnly = 0;
+    std::uint64_t tablesAddressOnly = 0;
     std::map<std::string, std::uint64_t> blockers;
     std::map<std::string, std::uint64_t> tableFields;
     std::vector<std::string> tableExamples;
     std::chrono::steady_clock::time_point printed = std::chrono::steady_clock::now();
 };
 
-void DiffImageTables(GiantSnapshotDiff& state, std::uint64_t address, std::size_t words, const ShaderRecompiler::ImageTableSnapshot& before, const ShaderRecompiler::ImageTableSnapshot& after) {
+std::set<std::string> DiffImageTables(GiantSnapshotDiff& state, std::uint64_t address, std::size_t words, const ShaderRecompiler::ImageTableSnapshot& before, const ShaderRecompiler::ImageTableSnapshot& after) {
     std::set<std::string> fields;
     const auto note = [&](const std::string& name, std::uint64_t from, std::uint64_t to) {
         if (!fields.insert(name).second || state.tableExamples.size() >= 8) return;
@@ -140,6 +141,7 @@ void DiffImageTables(GiantSnapshotDiff& state, std::uint64_t address, std::size_
     if (before.ranges != after.ranges) note("ranges", before.ranges.empty() ? 0u : before.ranges[0].first, after.ranges.empty() ? 0u : after.ranges[0].first);
     if (before.shader != after.shader) note("shader", before.shader, after.shader);
     for (const auto& field : fields) ++state.tableFields[field];
+    return fields;
 }
 
 void DiffGiantSnapshot(std::uint64_t address, std::size_t words, const ShaderRecompiler::ResourceSnapshot& snapshot) {
@@ -152,6 +154,8 @@ void DiffGiantSnapshot(std::uint64_t address, std::size_t words, const ShaderRec
         const auto& old = found->second;
         std::array<bool, GiantSnapshotDiff::Classes> differs{};
         bool imageBlocking = false;
+        bool bufferBlocking = false;
+        std::set<std::string> tableFields;
         const auto example = [&](std::size_t kind, std::size_t index, std::uint32_t before, std::uint32_t after) {
             if (differs[kind] || state.examples.size() >= 8) return;
             char text[160];
@@ -165,9 +169,12 @@ void DiffGiantSnapshot(std::uint64_t address, std::size_t words, const ShaderRec
                 for (std::size_t dword = 0; dword < a.dwords.size(); ++dword) {
                     if (a.dwords[dword] == b.dwords[dword]) continue;
                     std::size_t kind = 0;
-                    if (images) kind = dword == 0 || (dword == 1 && ((a.dwords[1] ^ b.dwords[1]) & ~0xffu) == 0) ? 0u : 1u;
-                    if (images && kind == 1u && !(dword == 7 && a.dwords[7] != 0u && b.dwords[7] != 0u)) imageBlocking = true;
-                    else kind = dword == 0 || (dword == 1 && ((a.dwords[1] ^ b.dwords[1]) & ~0xffffu) == 0) ? 3u : dword == 2 ? 4u : 5u;
+                    if (images) {
+                        kind = dword == 0 || (dword == 1 && ((a.dwords[1] ^ b.dwords[1]) & ~0xffu) == 0) ? 0u : 1u;
+                        if (kind == 1u && !(dword == 7 && a.dwords[7] != 0u && b.dwords[7] != 0u)) imageBlocking = true;
+                    } else {
+                        kind = dword == 0 || (dword == 1 && ((a.dwords[1] ^ b.dwords[1]) & ~0xffffu) == 0) ? 3u : dword == 2 ? 4u : 5u;
+                    }
                     example(kind, index * 8 + dword, a.dwords[dword], b.dwords[dword]);
                     differs[kind] = true;
                 }
@@ -181,6 +188,32 @@ void DiffGiantSnapshot(std::uint64_t address, std::size_t words, const ShaderRec
             if (before.size() != after.size()) {
                 differs[images ? 1u : 5u] = true;
                 if (images) imageBlocking = true;
+            }
+            if (images) {
+                const auto firstEqual = [](const std::vector<ShaderRecompiler::DescriptorValue>& values, std::size_t index) {
+                    for (std::size_t other = 0; other < index; ++other) {
+                        if (values[other] == values[index]) return other;
+                    }
+                    return index;
+                };
+                for (std::size_t index = 0; index < std::min(before.size(), after.size()); ++index) {
+                    const auto& a = before[index];
+                    const auto& b = after[index];
+                    const bool nullA = a.dwords[0] == 0u && (a.dwords[1] & 0xffu) == 0u;
+                    const bool nullB = b.dwords[0] == 0u && (b.dwords[1] & 0xffu) == 0u;
+                    if (nullA != nullB || firstEqual(before, index) != firstEqual(after, index)) imageBlocking = true;
+                }
+            } else {
+                const auto fields = [](const ShaderRecompiler::DescriptorValue& value) {
+                    const bool present = value.dwords[2] != 0u && (value.dwords[0] != 0u || (value.dwords[1] & 0xffffu) != 0u);
+                    if (!present) return 0u;
+                    const auto stride = (value.dwords[1] >> 16u) & 0x3fffu;
+                    const auto tail = (stride == 0u ? value.dwords[2] : stride * value.dwords[2]) & 3u;
+                    return 4u | (value.dwords[0] & 3u) | (tail != 0u ? 8u : 0u);
+                };
+                for (std::size_t index = 0; index < std::min(before.size(), after.size()); ++index) {
+                    if (fields(before[index]) != fields(after[index])) bufferBlocking = true;
+                }
             }
         };
         compareDescriptors(old.images, snapshot.images, true);
@@ -203,7 +236,7 @@ void DiffGiantSnapshot(std::uint64_t address, std::size_t words, const ShaderRec
         if (old.registeredImages != snapshot.registeredImages) differs[11] = true;
         if (!(old.tables == snapshot.tables)) {
             differs[12] = true;
-            DiffImageTables(state, address, words, old.tables, snapshot.tables);
+            tableFields = DiffImageTables(state, address, words, old.tables, snapshot.tables);
         }
         if (old.srtPoison.size() != snapshot.srtPoison.size() || old.nullRootReads != snapshot.nullRootReads || old.imageAllocationGeneration != snapshot.imageAllocationGeneration) differs[13] = true;
         ++state.compared;
@@ -216,11 +249,16 @@ void DiffGiantSnapshot(std::uint64_t address, std::size_t words, const ShaderRec
         if (!any) ++state.identical;
         std::vector<std::string> blocking;
         if (imageBlocking) blocking.emplace_back("image other than addresses");
+        if (bufferBlocking) blocking.emplace_back("buffer presence, low address bits or size tail");
         for (const std::size_t kind : {2u, 5u, 7u, 9u, 10u, 11u, 12u, 13u}) {
             if (differs[kind]) blocking.emplace_back(GiantSnapshotDiff::Names[kind]);
         }
         if (blocking.empty()) ++state.patchable;
-        else if (blocking.size() == 1 && differs[12]) ++state.tablesOnly;
+        else if (blocking.size() == 1 && differs[12]) {
+            ++state.tablesOnly;
+            static const std::set<std::string> addressFields{"table base", "table T# base address", "table T# metadata address", "ranges", "table read ranges"};
+            if (std::ranges::all_of(tableFields, [&](const std::string& field) { return addressFields.contains(field); })) ++state.tablesAddressOnly;
+        }
         for (const auto& name : blocking) ++state.blockers[name];
         found->second = snapshot;
     } else {
@@ -233,7 +271,7 @@ void DiffGiantSnapshot(std::uint64_t address, std::size_t words, const ShaderRec
     for (std::size_t kind = 0; kind < state.counts.size(); ++kind) {
         if (state.counts[kind] != 0) line += " " + std::string(GiantSnapshotDiff::Names[kind]) + " " + std::to_string(state.counts[kind]) + ",";
     }
-    line += "\n[giant-snapshot] (10 s) repeats patchable by address: " + std::to_string(state.patchable) + ", blocked only by image tables: " + std::to_string(state.tablesOnly) + "; repeats blocked by:";
+    line += "\n[giant-snapshot] (10 s) repeats patchable by address: " + std::to_string(state.patchable) + ", blocked only by image tables: " + std::to_string(state.tablesOnly) + " (" + std::to_string(state.tablesAddressOnly) + " of them only by table addresses); repeats blocked by:";
     for (const auto& [name, count] : state.blockers) line += " " + name + " " + std::to_string(count) + ",";
     if (!state.tableFields.empty()) {
         line += "\n[giant-snapshot] (10 s) image table fields differing:";
@@ -249,6 +287,7 @@ void DiffGiantSnapshot(std::uint64_t address, std::size_t words, const ShaderRec
     state.examples.clear();
     state.patchable = 0;
     state.tablesOnly = 0;
+    state.tablesAddressOnly = 0;
     state.blockers.clear();
     state.tableFields.clear();
     state.tableExamples.clear();
