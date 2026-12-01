@@ -870,6 +870,7 @@ private:
     bool unlockedPrepare = false;
     bool completed = false;
     std::chrono::steady_clock::time_point phaseStart;
+    std::string profiledShaders;
 };
 
 // Built ShaderResources by the content the build consumed (see ShaderResources::ContentKey), so a

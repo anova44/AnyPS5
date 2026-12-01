@@ -2570,12 +2570,48 @@ MovedInPlaceCounters& MovedInPlace() {
 
 }
 
+namespace {
+
+const char* ProfiledStageName(ShaderRecompiler::ShaderStage stage) {
+    switch (stage) {
+        case ShaderRecompiler::ShaderStage::Compute: return "compute";
+        case ShaderRecompiler::ShaderStage::Vertex: return "vertex";
+        case ShaderRecompiler::ShaderStage::TessellationControl: return "tessellation-control";
+        case ShaderRecompiler::ShaderStage::TessellationEvaluation: return "tessellation-evaluation";
+        case ShaderRecompiler::ShaderStage::Geometry: return "geometry";
+        case ShaderRecompiler::ShaderStage::Fragment: return "fragment";
+        case ShaderRecompiler::ShaderStage::Local: return "local";
+        case ShaderRecompiler::ShaderStage::Mesh: return "mesh";
+    }
+    return "other";
+}
+
+std::string DescribeProfiledShaders(std::span<const CompiledShader> shaders) {
+    bool mesh = false;
+    std::string stages;
+    for (const auto& shader : shaders) {
+        if (shader.program == nullptr) continue;
+        mesh = mesh || shader.stage == ShaderRecompiler::ShaderStage::Mesh;
+        std::size_t tables = 0;
+        std::size_t elements = 0;
+        for (const auto& binding : shader.program->bindings) {
+            if (binding.role != ShaderRecompiler::DescriptorRole::ImageTable && binding.role != ShaderRecompiler::DescriptorRole::ImageStorageTable) continue;
+            ++tables;
+            elements += binding.count;
+        }
+        stages += std::string(stages.empty() ? "" : " ") + ProfiledStageName(shader.stage) + ":heap=" + (shader.program->bindlessHeap ? "1" : "0") + ",per-draw-tables=" + std::to_string(tables) + "/" + std::to_string(elements);
+    }
+    return std::string(" [mesh-pipeline=") + (mesh ? "1" : "0") + (stages.empty() ? "" : " ") + stages + "]";
+}
+
+}
+
 double ShaderResources::phase(BuildPhase which) {
     if (!BuildProfiled()) return 0.0;
     const auto now = std::chrono::steady_clock::now();
     const auto ms = std::chrono::duration<double, std::milli>(now - phaseStart).count();
     addBuildPhase(which, ms);
-    if (ms > 50) AgcDriver::ProfilePrint_nid_no_patch("[resources] %s took %.0f ms (%zu textures, %zu storage images, %zu buffers, bda %d)\n", BuildPhaseNames[static_cast<std::size_t>(which)], ms, textures.size(), storageTextures.size(), allocations.size(), usesBda ? 1 : 0);
+    if (ms > 50) AgcDriver::ProfilePrint_nid_no_patch("[resources] %s took %.0f ms (%zu textures, %zu storage images, %zu buffers, bda %d)%s\n", BuildPhaseNames[static_cast<std::size_t>(which)], ms, textures.size(), storageTextures.size(), allocations.size(), usesBda ? 1 : 0, profiledShaders.c_str());
     phaseStart = now;
     return ms;
 }
@@ -2798,6 +2834,7 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
     if (BuildProfiled()) {
         auto& profile = ThreadBuilds();
         if (++profile.builds % 1000 == 0) profile.merge();
+        profiledShaders = DescribeProfiledShaders(shaders);
     }
     try {
         Require(!shaders.empty() && context.limits.maxBoundDescriptorSets >= 1, "shader descriptor set exceeds device limits");
