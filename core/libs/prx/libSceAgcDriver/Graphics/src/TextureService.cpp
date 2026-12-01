@@ -381,11 +381,7 @@ TextureService::TextureService(BindlessTable& table, std::shared_ptr<BindlessRes
 }
 
 TextureService::~TextureService() {
-    if (options.lateBinding) {
-        noticesRegistered.store(false, std::memory_order_release);
-        const TextureService* expected = this;
-        noticeOwner.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
-    }
+    ReleaseNotices();
     StopWorker();
     if (worker.joinable()) worker.join();
 }
@@ -1559,7 +1555,19 @@ void TextureService::applyNotice(std::uint64_t begin, std::uint64_t end, HeapNot
     }
 }
 
+void TextureService::ReleaseNotices() {
+    if (noticeOwner.load(std::memory_order_acquire) != this) return;
+    noticesRegistered.store(false, std::memory_order_release);
+    const TextureService* expected = this;
+    noticeOwner.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+}
+
+const TextureService* TextureService::NoticeOwner() {
+    return noticeOwner.load(std::memory_order_acquire);
+}
+
 void TextureService::drainNotices() {
+    if (noticeOwner.load(std::memory_order_acquire) != this) return;
     std::set<DeviceNotice> devices;
     {
         std::lock_guard lock(deviceNoticeMutex);
