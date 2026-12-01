@@ -11,6 +11,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/KeptPixelCounter.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/StagedMerge.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
@@ -1842,8 +1843,51 @@ struct DrawInputs {
     std::uint32_t meshLayerStride = 0;
     std::vector<std::uint32_t> restartTable;
     std::uint32_t expandedIndexCount = 0;
+    bool keptPixelCounted = false;
     const VertexInputLayout& VertexLayout() const { return retainedVertexInput != nullptr ? *retainedVertexInput : vertexInput; }
 };
+
+std::string countState(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders) {
+    char control[48];
+    if (draw.countControl.has_value()) std::snprintf(control, sizeof(control), "0x%08x", *draw.countControl);
+    else std::snprintf(control, sizeof(control), "unknown");
+    return KeptPixelState(context, state, shaders) + ", DB_COUNT_CONTROL " + control;
+}
+
+constexpr const char* MaskedPixelsCounted = "a sample mask applied in the pixel shader, from a pixel program with early depth or stencil tests that writes memory, is unsupported while occlusion queries count samples: the early tests would count the masked pixels";
+constexpr const char* KilledPixelsCounted = "a partial write of a packed color target merges inside the pixel shader after early depth and stencil tests, which a shader that kills pixels under late tests cannot use while occlusion queries count samples: the early tests would count the pixels it kills";
+
+void requireCountedSamples(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, const Recorder& recorder) {
+    const bool maskAfterEarlyTests = SampleMaskAfterEarlyTests(context, state, shaders);
+    const auto point = KeptPixelCountPoint(context, state, shaders);
+    if (point == KeptPixelPoint::None) {
+        const bool maskInShader = PartialSampleMask(state) && !(UniformSampleMask(state) && !SampleMaskInShader(state, HostSampleLocationsFor(context, state).order, context.staticSampleMaskStopsShading));
+        if (maskAfterEarlyTests || !state.pixelEarlyZ || !maskInShader || state.rasterizerDiscard) return;
+        const auto facts = FragmentModuleFacts(shaders);
+        if (facts.earlyFragmentTests) {
+            Recorder::NoteInexactSampledDraw("a draw under a sample mask the pixel program applies, whose module declares early tests: the host's early tests count the samples the mask removes, which the console does not count (" + countState(context, state, draw, shaders) + ")");
+            return;
+        }
+        if (!(state.pixelKill || state.alphaToCoverage || facts.sampleMaskOutput)) return;
+        Recorder::NoteInexactSampledDraw("a draw under a sample mask the pixel program applies, with early tests on the console and late ones on the host, whose program kills, exports a sample mask or converts alpha to coverage: the host does not count the samples it removes, which the console counts at its early tests (" + countState(context, state, draw, shaders) + ")");
+        return;
+    }
+    auto reason = KeptPixelCounterRefusal(context, state, shaders);
+    if (reason.empty() && !recorder.CellsAvailable()) reason = "the recorder counts samples with one query per batch";
+    if (reason.empty()) return;
+    if (point == KeptPixelPoint::Exit && !state.pixelKill) {
+        Recorder::NoteInexactSampledDraw("a merge into a packed color target under late tests without KILL_ENABLE, whose program can kill, is counted by the host's early tests, which count the pixels it kills, because the pixel program cannot count them itself: " + reason + " (" + countState(context, state, draw, shaders) + ")");
+        return;
+    }
+    Require(false, std::string(point == KeptPixelPoint::Entry ? MaskedPixelsCounted : KilledPixelsCounted) + ", and the pixel program cannot count them itself: " + reason + " (" + countState(context, state, draw, shaders) + ")");
+}
+
+void requireRecordedCount(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, SyncReason reason) {
+    const auto point = KeptPixelCountPoint(context, state, shaders);
+    if (point == KeptPixelPoint::None || (point == KeptPixelPoint::Exit && !state.pixelKill)) return;
+    const char* const why = reason == SyncNotResident ? "its targets are not all resident" : reason == SyncDisabled ? "a switch keeps it synchronous" : reason == SyncLease ? "it holds a build's lease" : reason == SyncCopiedWrites ? "its completion writes copied guest buffers" : "no recorder is active";
+    Require(false, std::string(point == KeptPixelPoint::Entry ? MaskedPixelsCounted : KilledPixelsCounted) + ", and the pixel program cannot count them itself: the draw is not recorded into the recorder's batch (" + why + "), so no recorder cell can take its count (" + countState(context, state, draw, shaders) + ")");
+}
 
 bool StripPatches(const State& state, std::span<const CompiledShader> shaders) {
     return state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP && BarycentricPatches(state, shaders);
@@ -2035,14 +2079,7 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
     if (draw.indexed) GuestMemory::CheckRange(reinterpret_cast<const void*>(draw.indexAddress), static_cast<std::size_t>(indexBytes), draw.indexSize);
     APS5_LOG_CHARS_OUT_DEBUG("Index buffer range OK");
     if (draw.indexed) RequireNoMultisampleTarget(draw.indexAddress, static_cast<std::size_t>(indexBytes), "an index buffer read", DepthReadCause::Reuse);
-    if (state.pixelKill && !state.pixelEarlyZ && std::ranges::any_of(state.colors, [](const ColorTarget& color) { return color.partialWriteMask != 0; })) {
-        const auto* recorder = Recorder::Active();
-        Require(recorder == nullptr || !recorder->CountingSamples(), "a partial write of a packed color target merges inside the pixel shader after early depth and stencil tests, which a shader that kills pixels under late tests cannot use while occlusion queries count samples: the early tests would count the pixels it kills");
-    }
-    if (SampleMaskAfterEarlyTests(context, state, shaders)) {
-        const auto* recorder = Recorder::Active();
-        Require(recorder == nullptr || !recorder->CountingSamples(), "a sample mask applied in the pixel shader, from a pixel program with early depth or stencil tests that writes memory, is unsupported while occlusion queries count samples: the early tests would count the masked pixels");
-    }
+    if (const auto* recorder = Recorder::Active(); recorder != nullptr && recorder->CountingSamples()) requireCountedSamples(context, state, draw, shaders, *recorder);
     timer.phase(PhaseValidate);
     timing.Mark("validate");
     inputs.maxIndex = draw.indexed ? 0u : draw.firstVertex + draw.indexCount - 1u;
@@ -2644,7 +2681,10 @@ void CompactIndirectListRestart(const Context& context, const Pm4::DrawParameter
 // GPU-side indirect draw from `argumentBuffer` or the CPU-read records with the driver's rules.
 bool recordDrawCommandsImpl(const Context& context, VkCommandBuffer commands, const State& state, const Pm4::DrawParameters& draw, const DrawInputs& inputs, const IndirectRecord* indirect, VkBuffer argumentBuffer, VkDeviceSize argumentOffset, const DrawTraceContext* trace, std::uint32_t& subdraw, std::optional<std::uint32_t> pieceFirstIndex = std::nullopt) {
     bool emitted = false;
-    if (context.recorder != nullptr) context.recorder->NoteSampledDraw(commands);
+    if (context.recorder != nullptr) {
+        if (inputs.keptPixelCounted) Require(!context.recorder->SegmentActive(), "an occlusion segment is open across a draw whose pixel program counts its samples");
+        else context.recorder->NoteSampledDraw(commands);
+    }
     const auto recorded = [&](std::uint32_t index) {
         if (trace != nullptr && context.recorder != nullptr) {
             context.recorder->NoteDrawTraceToken(trace->token);
@@ -3389,6 +3429,9 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
             pushBytes = &movedPush;
         }
     }
+    const bool keptCells = recorder->CountingSamples() && recorder->CellsAvailable();
+    const auto keptSink = record.pipeline->CountsKeptPixels() && !keptCells ? KeptPixelSink(context) : nullptr;
+    if (keptSink != nullptr) recorder->Keep(keptSink);
     const auto recordPassOpen = [&](CommandState& rec, bool secondaryContents) {
     const auto cb = rec.Commands();
     if (continued) {
@@ -3454,6 +3497,21 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     APS5_LOG_CHARS_OUT_DEBUG("Resources bound");
     pushDrawConstants(*record.pipeline, cb, state, draw, shaders, resources, pushBytes, pushStages, meshArguments != nullptr ? meshArguments->DeviceAddress() : 0, !inputs.restartTable.empty(), inputs.meshLayerStride);
     APS5_LOG_CHARS_OUT_DEBUG("Push constants recorded");
+    if (keptCells && KeptPixelCountPoint(context, state, shaders) != KeptPixelPoint::None && KeptPixelCounterRefusal(context, state, shaders).empty()) Require(record.pipeline->CountsKeptPixels(), "a draw whose pixel program must count its samples got a pipeline that does not count them");
+    inputs.keptPixelCounted = false;
+    if (record.pipeline->CountsKeptPixels()) {
+        Require(record.stencilReplay.empty(), "a pixel program that counts its samples is drawn once per stencil reference");
+        KeptPixelCell cell;
+        if (keptCells) {
+            Require(!parallelThis, "a draw whose pixel program counts its samples is recorded into a secondary command buffer");
+            cell = recorder->CellForCountedDraw(cb);
+            inputs.keptPixelCounted = true;
+        } else {
+            Require(keptSink != nullptr, "a pipeline that counts its samples has no sink to count into");
+            cell = {keptSink->Handle(), 0};
+        }
+        PushKeptPixelCell(context, cb, record.pipeline->Layout(), cell);
+    }
     if (timeEachDraw && Recorder::GpuTimingEnabled()) {
         if (Recorder::DrawStageTimingEnabled()) {
             std::vector<std::pair<std::uint32_t, std::uint64_t>> stages;
@@ -4754,6 +4812,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         else outcome.recorded = false;
     }
     const bool recorded = prepared.recorded = outcome.recorded;
+    if (!recorded && recorder != nullptr && recorder->CountingSamples()) requireRecordedCount(context, state, draw, shaders, outcome.reason);
     // A build this recorded draw can share with later identical ones goes into the cache (a cache
     // hit is reusable by construction, so `recorded` holds for it; one with completion work is
     // never reusable).
@@ -4858,7 +4917,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         }
     }
     prepared.depthLocations = passDepthLocations(context, pipelineState, *pipeline);
-    if (SampleMaskAfterEarlyTests(context, state, shaders) && DepthStencilWrites(state)) prepared.maskedDepth = MaskedDepth{DepthSurfaceMaskedTarget(context, *state.depth), state.renderExtent, QuadPixelMask(state)};
+    if (SampleMaskAfterEarlyTests(context, state, shaders) && DepthStencilWrites(state)) prepared.maskedDepth = MaskedDepth{DepthSurfaceMaskedTarget(context, *state.depth), state.renderExtent, KeptPixelBits(state)};
     timer.phase(PhasePipeline);
     APS5_LOG_CHARS_OUT_DEBUG("Pipeline created");
     if (VerifyDrawPlan()) requireDrawPlanRepeats(context, state, draw, shaders, plan);
@@ -5114,6 +5173,16 @@ void recordPreparedDraw(const Context& context, const State& state, const Pm4::D
     APS5_LOG_CHARS_OUT_DEBUG("Resources bound");
     pushDrawConstants(*pipeline, commands, state, draw, shaders, *resources, nullptr, 0, meshArguments != nullptr ? meshArguments->DeviceAddress() : 0, !inputs.restartTable.empty(), inputs.meshLayerStride);
     APS5_LOG_CHARS_OUT_DEBUG("Push constants recorded");
+    const bool countedHere = recorded && recorder->CountingSamples() && recorder->CellsAvailable();
+    if (countedHere && KeptPixelCountPoint(context, state, shaders) != KeptPixelPoint::None && KeptPixelCounterRefusal(context, state, shaders).empty()) Require(pipeline->CountsKeptPixels(), "a draw whose pixel program must count its samples got a pipeline that does not count them");
+    inputs.keptPixelCounted = false;
+    if (pipeline->CountsKeptPixels()) {
+        Require(stencilReplay.empty(), "a pixel program that counts its samples is drawn once per stencil reference");
+        inputs.keptPixelCounted = countedHere;
+        const auto sink = countedHere ? nullptr : KeptPixelSink(context);
+        if (sink != nullptr && recorded) recorder->Keep(sink);
+        PushKeptPixelCell(context, commands, pipeline->Layout(), countedHere ? recorder->CellForCountedDraw(commands) : KeptPixelCell{sink->Handle(), 0});
+    }
     std::uint32_t subdraw = 0;
     if (recorded) noteDrawFaultToken(context, *recorder, commands, shaders, draw, static_cast<std::uint32_t>(state.stages.mesh.has_value() ? AgcDriver::FaultStage::mesh : AgcDriver::FaultStage::graphics), args);
     if (stencilReplay.empty()) recordDrawCommands(context, commands, state, draw, inputs, args != nullptr ? &indirect : nullptr, argumentBuffer, argumentOffset, prepared.trace, subdraw);

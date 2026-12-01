@@ -1051,7 +1051,9 @@ std::uint32_t ReadDrawCount(const DrawParameters::IndirectDraw& indirect) {
     return count;
 }
 
-DrawParameters ResolveDraw(std::span<const std::uint32_t> packet, const QueueState& queue) {
+namespace {
+
+DrawParameters resolveDraw(std::span<const std::uint32_t> packet, const QueueState& queue) {
     Validate(packet, 0);
     if (IndirectDrawOpcode((packet[0] >> 8u) & 0xffu)) return resolveIndirectDraw(packet, queue);
     if (((packet[0] >> 8u) & 0xffu) == 0x2d) {
@@ -1078,6 +1080,14 @@ DrawParameters ResolveDraw(std::span<const std::uint32_t> packet, const QueueSta
     const auto indexOffset = queue.userConfig.find(0x24a);
     require(indexOffset != queue.userConfig.end(), "missing GE_INDX_OFFSET register");
     return {address, count, indexSize, queue.instanceCount, packet.back(), true, indexOffset->second, 0};
+}
+
+}
+
+DrawParameters ResolveDraw(std::span<const std::uint32_t> packet, const QueueState& queue) {
+    auto draw = resolveDraw(packet, queue);
+    if (queue.context.contains(0x001)) draw.countControl = queue.context.at(0x001);
+    return draw;
 }
 
 std::vector<std::uint32_t> ReadIndirectRegisters(std::span<const std::uint32_t> packet) {
