@@ -29,6 +29,7 @@
 #include <iostream>
 #include <iterator>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <span>
 #include <string>
@@ -116,6 +117,12 @@ alignas(256) constexpr std::array<std::uint32_t, 28> TableCode{
     0x34101084u, 0xe0781000u, 0x80070408u, 0xbf810000u,
 };
 
+alignas(256) constexpr auto OutsideTableCode = [] {
+    auto code = TableCode;
+    code[18] = std::bit_cast<std::uint32_t>(2.0f);
+    return code;
+}();
+
 alignas(256) constexpr std::array<std::uint32_t, 35> GuardedTableCode{
     0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u,
     0xf4040a00u, 0xfa000070u, 0xbf8cc07fu, 0xf4000a94u, 0xfa000000u, 0xbf8cc07fu,
@@ -131,6 +138,12 @@ alignas(256) constexpr std::array<std::uint32_t, 30> TableDirectSamplerCode{
     0x060202f0u, 0x100202ffu, 0x3c800000u, 0x7e0402ffu, 0x3e000000u, 0xf09c8f08u, 0x01090401u, 0x7e120202u,
     0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u, 0xbf810000u,
 };
+
+alignas(256) constexpr auto OutsideTableDirectSamplerCode = [] {
+    auto code = TableDirectSamplerCode;
+    code[20] = std::bit_cast<std::uint32_t>(2.0f);
+    return code;
+}();
 
 alignas(256) constexpr std::array<std::uint32_t, 30> TableSamplerCode{
     0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0xf4080900u, 0xfa000040u,
@@ -994,7 +1007,13 @@ void RunBorderSwizzleTests(AgcDriver::VulkanDevice& device) {
         Require(!Faulted(inactiveImage) && Group(inactiveImage, 0) == Group(direct, 0), name + ": an inactive integer T# poisoned the float-border pair:\n" + inactiveImage.log);
         Keys[0] = 1;
         Keys[1] = 0;
-        requireFault(RunDirectCode(device, TableDirectSamplerCode, sampler, floatImage), "border color numeric class disagrees", name + " active integer T#");
+        const auto activeImage = RunDirectCode(device, TableDirectSamplerCode, sampler, floatImage);
+        if (BindlessHeap()) {
+            Require(!Faulted(activeImage), name + ": the bindless heap did not pair the direct border S# with the integer T# of its key:\n" + activeImage.log);
+            RequireRed(activeImage, 0, Lanes, [](std::uint32_t x) { return UintTexels[x]; }, name + " heap direct S#/integer table T# texels");
+        } else {
+            requireFault(activeImage, "border color numeric class disagrees", name + " active integer T#");
+        }
         SetRecord(0, PointClamp, floatImage);
         SetRecord(1, sampler, floatImage);
         for (const bool tableImage : {false, true}) {
@@ -1018,13 +1037,8 @@ void RunBorderSwizzleTests(AgcDriver::VulkanDevice& device) {
             const auto integerSampler = RunDirectCode(device, TableCode, PointClamp, floatImage);
             Require(!Faulted(integerSampler), name + " selected integer sampler faulted: " + integerSampler.log);
             RequireRed(integerSampler, 0, Lanes, [](std::uint32_t x) { return UintTexels[x]; }, name + " selected integer sampler texels");
-            alignas(256) static constexpr auto outside = [] {
-                auto code = TableCode;
-                code[18] = std::bit_cast<std::uint32_t>(2.0f);
-                return code;
-            }();
             SetRecord(0, sampler, floatImage);
-            const auto borderTexels = Run(device, outside, 2, Lanes, 64);
+            const auto borderTexels = Run(device, OutsideTableCode, 2, Lanes, 64);
             alignas(256) static constexpr auto directOutside = [] {
                 auto code = DirectCode;
                 code[12] = std::bit_cast<std::uint32_t>(2.0f);
@@ -1053,11 +1067,94 @@ void RunBorderSwizzleTests(AgcDriver::VulkanDevice& device) {
         Keys[0] = 0;
         Keys[1] = 1;
         const auto inactive = RunDirectCode(device, TableCode, PointClamp, floatImage);
-        Require(Holds(inactive.samplerTable, sampler) && !Faulted(inactive), "inactive half-border or mirrored-border sampler faulted");
+        Require((BindlessHeap() || Holds(inactive.samplerTable, sampler)) && !Faulted(inactive), "inactive half-border or mirrored-border sampler faulted");
         Keys[0] = 1;
         Keys[1] = 0;
-        requireFault(RunDirectCode(device, TableCode, PointClamp, floatImage), "guest border coordinate handling", "unsupported border coordinate mode " + std::to_string(clamp));
+        const auto refused = RunDirectCode(device, TableCode, PointClamp, floatImage);
+        requireFault(refused, "guest border coordinate handling", "unsupported border coordinate mode " + std::to_string(clamp));
+        if (!BindlessHeap()) continue;
+        char named[160];
+        std::snprintf(named, sizeof(named), "image table: shader 0x%llx stage ", static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(TableCode.data())));
+        char keyed[160];
+        std::snprintf(keyed, sizeof(keyed), ", sampler class 0x%08x, S# %08x %08x %08x %08x): rejected by the driver", ShaderRecompiler::BindlessImageAbi::TableSamplerClass, sampler[0], sampler[1], sampler[2], sampler[3]);
+        Require(refused.log.find(named) != std::string::npos && refused.log.find(keyed) != std::string::npos, "unsupported border coordinate mode " + std::to_string(clamp) + ": the heap fault does not name the shader and the refused key's sampler class and S# (" + named + " ... " + keyed + "):\n" + refused.log);
     }
+}
+
+constexpr std::uint32_t Format32_32_32_32UInt = 75;
+constexpr std::uint32_t Format32_32_32_32SInt = 76;
+constexpr std::uint32_t Format32_32_32_32Float = 77;
+alignas(256) std::array<float, Width * Height * 4> Float4Texels{};
+alignas(256) std::array<std::uint32_t, Width * Height * 4> Uint4Texels{};
+alignas(256) std::array<std::int32_t, Width * Height * 4> Sint4Texels{};
+
+void RunBorderClassTests(AgcDriver::VulkanDevice& device) {
+    Fill();
+    for (std::uint32_t texel = 0; texel < Width * Height; ++texel) {
+        for (std::uint32_t component = 0; component < 4u; ++component) {
+            Float4Texels[texel * 4u + component] = FloatTexels[texel] + 1000.0f * static_cast<float>(component);
+            Uint4Texels[texel * 4u + component] = UintTexels[texel] + 0x10000u * component;
+            Sint4Texels[texel * 4u + component] = SintTexels[texel] - 100000 * static_cast<std::int32_t>(component);
+        }
+    }
+    Table = {};
+    Keys = {};
+    Srt = {};
+    struct Case {
+        const char* name;
+        const void* texels;
+        std::uint32_t format;
+        bool fourComponents;
+        bool integer;
+        std::uint32_t one;
+        std::function<std::uint32_t(std::uint32_t)> red;
+    };
+    const auto floatRed = [](std::uint32_t x) { return std::bit_cast<std::uint32_t>(FloatTexels[x]); };
+    const auto uintRed = [](std::uint32_t x) { return UintTexels[x]; };
+    const auto sintRed = [](std::uint32_t x) { return static_cast<std::uint32_t>(SintTexels[x]); };
+    const std::array<Case, 6> cases{{
+        {"32_FLOAT", FloatTexels.data(), Format32Float, false, false, std::bit_cast<std::uint32_t>(1.0f), floatRed},
+        {"32_UINT", UintTexels.data(), Format32UInt, false, true, 1u, uintRed},
+        {"32_SINT", SintTexels.data(), Format32SInt, false, true, 1u, sintRed},
+        {"32_32_32_32_FLOAT", Float4Texels.data(), Format32_32_32_32Float, true, false, std::bit_cast<std::uint32_t>(1.0f), floatRed},
+        {"32_32_32_32_UINT", Uint4Texels.data(), Format32_32_32_32UInt, true, true, 1u, uintRed},
+        {"32_32_32_32_SINT", Sint4Texels.data(), Format32_32_32_32SInt, true, true, 1u, sintRed},
+    }};
+    for (const std::uint32_t type : {0u, 2u}) {
+        for (const auto& entry : cases) {
+            const auto index = static_cast<std::uint32_t>(&entry - cases.data());
+            const std::array<std::uint32_t, 4> sampler{0x1b6u, (4u * 256u + 1u + index) << 12u, 0u, type << 30u};
+            const auto name = "image table border class " + std::to_string(type) + " " + entry.name;
+            const auto image = Image(entry.texels, entry.format);
+            SetRecord(0, PointClamp, image);
+            SetRecord(1, sampler, image);
+            if (BindlessHeap() || !entry.integer) {
+                Keys[0] = 0u;
+                const auto directInside = RunDirectCode(device, TableDirectSamplerCode, sampler, image);
+                const auto directOutside = RunDirectCode(device, OutsideTableDirectSamplerCode, sampler, image);
+                Require(!Faulted(directInside) && !Faulted(directOutside), name + ": a direct border S# paired with the table T# faulted:\n" + directInside.log + directOutside.log);
+                RequireRed(directInside, 0, Lanes, entry.red, name + " direct S# in-range texels");
+                RequireRed(directOutside, 0, Lanes, [&](std::uint32_t) { return type == 0u ? 0u : entry.one; }, name + " direct S# out-of-range red");
+            }
+            if (type == 2u && !(BindlessHeap() && entry.fourComponents)) {
+                Keys[0] = 1u;
+                const auto refused = Run(device, TableCode, 1, Lanes, 64);
+                Require(Faulted(refused) && refused.log.find("opaque white border needs texture-format-aware border conversion") != std::string::npos && Zeros(refused), name + ": the opaque white S# was not refused with its reason:\n" + refused.log);
+                continue;
+            }
+            Keys[0] = 0u;
+            Keys[1] = 1u;
+            const auto inside = Run(device, TableCode, 2, Lanes, 64);
+            Require(!Faulted(inside), name + ": the in-range sample faulted:\n" + inside.log);
+            Require(Group(inside, 1) == Group(inside, 0), name + ": in-range texels through the border S# differ from the same texels through a clamp-to-edge S#");
+            RequireRed(inside, 1, Lanes, entry.red, name + " in-range texels");
+            Keys[0] = 1u;
+            const auto outside = Run(device, OutsideTableCode, 1, Lanes, 64);
+            Require(!Faulted(outside), name + ": the out-of-range sample faulted:\n" + outside.log);
+            RequireRed(outside, 0, Lanes, [&](std::uint32_t) { return type == 0u ? 0u : entry.one; }, name + " out-of-range red");
+        }
+    }
+    std::puts("image table border class: transparent black and opaque white table and direct S#s sample 32-bit and 4x32-bit float, uint and sint table T#s in range and read their border's red out of range");
 }
 
 void RunAnisoOverrideTests(AgcDriver::VulkanDevice& device) {
@@ -2985,6 +3082,17 @@ alignas(256) constexpr std::array<std::uint32_t, 13> PixelSampleTableCode{
     0xf0800f08u, 0x00660402u, 0xbf8c3f70u, 0xf800180fu, 0x07060504u, 0xbf810000u,
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 13> PixelRecordSampleCode{
+    0xbefe0a7eu, 0x9305b004u, 0xf4300800u, 0x0a000000u, 0x10040010u, 0x10060211u, 0xbf8cc07fu,
+    0xf0800f08u, 0x01090402u, 0xbf8c3f70u, 0xf800180fu, 0x07060504u, 0xbf810000u,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 24> PixelRecordWaterfallCode{
+    0xbefe0a7eu, 0x7e100f00u, 0x2c101082u, 0x36101081u, 0x4a101004u, 0x10040010u, 0x10060211u, 0xbeb0047eu,
+    0x7e280508u, 0x7d841014u, 0xbeb2246au, 0x9315b014u, 0xf4300800u, 0x2a000000u, 0xbf8cc07fu, 0xf0800f08u,
+    0x01090402u, 0x8afe6a32u, 0xbf89fff5u, 0xbefe0430u, 0xbf8c3f70u, 0xf800180fu, 0x07060504u, 0xbf810000u,
+};
+
 alignas(256) constexpr std::array<std::uint32_t, 24> PixelSampleWaterfallCode{
     0xbefe0a7eu, 0x7e100f00u, 0x2c101082u, 0x36101081u, 0x4a101004u, 0x10040010u, 0x10060211u, 0xbea8047eu,
     0x7e280508u, 0x7d841014u, 0xbeaa246au, 0x8f158514u, 0xf42c0600u, 0x2a000000u, 0xbf8cc07fu, 0xf0800f08u,
@@ -3062,8 +3170,9 @@ struct PixelDraw {
     std::uint32_t quadBroadcasts = 0;
 };
 
-PixelDraw DrawPixelTable(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> pixelCode, std::span<const std::uint32_t> table, std::uint32_t key, const std::array<std::uint32_t, 4>& sampler, float scaleU, float scaleV) {
-    const auto target = device.Target();
+PixelDraw DrawPixelTable(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> pixelCode, std::span<const std::uint32_t> table, std::uint32_t key, const std::array<std::uint32_t, 4>& sampler, float scaleU, float scaleV, std::optional<bool> heap = std::nullopt) {
+    auto target = device.Target();
+    if (heap.has_value()) target.bindlessImages = *heap;
     std::fill(Pixels.begin(), Pixels.end(), std::byte{0xa5});
     std::vector<std::uint32_t> vertexUserData(4, 0u);
     const auto vertices = VertexBuffer(Triangle.data(), 16u, static_cast<std::uint32_t>(Triangle.size()));
@@ -3103,7 +3212,7 @@ PixelDraw DrawPixelTable(AgcDriver::VulkanDevice& device, std::span<const std::u
     if (reported.insert(pixelCode.data()).second) std::printf("image table pixel shader of %zu code words: %zu SPIR-V words (%s)\n", pixelCode.size(), pixelResult.spirv.size(), pixelResult.bindlessHeap ? "bindless heap" : "old table path");
     const std::array<AgcDriver::Graphics::CompiledShader, 2> shaders{{
         {ShaderStage::Vertex, &vertexResult, 0},
-        {ShaderStage::Fragment, &pixelResult, PixelPushOffset(vertexPush, target)}
+        {ShaderStage::Fragment, &pixelResult, PixelPushOffset(vertexPush, target), nullptr, reinterpret_cast<std::uintptr_t>(pixelCode.data())}
     }};
     AgcDriver::Graphics::State state{};
     state.stages = {AgcDriver::Graphics::ShaderPath::Vertex, 0u, 64u, 64u, std::nullopt, std::nullopt};
@@ -3300,6 +3409,9 @@ void RunPixelRefusalTests(AgcDriver::VulkanDevice& device) {
     const auto before = service.Totals();
     const auto first = refusedDraw();
     Require(first.find("through the bindless heap") != std::string::npos && first.find("rejected by the driver") != std::string::npos && first.find("matches no runtime mode") != std::string::npos, "bindless pixel refusal: a pixel draw that selected a refused entry did not fault with its reason: " + first);
+    char named[96];
+    std::snprintf(named, sizeof(named), "image table: shader 0x%llx stage ", static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(PixelSampleTableCode.data())));
+    Require(first.find(named) != std::string::npos, std::string("bindless pixel refusal: the fault does not name the pixel shader (") + named + "): " + first);
     const auto after = service.Totals();
     Require(after.refused > before.refused && after.refusals[noMode] > before.refusals[noMode] && kinds(after) - kinds(before) == after.refusals[noMode] - before.refusals[noMode], "bindless pixel refusal: the draw's refusal was not counted as no-mode: refused " + std::to_string(after.refused - before.refused) + ", by kind " + std::to_string(kinds(after) - kinds(before)) + ", no-mode " + std::to_string(after.refusals[noMode] - before.refusals[noMode]));
     const auto second = refusedDraw();
@@ -3369,10 +3481,6 @@ void RunBindlessTableSamplerTests(AgcDriver::VulkanDevice& device) {
         Require(afterSwap.imageSlots == beforeSwap.imageSlots && afterSwap.samplerSlots == beforeSwap.samplerSlots, "bindless table sampler: swapping the S# words of two records allocated new heap slots");
     }
 
-    alignas(256) constexpr std::array<std::uint32_t, 13> pixelRecordCode{
-        0xbefe0a7eu, 0x9305b004u, 0xf4300800u, 0x0a000000u, 0x10040010u, 0x10060211u, 0xbf8cc07fu,
-        0xf0800f08u, 0x01090402u, 0xbf8c3f70u, 0xf800180fu, 0x07060504u, 0xbf810000u,
-    };
     alignas(4096) static std::array<std::uint8_t, 65536> lodTexels{};
     const auto lodDescriptor = FillMipMarks(lodTexels, 0u, "bindless table sampler");
     alignas(256) static std::array<std::uint32_t, 4 * 12> lodRecords{};
@@ -3385,10 +3493,10 @@ void RunBindlessTableSamplerTests(AgcDriver::VulkanDevice& device) {
     std::copy(lodDescriptor.begin(), lodDescriptor.end(), lodRecords.begin() + 16);
     const auto lodScale = 1.0f / static_cast<float>(SampleSize);
     const auto beforeLod = service != nullptr ? service->Totals() : decltype(service->Totals()){};
-    const auto baseLod = DrawPixelTable(device, pixelRecordCode, lodRecords, 0u, SamplePointSampler, lodScale, lodScale);
+    const auto baseLod = DrawPixelTable(device, PixelRecordSampleCode, lodRecords, 0u, SamplePointSampler, lodScale, lodScale);
     RequirePixelHeap(baseLod, "bindless table sampler: LOD bias 0", device);
     RequirePixels([](std::uint32_t, std::uint32_t) { return std::array<std::uint32_t, 4>{SampleLevelMark(0u), SampleTextureMark(0u), 7u, 255u}; }, "bindless table sampler: LOD bias 0 did not sample level 0");
-    const auto biasedLod = DrawPixelTable(device, pixelRecordCode, lodRecords, 1u, SamplePointSampler, lodScale, lodScale);
+    const auto biasedLod = DrawPixelTable(device, PixelRecordSampleCode, lodRecords, 1u, SamplePointSampler, lodScale, lodScale);
     RequirePixelHeap(biasedLod, "bindless table sampler: LOD bias +1", device);
     RequirePixels([](std::uint32_t, std::uint32_t) { return std::array<std::uint32_t, 4>{SampleLevelMark(1u), SampleTextureMark(0u), 7u, 255u}; }, "bindless table sampler: LOD bias +1 did not sample level 1");
     if (service != nullptr) {
@@ -3454,6 +3562,104 @@ void RunBindlessTableSamplerTests(AgcDriver::VulkanDevice& device) {
     std::puts("bindless table sampler: filter, LOD bias, paired keys and refusals passed");
 }
 
+constexpr std::uint32_t BorderRecordWords = 12u;
+alignas(256) std::array<std::uint32_t, 4 * BorderRecordWords> BorderRecords{};
+
+struct BorderProgram {
+    const char* name;
+    std::span<const std::uint32_t> code;
+    bool tableSampler;
+};
+
+std::array<BorderProgram, 2> BorderPrograms() {
+    return {{{"uniform record", PixelRecordSampleCode, false}, {"per-pixel record", PixelRecordWaterfallCode, true}}};
+}
+
+std::array<std::uint32_t, 4> SampleBorderSampler(std::uint32_t clampX, std::uint32_t type) {
+    return {(0x1b6u & ~7u) | clampX, SamplePointSampler[1], SamplePointSampler[2], type << 30u};
+}
+
+void SetBorderRecords(const std::array<std::uint32_t, 4>& sampler) {
+    BorderRecords.fill(0u);
+    const auto descriptor = SampleDescriptor(SampleTexels[0].data());
+    std::copy(SamplePointSampler.begin(), SamplePointSampler.end(), BorderRecords.begin());
+    std::copy(descriptor.begin(), descriptor.end(), BorderRecords.begin() + 4);
+    for (const std::uint32_t record : {1u, 2u}) {
+        std::copy(sampler.begin(), sampler.end(), BorderRecords.begin() + record * BorderRecordWords);
+        std::copy(descriptor.begin(), descriptor.end(), BorderRecords.begin() + record * BorderRecordWords + 4u);
+    }
+}
+
+std::string DescribeBorderRecordPixels() {
+    const auto text = [](const std::array<std::uint32_t, 4>& value) { return "(" + std::to_string(value[0]) + ", " + std::to_string(value[1]) + ", " + std::to_string(value[2]) + ", " + std::to_string(value[3]) + ")"; };
+    return " (pixel 0,0 is " + text(PixelAt(0u, 0u)) + ", pixel " + std::to_string(TargetWidth - 1u) + ",0 is " + text(PixelAt(TargetWidth - 1u, 0u)) + ")";
+}
+
+constexpr std::string_view OpaqueWhiteTableRefusal = "a sampler table entry with an opaque white border needs texture-format-aware border conversion";
+
+std::string CapturedDraw(const std::function<void()>& draw) {
+    StderrCapture capture;
+    std::string text;
+    try {
+        draw();
+    } catch (const std::exception& error) {
+        text = std::string("draw threw: ") + error.what() + "\n";
+    }
+    return text + capture.Finish();
+}
+
+bool DrawFaulted(const std::string& log) {
+    return log.find("draw threw: ") != std::string::npos || log.find("image table:") != std::string::npos;
+}
+
+void RequireBorderRecordPixels(std::uint32_t type, const std::string& what) {
+    const std::array<std::uint32_t, 4> texel{SampleLevelMark(1u), SampleTextureMark(0u), 7u, 255u};
+    const std::uint32_t borderRed = type == 2u ? 255u : 0u;
+    for (std::uint32_t y = 0; y < TargetHeight; ++y) {
+        for (std::uint32_t x = 0; x < TargetWidth; ++x) {
+            const auto value = PixelAt(x, y);
+            const bool inRange = x < TargetWidth / 2u;
+            if (inRange ? value == texel : value[0] == borderRed) continue;
+            Require(false, what + ": " + (inRange ? "in-range" : "out-of-range") + " pixel " + std::to_string(x) + "," + std::to_string(y) + " is (" + std::to_string(value[0]) + ", " + std::to_string(value[1]) + ", " + std::to_string(value[2]) + ", " + std::to_string(value[3]) + "), expected " + (inRange ? "the level 1 texel" : "red " + std::to_string(borderRed)));
+        }
+    }
+}
+
+void RunPixelBorderRecordTests(AgcDriver::VulkanDevice& device) {
+    FillSampleTextures();
+    const auto scale = 2.0f / static_cast<float>(SampleSize);
+    for (const auto& program : BorderPrograms()) {
+        for (const std::uint32_t type : {0u, 2u}) {
+            const auto what = std::string("image table pixel border S# (") + program.name + ") type " + std::to_string(type);
+            SetBorderRecords(SampleBorderSampler(6u, type));
+            PixelDraw old{};
+            const auto oldLog = CapturedDraw([&] { old = DrawPixelTable(device, program.code, BorderRecords, 1u, SamplePointSampler, scale, scale, false); });
+            std::vector<std::byte> reference;
+            if (program.tableSampler && type == 2u) {
+                Require(oldLog.find(OpaqueWhiteTableRefusal) != std::string::npos, what + ": the per-draw table draw did not refuse its opaque white table S#" + DescribeBorderRecordPixels() + ":\n" + oldLog);
+            } else {
+                Require(!DrawFaulted(oldLog) && !old.pixelHeap && old.pixelTableBinding, what + ": the per-draw table draw faulted or did not use its table binding:\n" + oldLog);
+                RequireBorderRecordPixels(type, what + " (per-draw tables)");
+                reference.assign(Pixels.begin(), Pixels.end());
+            }
+            if (!BindlessHeap()) continue;
+            PixelDraw heap{};
+            const auto heapLog = CapturedDraw([&] { heap = DrawPixelTable(device, program.code, BorderRecords, 1u, SamplePointSampler, scale, scale, true); });
+            Require(!DrawFaulted(heapLog) && heap.pixelHeap && !heap.pixelTableBinding, what + ": the bindless heap draw faulted or kept its table binding:\n" + heapLog);
+            RequireBorderRecordPixels(type, what + " (bindless heap)");
+            Require(reference.empty() || std::equal(reference.begin(), reference.end(), Pixels.begin()), what + ": the bindless heap draw differs from the per-draw table draw");
+        }
+    }
+    if (BindlessHeap()) {
+        SetBorderRecords(SampleBorderSampler(4u, 0u));
+        const auto refused = CapturedDraw([&] { static_cast<void>(DrawPixelTable(device, PixelRecordWaterfallCode, BorderRecords, 1u, SamplePointSampler, scale, scale, true)); });
+        char named[96];
+        std::snprintf(named, sizeof(named), "image table: shader 0x%llx stage ", static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(PixelRecordWaterfallCode.data())));
+        Require(refused.find("guest border coordinate handling") != std::string::npos && refused.find(named) != std::string::npos, std::string("image table pixel border S#: the heap did not refuse a per-pixel half-border table S# with its reason in a fault naming the pixel shader (") + named + "):\n" + refused);
+    }
+    std::puts("image table pixel border S#: a pixel shader reading S# and T# from its table record samples in-range texels through transparent black and opaque white borders");
+}
+
 constexpr ShaderRecompiler::MeshConfiguration MeshTableSubgroup{4u, 4u, 12u, 12u, 4u, 64u, 1024u, 0u, 4u};
 alignas(256) constexpr std::array<std::array<float, 8>, 3> MeshTriangle{{{-1.0f, -1.0f, 0.5f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f}, {3.0f, -1.0f, 0.5f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f}, {-1.0f, 3.0f, 0.5f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f}}};
 
@@ -3509,7 +3715,7 @@ MeshPixelDraw DrawMeshPixelTable(AgcDriver::VulkanDevice& device, bool heap, std
     const auto pixelResult = ShaderRecompiler::Recompile(fragment);
     const std::array<AgcDriver::Graphics::CompiledShader, 2> shaders{{
         {ShaderStage::Mesh, &meshResult, 0},
-        {ShaderStage::Fragment, &pixelResult, PixelPushOffset(meshPush, target)}
+        {ShaderStage::Fragment, &pixelResult, PixelPushOffset(meshPush, target), nullptr, reinterpret_cast<std::uintptr_t>(pixelCode.data())}
     }};
     AgcDriver::Graphics::State state{};
     state.stages = {AgcDriver::Graphics::ShaderPath::Geometry, 0x20u, 64u, 64u, MeshTableSubgroup, std::nullopt};
@@ -3612,6 +3818,9 @@ void RunMeshPixelFaultTests(AgcDriver::VulkanDevice& device) {
     const auto before = service.Totals();
     const auto refused = MeshFault(device, true, 2u);
     Require(refused.find("through the bindless heap") != std::string::npos && refused.find("rejected by the driver") != std::string::npos && refused.find("matches no runtime mode") != std::string::npos, "mesh image table refusal: a mesh draw that selected a refused entry did not fault with its reason: " + refused);
+    char named[96];
+    std::snprintf(named, sizeof(named), "image table: shader 0x%llx stage ", static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(PixelSampleTableCode.data())));
+    Require(refused.find(named) != std::string::npos, std::string("mesh image table refusal: the fault does not name the mesh pipeline's pixel shader (") + named + "): " + refused);
     Require(service.Totals().refusals[noMode] > before.refusals[noMode], "mesh image table refusal: the mesh draw's refusal was not counted as no-mode");
     const auto valid = DrawMeshPixelTable(device, true, PixelSampleTableCode, SampleTable, 1u, SamplePointSampler, 1.0f / static_cast<float>(SampleSize), 1.0f / static_cast<float>(SampleSize));
     RequireMeshPixelPath(valid, true, "mesh image table refusal: a valid key beside the refused entry");
@@ -3639,9 +3848,40 @@ void RunMeshPixelFaultTests(AgcDriver::VulkanDevice& device) {
     std::puts("mesh image table: refused and unmapped entries of a mesh pipeline's heap table fault with their reasons");
 }
 
+void RunMeshBorderRecordTests(AgcDriver::VulkanDevice& device) {
+    FillSampleTextures();
+    const auto scale = 2.0f / static_cast<float>(SampleSize);
+    for (const auto& program : BorderPrograms()) {
+        for (const std::uint32_t type : {0u, 2u}) {
+            const auto what = std::string("mesh image table border S# (") + program.name + ") type " + std::to_string(type);
+            SetBorderRecords(SampleBorderSampler(6u, type));
+            MeshPixelDraw old{};
+            const auto oldLog = CapturedDraw([&] { old = DrawMeshPixelTable(device, false, program.code, BorderRecords, 1u, SamplePointSampler, scale, scale); });
+            std::vector<std::byte> reference;
+            if (program.tableSampler && type == 2u) {
+                Require(oldLog.find(OpaqueWhiteTableRefusal) != std::string::npos, what + ": the per-draw table draw did not refuse its opaque white table S#" + DescribeBorderRecordPixels() + ":\n" + oldLog);
+            } else {
+                Require(!DrawFaulted(oldLog), what + ": the per-draw table draw faulted:\n" + oldLog);
+                RequireMeshPixelPath(old, false, what + " (per-draw tables)");
+                RequireBorderRecordPixels(type, what + " (per-draw tables)");
+                reference.assign(Pixels.begin(), Pixels.end());
+            }
+            if (!BindlessHeap()) continue;
+            MeshPixelDraw heap{};
+            const auto heapLog = CapturedDraw([&] { heap = DrawMeshPixelTable(device, true, program.code, BorderRecords, 1u, SamplePointSampler, scale, scale); });
+            Require(!DrawFaulted(heapLog), what + ": the bindless heap draw faulted:\n" + heapLog);
+            RequireMeshPixelPath(heap, true, what + " (bindless heap)");
+            RequireBorderRecordPixels(type, what + " (bindless heap)");
+            Require(reference.empty() || std::equal(reference.begin(), reference.end(), Pixels.begin()), what + ": the bindless heap draw differs from the per-draw table draw");
+        }
+    }
+    std::puts("mesh image table border S#: a mesh pipeline's pixel shader reading S# and T# from its table record samples in-range texels through transparent black and opaque white borders");
+}
+
 void RunGraphicsTests(AgcDriver::VulkanDevice& device) {
     RunBindlessTableSamplerTests(device);
     RunPixelSampleTests(device);
+    RunPixelBorderRecordTests(device);
     if (BindlessHeap()) RunPixelRefusalTests(device);
     const auto floatImage = Image(FloatTexels.data(), Format32Float);
     const auto uintImage = Image(UintTexels.data(), Format32UInt);
@@ -3735,6 +3975,7 @@ int main(int argc, char** argv) {
                 return VulkanTestSkipped;
             }
             RunMeshPixelTests(*device);
+            RunMeshBorderRecordTests(*device);
             if (BindlessHeap()) RunMeshPixelFaultTests(*device);
             return 0;
         }
@@ -3745,6 +3986,7 @@ int main(int argc, char** argv) {
         }
         RunTests(*device);
         RunBorderSwizzleTests(*device);
+        RunBorderClassTests(*device);
         RunAnisoOverrideTests(*device);
         RunReadTests(*device);
         RunIndirectThreadDimensionTests(*device);

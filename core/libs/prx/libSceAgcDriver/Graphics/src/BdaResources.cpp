@@ -606,7 +606,8 @@ void BdaResources::checkFault(const BdaResources& record) const {
         throw std::runtime_error(message.str());
     }
     const auto stageTable = std::find_if(imageTables.begin(), imageTables.end(), [&](const ImageTableFaults& candidate) { return candidate.stage == report.stage; });
-    const std::uint64_t shaderAddress = stageTable != imageTables.end() ? stageTable->shader : 0u;
+    const auto stageShader = std::find_if(stageShaders.begin(), stageShaders.end(), [&](const std::pair<std::uint32_t, std::uint64_t>& candidate) { return candidate.first == report.stage; });
+    const std::uint64_t shaderAddress = stageTable != imageTables.end() && stageTable->shader != 0u ? stageTable->shader : stageShader != stageShaders.end() ? stageShader->second : 0u;
     if (report.reason == ShaderRecompiler::BdaAbi::FaultReason::BindlessRefused && textureService != nullptr) {
         if (const auto rejection = textureService->Rejection(report.bytes + 1u); rejection.has_value()) {
             std::ostringstream message;
@@ -670,6 +671,10 @@ namespace AgcDriver::Graphics {
 void BdaResources::SetImageTables(std::vector<ImageTableFaults> tables, std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges) {
     imageTables = std::move(tables);
     imageTableRanges = std::move(ranges);
+}
+
+void BdaResources::SetStageShaders(std::vector<std::pair<std::uint32_t, std::uint64_t>> shaders) {
+    stageShaders = std::move(shaders);
 }
 
 void BdaResources::SetSrtGuards(std::vector<SrtGuardFaults> guards) {

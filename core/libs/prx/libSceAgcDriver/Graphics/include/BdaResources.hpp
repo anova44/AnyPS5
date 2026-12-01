@@ -56,6 +56,7 @@ public:
         std::vector<std::shared_ptr<const std::string>> messages;
     };
     void SetImageTables(std::vector<ImageTableFaults> tables, std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges);
+    void SetStageShaders(std::vector<std::pair<std::uint32_t, std::uint64_t>> shaders);
     struct SrtGuardFaults {
         std::uint32_t stage = 0;
         std::vector<std::uint32_t> flattenedSrt;
@@ -112,6 +113,7 @@ private:
     std::uint64_t tableGuardSerial = 0;
     std::function<void()> loopGuardReport;
     std::vector<ImageTableFaults> imageTables;
+    std::vector<std::pair<std::uint32_t, std::uint64_t>> stageShaders;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> imageTableRanges;
     std::vector<SrtGuardFaults> srtGuards;
     mutable std::vector<std::pair<std::uint64_t, std::uint64_t>> writtenPages;
