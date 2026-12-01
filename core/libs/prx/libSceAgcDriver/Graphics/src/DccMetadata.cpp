@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/WriteWatch.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
@@ -547,6 +548,10 @@ DccKeys currentDccKeys(std::uint64_t metaAddress, std::size_t count, bool& memoi
 DccKeys textureClearKeys(const GuestTextureResource& resource, std::uint64_t guestBytes, bool& memoized) {
     memoized = false;
     if (resource.dccAddress == 0) return DccKeys::Uncompressed;
+    if (const auto htile = SampledHtileClear(resource); htile != HtileSample::Unknown) {
+        if (htile == HtileSample::Stored) return DccKeys::Uncompressed;
+        return htile == HtileSample::ClearOne ? DccKeys::Clear1111 : DccKeys::Clear0000;
+    }
     DccKeys keys;
     if (const auto known = WaitForKeyWriters(resource, guestBytes)) keys = *known;
     else keys = currentDccKeys(resource.dccAddress, DccKeyBytes(guestBytes), memoized);
@@ -768,6 +773,10 @@ bool KeyFastPath() {
 DccKeys ProvedClearKeys(const GuestTextureResource& resource, std::uint64_t guestBytes, DccKeyProof& proof) {
     if (resource.dccAddress == 0) return DccKeys::Uncompressed;
     auto& counters = Proofs();
+    if (SampledHtileClear(resource) != HtileSample::Unknown) {
+        counters.scanned.fetch_add(1, std::memory_order_relaxed);
+        return TextureClearKeys(resource, guestBytes);
+    }
     if (!KeyFastPath()) {
         counters.scanned.fetch_add(1, std::memory_order_relaxed);
         return TextureClearKeys(resource, guestBytes);
