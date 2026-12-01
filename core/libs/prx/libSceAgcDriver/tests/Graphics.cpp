@@ -16650,6 +16650,7 @@ void allBuffersWrittenProgramTests(std::string_view mode) {
             const CompiledShader shader{ShaderRecompiler::ShaderStage::Compute, &program, 0, nullptr, programAddress};
             Require(ShaderResources::AllBuffersWritten(programAddress) == expected, "APS5_ALL_BUFFERS_WRITTEN selected another set of programs");
             ShaderResources resources(context, shader);
+            Require(resources.BuiltProgram() == programAddress, "a compute build does not record the program it was built for");
             Require(resources.WritesOverlap(address, 16) == expected, "a read-only buffer element was noted as written for a program APS5_ALL_BUFFERS_WRITTEN does not select, or not noted for one it selects");
             const bool keyedApart = ShaderResources::ContentKey(shader, false, true) != ShaderResources::ContentKey(unlisted, false, true);
             Require(keyedApart == (listed && expected), "a build of a program APS5_ALL_BUFFERS_WRITTEN lists can serve another program's dispatch, or two unlisted programs' builds are keyed apart");

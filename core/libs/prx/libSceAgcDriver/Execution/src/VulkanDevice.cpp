@@ -273,6 +273,17 @@ APS5_RUN_REPORT_COMPONENT("libSceAgcDriver")
 
 namespace {
 
+void NoteCrossProgramReuse(const Graphics::ShaderResources& resources, std::uint64_t programAddress, const char* path) {
+    static const bool trace = std::getenv("APS5_TRACE_CROSS_PROGRAM_REUSE") != nullptr;
+    if (!trace || resources.BuiltProgram() == programAddress) return;
+    static std::mutex mutex;
+    static std::set<std::pair<std::uint64_t, std::uint64_t>> seen;
+    const std::lock_guard lock(mutex);
+    if (!seen.emplace(resources.BuiltProgram(), programAddress).second) return;
+    std::fprintf(stderr, "[reuse] resources built for program 0x%llx serve program 0x%llx (%s)\n", static_cast<unsigned long long>(resources.BuiltProgram()), static_cast<unsigned long long>(programAddress), path);
+}
+
+
 class RdnaProbeShaders {
 public:
     RdnaProbeShaders() : gcn(ShaderRecompiler::GcnGuestShaders()) { ShaderRecompiler::SetGcnGuestShaders(false); }
@@ -7166,6 +7177,7 @@ VulkanDevice::IndirectOutcome VulkanDevice::dispatch(const ShaderRecompiler::Rec
                     resources = std::move(cached);
                     fromCache = true;
                     ++d.cacheHits;
+                    NoteCrossProgramReuse(*resources, programAddress, refusedMove || exactEntry ? "exact template" : "template");
                 }
             } else {
                 state->resourceCache.Remove(contentKey, cached.get());
@@ -7416,6 +7428,7 @@ RecipeOutcome VulkanDevice::DispatchRecipe(const ShaderRecompiler::RecompileResu
     }
     counters.proofPaths[static_cast<std::size_t>(report.path)].fetch_add(1, std::memory_order_relaxed);
     ++d.cacheHits;
+    NoteCrossProgramReuse(*hit->resources, programAddress, "recipe");
     state->resourceCache.Touch(recipe.key);
     // The recipe's hash names the words it was attached with, not a data-only hit's: that hit
     // refreshes by the per-word compare (RefreshData keeps the template's own hash exact, so a

@@ -398,6 +398,7 @@ public:
     void RecordLoopGuardReadback(VkCommandBuffer commands, Recorder& recorder, LoopGuardDispatch dispatch);
     static bool AllBuffersWritten(std::uint64_t programAddress);
     static bool AllBuffersWrittenListed();
+    std::uint64_t BuiltProgram() const { return builtProgram; }
     // `shaders` are the stages the object was built from, in build order (a recorded draw's vertex
     // and fragment stages, or one compute stage): their bindings are walked like the build did.
     // How a Revalidate proved (or refused) the object, for the [recipe] line: the proof path taken
@@ -877,6 +878,7 @@ private:
     // The compute constructor's shader and captured regions: the caller's objects, valid only until
     // the build (Complete() for a deferred one) is done, and reset then (forgetDeferredInputs).
     CompiledShader deferredCompute{};
+    std::uint64_t builtProgram = 0;
     std::span<const GuestMemorySnapshot> deferredSnapshots;
     // The deferred build is address-based: everything runs in Complete().
     bool lockedBuild = false;
