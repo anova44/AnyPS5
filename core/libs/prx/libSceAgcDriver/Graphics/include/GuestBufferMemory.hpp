@@ -517,6 +517,16 @@ public:
     void MarkStagedWrites() const;
     void NoteCarriedShadows(const Recorder& recorder) const;
     static std::uint64_t CarriedShadowCopies();
+    static std::uint64_t WholeRangeCopyBacks();
+    std::string BindingOf(std::uint64_t address, std::size_t bytes) const;
+    struct CopyBackTally {
+        std::uint32_t changed = 0;
+        std::uint32_t whole = 0;
+        const char* reason = nullptr;
+        bool passShadow = false;
+    };
+    std::shared_ptr<const CopyBackTally> TrackCopyBack(std::uint64_t address, std::size_t bytes);
+    static std::string CopyBackText(const CopyBackTally& tally);
     // Whether registered allocations are pinned until write-back (address-based shaders): by this
     // build's own lease, or by the cached address space it holds.
     bool HoldsLease() const { return !lease.empty() || space != nullptr; }
@@ -560,6 +570,7 @@ public:
     void AddressStores(std::vector<std::pair<std::uint64_t, std::uint64_t>>& out) const;
 
 private:
+    enum class CopyIn : std::uint8_t { None, Import, Snapshot, Carried, CarriedBuffer, PassShadow };
     struct Region {
         std::uint64_t begin;
         std::uint64_t end;
@@ -619,6 +630,8 @@ private:
         bool adaptiveInPlace = false;
         bool sharedShadow = false;
         std::shared_ptr<void> passShadow;
+        CopyIn copyIn = CopyIn::None;
+        std::shared_ptr<CopyBackTally> copyBackTally;
     };
 
     // How [begin, end) lies against the space's base regions.

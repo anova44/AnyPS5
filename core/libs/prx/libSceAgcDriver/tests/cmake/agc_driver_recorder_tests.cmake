@@ -408,6 +408,30 @@ if(BUILD_TESTING)
         set_tests_properties(agc_carried_shadow PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    add_test(NAME agc_whole_copy_back_traced COMMAND agc_driver_recorder_tests --whole-copy-back-only)
+    set_tests_properties(agc_whole_copy_back_traced PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30
+        ENVIRONMENT "APS5_TRACE_WHOLE_COPY_BACK=1"
+        PASS_REGULAR_EXPRESSION "\\[copy-back\\] whole range 0x[0-9a-f]+\\+0x10000 \\(no snapshot: changed copy-backs off\\) batch [0-9]+[\r\n].*\\[copy-back\\] whole range 0x[0-9a-f]+\\+0x11000 \\(no snapshot: shadow refused\\) batch [0-9]+[\r\n].*\\[copy-back\\] whole range 0x[0-9a-f]*1\\+0x2 \\(no whole dword\\) batch [0-9]+[\r\n].*\\[copy-back\\] whole range 0x[0-9a-f]+\\+0x13000 \\(changed copy refused\\) batch [0-9]+[\r\n].*\\[copy-back\\] carried shadow taken over 0x[0-9a-f]+\\+0x100000: newest write note [1-9][0-9]* \\(batch [1-9][0-9]*\\) matched the shadow's, import serial [1-9][0-9]*, batch [0-9]+[\r\n].*whole-range copy-back tests passed"
+        FAIL_REGULAR_EXPRESSION "changed copy-backs off\\) batch [0-9]+[\r\n].*changed copy-backs off\\) batch|carried shadow taken over [^\r\n]*[\r\n].*carried shadow taken over|unhandled exception|AGC graphics: ")
+    add_test(NAME agc_whole_copy_back_counted COMMAND agc_driver_recorder_tests --whole-copy-back-only)
+    set_tests_properties(agc_whole_copy_back_counted PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30
+        ENVIRONMENT "APS5_TRACE_WHOLE_COPY_BACK=1;APS5_PROFILE_DRAW=1"
+        PASS_REGULAR_EXPRESSION "\\[buffers\\] staging: [^\r\n]* KiB back. [0-9]+ whole-range copy-backs[\r\n]"
+        FAIL_REGULAR_EXPRESSION "unhandled exception|AGC graphics: ")
+    add_test(NAME agc_whole_copy_back_untraced COMMAND agc_driver_recorder_tests --whole-copy-back-only)
+    set_tests_properties(agc_whole_copy_back_untraced PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30
+        ENVIRONMENT "APS5_PROFILE_DRAW=1"
+        PASS_REGULAR_EXPRESSION "whole-range copy-back tests passed"
+        FAIL_REGULAR_EXPRESSION "\\[copy-back\\] (whole range|carried shadow)|whole-range copy-backs|unhandled exception|AGC graphics: ")
+    add_test(NAME agc_whole_copy_back_trace_bound COMMAND agc_driver_recorder_tests --whole-copy-back-trace-cap-only)
+    set_tests_properties(agc_whole_copy_back_trace_bound PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60
+        ENVIRONMENT "APS5_TRACE_WHOLE_COPY_BACK=1"
+        PASS_REGULAR_EXPRESSION "\\[copy-back\\] whole range 0x[0-9a-f]+\\+0x4000 \\(no snapshot: changed copy-backs off\\) batch [0-9]+[\r\n].*\\[copy-back\\] not traced further: the first 1024 distinct ranges were traced[\r\n].*whole-range copy-back trace bound tests passed"
+        FAIL_REGULAR_EXPRESSION "not traced further[^\r\n]*[\r\n].*(\\[copy-back\\] whole range 0x|not traced further)|unhandled exception|AGC graphics: ")
+    if(WIN32)
+        set_tests_properties(agc_whole_copy_back_traced agc_whole_copy_back_counted agc_whole_copy_back_untraced agc_whole_copy_back_trace_bound PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
     add_test(NAME agc_bda_staging_bound COMMAND agc_driver_recorder_tests --bda-staging-bound-only)
     set_tests_properties(agc_bda_staging_bound PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
     if(WIN32)

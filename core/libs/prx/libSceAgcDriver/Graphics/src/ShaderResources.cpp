@@ -31,7 +31,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <filesystem>
+#include <fstream>
 #include <functional>
+#include <span>
 #include <stdexcept>
 #include <string_view>
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
@@ -6145,6 +6148,7 @@ std::size_t ShaderResources::addGuestBuffer(std::span<const std::uint32_t> words
     Require(target == nullptr || !overlap(address, declaredSize, target->MemoryAddress(), target->bytes), "shader buffer aliases the render target");
     const auto size = static_cast<std::size_t>(std::min(byteSize, declaredSize));
     Require(!written || !overlap(address, size, indexAddress, indexBytes), "writable shader buffer aliases the index buffer");
+    const bool notedWritten = noteWritten && !written;
     written = written || noteWritten;
     const std::uint64_t recordBytes = descriptor.Stride() != 0 ? descriptor.Stride() : extent;
     const bool swept = (read || (context.discreteGpu && descriptor.Stride() != 0)) && dispatchThreads != 0 && recordBytes != 0 && dispatchThreads * recordBytes * 2u >= byteSize;
@@ -6159,6 +6163,8 @@ std::size_t ShaderResources::addGuestBuffer(std::span<const std::uint32_t> words
         if (!written) counters.readOnly.fetch_add(1, std::memory_order_relaxed);
     }
     allocations.push_back({address, size, true, nullptr, ShaderRecompiler::DescriptorRole::ShaderData, written});
+    allocations.back().stride = descriptor.Stride();
+    allocations.back().notedWritten = notedWritten;
     return allocations.size() - 1;
 }
 
@@ -8272,64 +8278,213 @@ void ShaderResources::CheckFaults() const {
     if (bda) bda->CheckFault();
 }
 
+namespace {
+
+constexpr std::uint64_t MaxLoopGuardDumpKib = std::uint64_t{1} << 16u;
+constexpr unsigned MaxLoopGuardDumpTrips = 8;
+constexpr VkDeviceSize LoopGuardPrintedBytes = 64;
+
+struct LoopGuardDumpSetting {
+    std::uint64_t kib = 0;
+    VkDeviceSize bytes = 64;
+    std::string directory;
+    bool extended = false;
+};
+
+const LoopGuardDumpSetting& LoopGuardDump() {
+    static const LoopGuardDumpSetting setting = [] {
+        LoopGuardDumpSetting parsed;
+        const char* kib = std::getenv("APS5_LOOP_GUARD_DUMP_KIB");
+        if (kib != nullptr) {
+            const std::string text(TrimBlanks(kib));
+            char* end = nullptr;
+            errno = 0;
+            const auto value = std::strtoull(text.c_str(), &end, 10);
+            Require(!text.empty() && text.find_first_not_of("0123456789") == std::string::npos && end == text.c_str() + text.size() && errno != ERANGE && value <= MaxLoopGuardDumpKib, "APS5_LOOP_GUARD_DUMP_KIB=\"" + std::string(kib) + "\" is not a decimal KiB count from 0 to " + std::to_string(MaxLoopGuardDumpKib));
+            parsed.kib = value;
+        }
+        if (const char* directory = std::getenv("APS5_LOOP_GUARD_DUMP_DIR"); directory != nullptr) parsed.directory = directory;
+        parsed.bytes = parsed.kib == 0 ? VkDeviceSize{64} : static_cast<VkDeviceSize>(parsed.kib << 10u);
+        parsed.extended = kib != nullptr || !parsed.directory.empty();
+        return parsed;
+    }();
+    return setting;
+}
+
+struct LoopGuardElement {
+    std::uint64_t address = 0;
+    std::uint64_t bytes = 0;
+    VkDeviceSize copied = 0;
+    VkDeviceSize slot = 0;
+    std::uint32_t stride = 0;
+    bool written = false;
+    bool notedWritten = false;
+    std::string binding;
+    Recorder::WriteNoteSite note;
+    std::shared_ptr<const GuestBufferMemory::CopyBackTally> copyBack;
+};
+
+std::string LoopGuardBinding(const LoopGuardElement& element) {
+    if (element.copyBack == nullptr) return element.binding;
+    return element.binding + "; " + GuestBufferMemory::CopyBackText(*element.copyBack);
+}
+
+std::string LoopGuardNoteText(const LoopGuardElement& element, std::uint64_t batch) {
+    char text[160];
+    if (element.note.note == 0) std::snprintf(text, sizeof(text), "no pending GPU write note (dispatch batch %llu)", static_cast<unsigned long long>(batch));
+    else std::snprintf(text, sizeof(text), "newest GPU write note %llu in batch %llu (dispatch batch %llu)", static_cast<unsigned long long>(element.note.note), static_cast<unsigned long long>(element.note.batch), static_cast<unsigned long long>(batch));
+    return text;
+}
+
+const char* LoopGuardClass(const LoopGuardElement& element) {
+    return !element.written ? "read-only" : element.notedWritten ? "noted written (APS5_ALL_BUFFERS_WRITTEN)" : "written";
+}
+
+void WriteLoopGuardDump(const LoopGuardDumpSetting& setting, const ShaderResources::LoopGuardDispatch& dispatch, const std::array<std::uint32_t, 3>& groups, std::span<const std::byte> readback, std::span<const LoopGuardElement> elements) {
+    static std::atomic<unsigned> trips{0};
+    const auto trip = trips.fetch_add(1, std::memory_order_relaxed);
+    if (trip >= MaxLoopGuardDumpTrips) {
+        if (trip == MaxLoopGuardDumpTrips) std::fprintf(stderr, "[gpu] loop guard dump: not written, the first %u trips of this run were dumped\n", MaxLoopGuardDumpTrips);
+        return;
+    }
+    const auto readAt = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    static const auto session = std::to_string(readAt);
+    const auto stem = "loop-guard-" + session + "-" + std::to_string(trip + 1);
+    const std::filesystem::path directory(setting.directory);
+    std::error_code error;
+    std::filesystem::create_directories(directory, error);
+    const auto save = [&](const std::string& name, std::span<const std::byte> bytes) {
+        std::ofstream file(directory / name, std::ios::binary | std::ios::trunc);
+        file.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        return file.good();
+    };
+    std::string index;
+    char line[320];
+    std::snprintf(line, sizeof(line), "program 0x%llx\nbatch %llu\ntoken %u\ngroups %ux%ux%u%s\n", static_cast<unsigned long long>(dispatch.program), static_cast<unsigned long long>(dispatch.batch), dispatch.token, groups[0], groups[1], groups[2], dispatch.argumentBuffer != VK_NULL_HANDLE ? " (as the dispatch read them)" : dispatch.arguments != 0 ? " (as recorded, not read back)" : "");
+    index += line;
+    if (dispatch.arguments != 0) std::snprintf(line, sizeof(line), "indirect 0x%llx\n", static_cast<unsigned long long>(dispatch.arguments));
+    else std::snprintf(line, sizeof(line), "indirect none\n");
+    index += line;
+    if (!dispatch.part.empty()) index += "part " + dispatch.part + "\n";
+    std::snprintf(line, sizeof(line), "dump bound %llu bytes per element\nmemory read on the CPU at unix time %lld ms, by the fault check of batch %llu\nelements %zu\n", static_cast<unsigned long long>(setting.bytes), static_cast<long long>(readAt), static_cast<unsigned long long>(dispatch.batch), elements.size());
+    index += line;
+    bool complete = true;
+    for (std::size_t at = 0; at < elements.size(); ++at) {
+        const auto& element = elements[at];
+        const auto gpu = readback.subspan(static_cast<std::size_t>(element.slot), static_cast<std::size_t>(element.copied));
+        const auto span = element.copied != 0 ? element.copied : std::min<VkDeviceSize>(setting.bytes, element.bytes);
+        std::vector<std::byte> memory;
+        const bool accessible = GuestMemory::Accessible(reinterpret_cast<const void*>(element.address), static_cast<std::size_t>(span));
+        if (accessible) {
+            memory.resize(static_cast<std::size_t>(span));
+            std::memcpy(memory.data(), reinterpret_cast<const void*>(element.address), memory.size());
+        }
+        const auto gpuName = stem + "-" + std::to_string(at) + "-gpu.bin";
+        const auto memoryName = stem + "-" + std::to_string(at) + "-memory.bin";
+        if (element.copied != 0) complete = save(gpuName, gpu) && complete;
+        if (accessible) complete = save(memoryName, memory) && complete;
+        std::string difference;
+        if (element.copied == 0 || !accessible) {
+            difference = element.copied == 0 ? "no GPU copy" : "memory not accessible";
+        } else {
+            const auto mismatch = std::mismatch(gpu.begin(), gpu.end(), memory.begin());
+            if (mismatch.first == gpu.end()) {
+                difference = "identical";
+            } else {
+                char text[96];
+                std::snprintf(text, sizeof(text), "+0x%llx (gpu %02x, memory %02x)", static_cast<unsigned long long>(mismatch.first - gpu.begin()), std::to_integer<unsigned>(*mismatch.first), std::to_integer<unsigned>(*mismatch.second));
+                difference = text;
+            }
+        }
+        std::snprintf(line, sizeof(line), "element %zu: guest 0x%llx, size 0x%llx, stride %u, %s, copied 0x%llx; ", at, static_cast<unsigned long long>(element.address), static_cast<unsigned long long>(element.bytes), element.stride, LoopGuardClass(element), static_cast<unsigned long long>(element.copied));
+        index += line;
+        index += "bound: " + LoopGuardBinding(element) + "; " + LoopGuardNoteText(element, dispatch.batch);
+        index += "; gpu " + (element.copied != 0 ? gpuName : std::string("none"));
+        index += "; memory " + (accessible ? memoryName : std::string("none"));
+        index += "; first difference: " + difference + "\n";
+    }
+    const auto indexName = stem + ".txt";
+    complete = save(indexName, std::as_bytes(std::span(index.data(), index.size()))) && complete;
+    std::fprintf(stderr, "[gpu] loop guard dump: %s%s\n", (directory / indexName).string().c_str(), complete ? "" : " (some files could not be written)");
+}
+
+}
+
+void ShaderResources::CheckLoopGuardDumpSetting() {
+    static_cast<void>(LoopGuardDump());
+}
+
 void ShaderResources::RecordLoopGuardReadback(VkCommandBuffer commands, Recorder& recorder, LoopGuardDispatch dispatch) {
     if (bda == nullptr) return;
     constexpr VkDeviceSize ArgumentBytes = 12;
-    constexpr VkDeviceSize ElementBytes = 64;
-    struct Element {
-        std::uint64_t address;
-        std::uint64_t bytes;
-        VkDeviceSize copied;
-    };
-    std::vector<Element> elements;
+    const auto& setting = LoopGuardDump();
+    const VkDeviceSize limit = setting.bytes;
+    std::vector<LoopGuardElement> elements;
     std::vector<std::pair<VkBuffer, VkBufferCopy>> copies;
+    VkDeviceSize slot = ArgumentBytes;
     for (const auto& allocation : allocations) {
         if (!allocation.guest || allocation.size == 0) continue;
-        const VkDeviceSize slot = ArgumentBytes + elements.size() * ElementBytes;
         VkBuffer source = VK_NULL_HANDLE;
         VkDeviceSize offset = 0;
         VkDeviceSize available = 0;
-        const auto copied = guestMemory.TransferSource(allocation.address, allocation.size, source, offset, available) ? std::min<VkDeviceSize>({ElementBytes, allocation.size, available}) : VkDeviceSize{0};
-        if (copied != 0) copies.push_back({source, {offset, slot, copied}});
-        elements.push_back({allocation.address, allocation.size, copied});
+        LoopGuardElement element;
+        element.address = allocation.address;
+        element.bytes = allocation.size;
+        element.slot = slot;
+        element.copied = guestMemory.TransferSource(allocation.address, allocation.size, source, offset, available) ? std::min<VkDeviceSize>({limit, allocation.size, available}) : VkDeviceSize{0};
+        if (element.copied != 0) copies.push_back({source, {offset, slot, element.copied}});
+        if (setting.extended) {
+            element.stride = allocation.stride;
+            element.written = allocation.written;
+            element.notedWritten = allocation.notedWritten;
+            element.binding = guestMemory.BindingOf(allocation.address, allocation.size);
+            element.copyBack = guestMemory.TrackCopyBack(allocation.address, allocation.size);
+            element.note = recorder.NewestWriteNoteSite(allocation.address, allocation.size);
+        }
+        slot += setting.kib == 0 ? limit : (std::min<VkDeviceSize>(limit, allocation.size) + 3u) & ~VkDeviceSize{3};
+        elements.push_back(std::move(element));
     }
     if (dispatch.argumentBuffer != VK_NULL_HANDLE) copies.push_back({dispatch.argumentBuffer, {dispatch.argumentOffset, 0, ArgumentBytes}});
-    auto readback = std::make_shared<Buffer>(context, static_cast<std::size_t>(ArgumentBytes + std::max<std::size_t>(elements.size(), 1u) * ElementBytes), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-    std::memset(readback->Bytes().data(), 0, readback->Bytes().size());
+    auto readback = std::make_shared<Buffer>(context, static_cast<std::size_t>(std::max(slot, ArgumentBytes + LoopGuardPrintedBytes)), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    std::memset(readback->Bytes().data(), 0, setting.kib == 0 ? readback->Bytes().size() : static_cast<std::size_t>(ArgumentBytes));
     RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
     const auto copy = context.Resolved(&DeviceFunctions::cmdCopyBuffer, "vkCmdCopyBuffer");
     for (const auto& [source, region] : copies) copy(commands, source, readback->Handle(), 1, &region);
     RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
-    recorder.Keep(readback);
-    bda->SetLoopGuardReport([readback, elements = std::move(elements), dispatch = std::move(dispatch)] {
+    if (setting.kib == 0) recorder.Keep(readback);
+    else recorder.Keep(readback, readback->Bytes().size());
+    bda->SetLoopGuardReport([readback, elements = std::move(elements), dispatch = std::move(dispatch), &setting] {
         const auto bytes = readback->Bytes();
         std::array<std::uint32_t, 3> groups = dispatch.groups;
         if (dispatch.argumentBuffer != VK_NULL_HANDLE) std::memcpy(groups.data(), bytes.data(), sizeof(groups));
         std::fprintf(stderr, "[gpu] loop guard dispatch: program 0x%llx, groups %ux%ux%u", static_cast<unsigned long long>(dispatch.program), groups[0], groups[1], groups[2]);
         if (dispatch.arguments != 0) std::fprintf(stderr, " (indirect at 0x%llx%s)", static_cast<unsigned long long>(dispatch.arguments), dispatch.argumentBuffer != VK_NULL_HANDLE ? ", as the dispatch read them" : ", not read back");
         if (!dispatch.part.empty()) std::fprintf(stderr, ", %s", dispatch.part.c_str());
-        std::fprintf(stderr, ", token %u, batch %llu, %zu buffer elements, first %llu bytes of each copied after the dispatch\n", dispatch.token, static_cast<unsigned long long>(dispatch.batch), elements.size(), static_cast<unsigned long long>(ElementBytes));
+        std::fprintf(stderr, ", token %u, batch %llu, %zu buffer elements, first %llu bytes of each copied after the dispatch%s\n", dispatch.token, static_cast<unsigned long long>(dispatch.batch), elements.size(), static_cast<unsigned long long>(setting.bytes), setting.bytes > LoopGuardPrintedBytes ? ", the first 64 of them printed" : "");
         for (std::size_t index = 0; index < elements.size(); ++index) {
             const auto& element = elements[index];
             std::string text;
             if (element.copied == 0) {
                 text = " not copied: its GPU owner cannot be a transfer source";
             } else {
-                const auto* data = bytes.data() + ArgumentBytes + index * ElementBytes;
+                const auto* data = bytes.data() + element.slot;
+                const auto printed = std::min(element.copied, LoopGuardPrintedBytes);
                 char word[12];
-                for (VkDeviceSize at = 0; at + 4 <= element.copied; at += 4) {
+                for (VkDeviceSize at = 0; at + 4 <= printed; at += 4) {
                     std::uint32_t value = 0;
                     std::memcpy(&value, data + at, sizeof(value));
                     std::snprintf(word, sizeof(word), " %08x", value);
                     text += word;
                 }
-                for (auto at = element.copied & ~VkDeviceSize{3}; at < element.copied; ++at) {
+                for (auto at = printed & ~VkDeviceSize{3}; at < printed; ++at) {
                     std::snprintf(word, sizeof(word), " %02x", static_cast<unsigned>(data[at]));
                     text += word;
                 }
             }
+            if (setting.extended) text += "; bound: " + LoopGuardBinding(element) + "; " + LoopGuardClass(element) + ", stride " + std::to_string(element.stride) + "; " + LoopGuardNoteText(element, dispatch.batch);
             std::fprintf(stderr, "[gpu] loop guard buffer %zu at 0x%llx+0x%llx:%s\n", index, static_cast<unsigned long long>(element.address), static_cast<unsigned long long>(element.bytes), text.c_str());
         }
+        if (!setting.directory.empty()) WriteLoopGuardDump(setting, dispatch, groups, bytes, elements);
     });
 }
 

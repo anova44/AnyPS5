@@ -4635,6 +4635,20 @@ std::uint64_t Recorder::NewestWriteNote(std::uint64_t address, std::size_t bytes
     return newestNote(address, bytes, true);
 }
 
+Recorder::WriteNoteSite Recorder::NewestWriteNoteSite(std::uint64_t address, std::size_t bytes) const {
+    WriteNoteSite site;
+    if (bytes == 0) return site;
+    const auto end = address + bytes;
+    const auto scan = [&](const Batch& batch, std::uint64_t serial) {
+        for (std::size_t i = 0; i < batch.writes.size(); ++i) {
+            if (address < batch.writes[i].second && batch.writes[i].first < end && batch.writeNotes[i] > site.note) site = {batch.writeNotes[i], serial};
+        }
+    };
+    if (open != nullptr) scan(*open, submissions + 1);
+    for (const auto& batch : inFlight) scan(*batch, batch->serial);
+    return site;
+}
+
 std::uint64_t Recorder::NewestStoreNote(std::uint64_t address, std::size_t bytes) const {
     return newestNote(address, bytes, false);
 }

@@ -16670,12 +16670,20 @@ void allBuffersWrittenProgramTests(std::string_view mode) {
     Require(mock.live == 0, "the APS5_ALL_BUFFERS_WRITTEN program test leaked Vulkan objects");
 }
 
-void loopGuardReadbackTests() {
+alignas(16) std::array<std::uint32_t, 2048> guestLarge{};
+
+void loopGuardReadbackTests(std::string_view mode) {
     using AgcDriver::Graphics::CompiledShader;
     using AgcDriver::Graphics::DescriptorCache;
     using AgcDriver::Graphics::Recorder;
     using AgcDriver::Graphics::ShaderResources;
     constexpr std::uint64_t Program = 0xa906200u;
+    Require(mode == "default" || mode == "bounded" || mode == "invalid", "unknown loop guard readback test mode " + std::string(mode));
+    const char* kib = std::getenv("APS5_LOOP_GUARD_DUMP_KIB");
+    Require((kib == nullptr) == (mode == "default"), "APS5_LOOP_GUARD_DUMP_KIB does not match the loop guard readback test mode");
+    const bool bounded = mode == "bounded";
+    const VkDeviceSize bound = bounded ? std::strtoull(kib, nullptr, 10) << 10u : 0u;
+    Require(!bounded || (bound != 0 && bound < sizeof(guestLarge)), "the bounded loop guard readback test needs a bound below the large element's size");
     mock = MockVulkan{};
     mock.allowCopies = true;
     auto context = mockContext();
@@ -16688,8 +16696,23 @@ void loopGuardReadbackTests() {
         program.bdaAbiVersion = ShaderRecompiler::BdaAbi::Version;
         program.loopGuarded = true;
         program.bindings.push_back(makeBinding(Role::GuestBuffers, 0, 1, vsharp(guestFirst.data(), 16)));
+        if (mode != "default") program.bindings.push_back(makeBinding(Role::GuestBuffers, 1, 1, vsharp(guestLarge.data(), static_cast<std::uint32_t>(sizeof(guestLarge)))));
         program.bindings.push_back({ShaderRecompiler::DescriptorKind::StorageBuffer, ShaderRecompiler::DescriptorRole::FaultBuffer, 0, 5, 1, {}, false});
         const CompiledShader shader{ShaderRecompiler::ShaderStage::Compute, &program, 0, nullptr, Program};
+        if (mode == "invalid") {
+            mock.bufferCopies.clear();
+            mock.pipelineBarriers.clear();
+            mock.recordBarriers = true;
+            bool refused = false;
+            try {
+                const ShaderResources refusedResources(context, shader);
+            } catch (const std::exception& error) {
+                refused = std::string_view(error.what()).find("APS5_LOOP_GUARD_DUMP_KIB=\"" + std::string(kib) + "\" is not a decimal KiB count") != std::string_view::npos;
+            }
+            mock.recordBarriers = false;
+            Require(refused && mock.bufferCopies.empty() && mock.pipelineBarriers.empty(), "an APS5_LOOP_GUARD_DUMP_KIB value that is not a decimal KiB count was accepted, or did not fail the listed program's resource build before a dispatch could be recorded");
+            return;
+        }
         ShaderResources resources(context, shader);
         Recorder recorder(context);
         recorder.Activate();
@@ -16701,7 +16724,15 @@ void loopGuardReadbackTests() {
         dispatch.groups = {1, 1, 1};
         resources.RecordLoopGuardReadback(reinterpret_cast<VkCommandBuffer>(std::uintptr_t{1}), recorder, dispatch);
         mock.recordBarriers = false;
-        Require(mock.bufferCopies.size() == 1 && mock.bufferCopies.front().region.size == 16, "the loop guard readback did not copy the bound guest buffer element's first bytes");
+        if (bounded) {
+            Require(mock.bufferCopies.size() == 2, "the bounded loop guard readback did not copy both bound guest buffer elements");
+            const auto& small = mock.bufferCopies[0].region;
+            const auto& large = mock.bufferCopies[1].region;
+            Require(small.size == 16 && small.dstOffset == 12, "the bounded loop guard readback did not copy the whole element smaller than APS5_LOOP_GUARD_DUMP_KIB after the group counts");
+            Require(large.size == bound && large.dstOffset == 12 + 16, "the bounded loop guard readback did not copy exactly APS5_LOOP_GUARD_DUMP_KIB of the larger element right after the smaller one");
+            Require(mock.bufferSizes.at(mock.bufferCopies[1].destination) == 12 + 16 + bound, "the bounded loop guard readback buffer is not sized for the group counts and both copies");
+        }
+        Require(mock.bufferCopies.size() == (bounded ? 2u : 1u) && mock.bufferCopies.front().region.size == 16, "the loop guard readback did not copy the bound guest buffer element's first bytes");
         Require(mock.pipelineBarriers.size() == 2, "the loop guard readback did not record one barrier before and one after its copies");
         const auto& before = mock.pipelineBarriers.front();
         const auto& after = mock.pipelineBarriers.back();
@@ -17179,8 +17210,8 @@ int main(int argc, char** argv) {
             std::cout << "all buffers written program tests passed\n";
             return 0;
         }
-        if (argc == 2 && std::string_view(argv[1]) == "--loop-guard-readback") {
-            loopGuardReadbackTests();
+        if ((argc == 2 || argc == 3) && std::string_view(argv[1]) == "--loop-guard-readback") {
+            loopGuardReadbackTests(argc == 3 ? argv[2] : "default");
             std::cout << "loop guard readback tests passed\n";
             return 0;
         }

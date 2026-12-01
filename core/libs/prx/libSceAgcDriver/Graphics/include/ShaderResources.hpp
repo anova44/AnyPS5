@@ -396,6 +396,7 @@ public:
         std::string part;
     };
     void RecordLoopGuardReadback(VkCommandBuffer commands, Recorder& recorder, LoopGuardDispatch dispatch);
+    static void CheckLoopGuardDumpSetting();
     static bool AllBuffersWritten(std::uint64_t programAddress);
     static bool AllBuffersWrittenListed();
     std::uint64_t BuiltProgram() const { return builtProgram; }
@@ -520,6 +521,8 @@ private:
         std::int64_t dataAllocation = -1;
         std::uint32_t dataByte = 0;
         bool oversized = false;
+        std::uint32_t stride = 0;
+        bool notedWritten = false;
     };
     struct DataPatch {
         std::size_t allocation;

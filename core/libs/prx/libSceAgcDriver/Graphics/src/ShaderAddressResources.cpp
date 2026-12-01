@@ -287,6 +287,7 @@ void ShaderResources::prepareAddressBindings(std::span<const CompiledShader> sha
         faultChecks = faultChecks || tables != 0 || (faults != 0 && (!tableFaultsOnly || shader.program->imageTableFaults != 0 || shader.program->poisonedSrtReads != 0 || shader.program->windowLaneGuards != 0 || shader.program->descriptorFaults != 0 || shader.program->splitStateLanes != 0 || loopGuarded || shader.program->loopGuarded));
         loopGuardedProgram = loopGuardedProgram || (faults != 0 && shader.program->loopGuarded);
     }
+    if (loopGuardedProgram) CheckLoopGuardDumpSetting();
     if (usesBda) {
         Require(context.bufferDeviceAddress, "buffer device address is not enabled");
         static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;

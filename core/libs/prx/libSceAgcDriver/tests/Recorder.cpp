@@ -5234,6 +5234,201 @@ bool carriedShadowTests(const Device& device, Recorder& recorder) {
     return true;
 }
 
+bool wholeCopyBackTests(const Device& device, Recorder& recorder) {
+    const auto& context = device.GetContext();
+    if (context.hostImportAlignment == 0) {
+        std::cout << "skipped, host imports unavailable: whole-range copy-backs not tested\n";
+        return false;
+    }
+    if (!device.PushDescriptors()) {
+        std::cout << "skipped, no push descriptors: a refused changed copy cannot be forced\n";
+        return false;
+    }
+    constexpr std::size_t bytes = 4u << 20u;
+    void* block = AllocateWatched(bytes, 65536);
+    Require(block != nullptr, "cannot allocate the test block");
+    struct Cleanup {
+        const Context& context;
+        void* block;
+        ~Cleanup() {
+            {
+                GuestAllocations::Mutation mutation;
+                mutation.Remove(block);
+            }
+            HostImportFor(context, reinterpret_cast<std::uint64_t>(block), bytes);
+            ReleaseWatched(block, bytes);
+        }
+    };
+    std::memset(block, 0x11, bytes);
+    const auto address = reinterpret_cast<std::uint64_t>(block);
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(block, bytes, true, true, true);
+    }
+    const Cleanup cleanup{context, block};
+    if (HostImportFor(context, address, bytes) == nullptr) {
+        std::cout << "skipped, host import of the test block refused: whole-range copy-backs not tested\n";
+        return false;
+    }
+    struct Case {
+        const char* name;
+        std::uint64_t offset;
+        std::size_t elementBytes;
+        std::uint64_t writeOffset;
+        std::size_t writeBytes;
+        const char* outcome;
+        std::uint64_t whole;
+    };
+    const auto stage = [&](const Case& item, const Context& used, Recorder& target, bool refuseSnapshot) {
+        const auto element = address + item.offset;
+        const auto written = address + item.writeOffset;
+        GuestBufferMemory memory(used);
+        memory.AllowDeviceStaging();
+        if (item.writeOffset != item.offset || item.writeBytes != item.elementBytes) memory.AddReadable(element, item.elementBytes);
+        memory.AddWritable(written, item.writeBytes, false, false);
+        memory.UploadPrepare(false);
+        if (refuseSnapshot) SetDeviceLocalFullForTests(true);
+        try {
+            memory.UploadFinish(false);
+        } catch (...) {
+            SetDeviceLocalFullForTests(false);
+            throw;
+        }
+        SetDeviceLocalFullForTests(false);
+        const auto binding = memory.BindingOf(written, item.writeBytes);
+        std::cout << item.name << ": bound as " << binding << '\n';
+        Require(binding.starts_with("staged device-local copy, copied in from the import, copy-back pending, region "), std::string(item.name) + ": the element is not described as a staged copy whose copy-back is pending: " + binding);
+        const auto tally = memory.TrackCopyBack(written, item.writeBytes);
+        Require(tally != nullptr && tally == memory.TrackCopyBack(element, item.elementBytes), std::string(item.name) + ": the staged region has no copy-back tally, or two elements of it have different ones");
+        Require(GuestBufferMemory::CopyBackText(*tally) == "copy-back: none recorded", std::string(item.name) + ": a copy-back was counted before it was recorded");
+        const auto before = GuestBufferMemory::WholeRangeCopyBacks();
+        memory.RecordCopyBacks(target);
+        const auto outcome = GuestBufferMemory::CopyBackText(*tally);
+        std::cout << item.name << ": " << outcome << '\n';
+        Require(outcome == item.outcome, std::string(item.name) + ": the copy-back is described as '" + outcome + "', not as what it did: '" + item.outcome + "'");
+        target.Sync();
+        memory.MarkDirectWrites();
+        memory.WriteBack();
+        Require(GuestBufferMemory::WholeRangeCopyBacks() == before + item.whole, std::string(item.name) + (item.whole != 0 ? ": the staged copy-back did not copy the written range whole exactly once" : ": the staged copy-back copied the written range whole"));
+    };
+    auto off = context;
+    off.pushDescriptors = false;
+    off.bufferDeviceAddress = false;
+    stage({"changed copy-backs off", 0x10000, 0x10000, 0x10000, 0x10000, "copy-back: whole range (no snapshot: changed copy-backs off)", 1}, off, recorder, false);
+    stage({"changed copy-backs off, again", 0x10000, 0x10000, 0x10000, 0x10000, "copy-back: whole range (no snapshot: changed copy-backs off)", 1}, off, recorder, false);
+    stage({"snapshot refused", 0x40000, 0x11000, 0x40000, 0x11000, "copy-back: whole range (no snapshot: shadow refused)", 1}, context, recorder, true);
+    stage({"element at an unaligned address", 0x80002, 0x12000, 0x80002, 0x12000, "copy-back: changed bytes", 0}, context, recorder, false);
+    stage({"written range under a dword", 0xc0000, 0x10000, 0xc0001, 2, "copy-back: whole range (no whole dword)", 1}, context, recorder, false);
+    {
+        auto limited = context;
+        limited.pushDescriptors = true;
+        limited.limits.maxStorageBufferRange = static_cast<std::uint32_t>(std::max<VkDeviceSize>(limited.limits.minStorageBufferOffsetAlignment, 4u));
+        struct Reactivate {
+            Recorder& recorder;
+            ~Reactivate() { recorder.Activate(); }
+        } reactivate{recorder};
+        Recorder refusing(limited);
+        refusing.Activate();
+        stage({"changed copy refused", 0x100000, 0x13000, 0x100000, 0x13000, "copy-back: whole range (changed copy refused)", 1}, limited, refusing, false);
+    }
+    if (!AgcDriver::GuestMemory::Watched(address, bytes)) {
+        std::cout << "host imports are compared, not watched: carried shadow takes not traced\n";
+    } else {
+        const auto element = address + 0x200000;
+        constexpr std::size_t elementBytes = 1u << 20u;
+        std::vector<std::unique_ptr<GuestBufferMemory>> kept;
+        std::vector<std::string> bindings;
+        const auto use = [&] {
+            auto& memory = *kept.emplace_back(std::make_unique<GuestBufferMemory>(context));
+            memory.AllowDeviceStaging();
+            memory.AddWritable(element, elementBytes, false, true);
+            memory.Upload(false);
+            bindings.push_back(memory.BindingOf(element, elementBytes));
+            memory.RecordCopyBacks(recorder);
+            recorder.NotePendingWrites(memory.Writes());
+            memory.MarkDirectWrites();
+            memory.NoteCarriedShadows(recorder);
+        };
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        static_cast<void>(AgcDriver::GuestMemory::CollectWrites(element, elementBytes));
+        use();
+        const auto first = GuestBufferMemory::CarriedShadowCopies();
+        use();
+        Require(GuestBufferMemory::CarriedShadowCopies() == first + 1, "the second use of an unwritten staged region was not copied in from the first use's shadow");
+        use();
+        Require(GuestBufferMemory::CarriedShadowCopies() == first + 2, "the third use of an unwritten staged region was not copied in from the second use's shadow");
+        std::cout << "carried shadow use: bound as " << bindings.back() << '\n';
+        Require(bindings.front().find("copied in from the import") != std::string::npos && (bindings.back().find("copied in from a carried shadow") != std::string::npos || bindings.back().find("the carried shadow itself") != std::string::npos), "a carried shadow copy-in is not named as one");
+        recorder.Sync();
+        kept.clear();
+    }
+    {
+        GuestBufferMemory memory(context);
+        memory.AllowDeviceStaging();
+        memory.AddWritable(address + 0x300000, 4096, false, false);
+        memory.Upload(false);
+        const auto binding = memory.BindingOf(address + 0x300000, 4096);
+        std::cout << "small written element: bound as " << binding << '\n';
+        Require(binding.starts_with("in place from host import "), "a small written element in an import is not named as bound in place: " + binding);
+        memory.RecordCopyBacks(recorder);
+        recorder.Sync();
+        memory.WriteBack();
+    }
+    return true;
+}
+
+bool wholeCopyBackTraceCapTests(const Device& device, Recorder& recorder) {
+    const auto& context = device.GetContext();
+    if (context.hostImportAlignment == 0) {
+        std::cout << "skipped, host imports unavailable: the whole-range copy-back trace bound not tested\n";
+        return false;
+    }
+    constexpr std::size_t bytes = 1u << 20u;
+    constexpr std::size_t elementBytes = 0x4000;
+    constexpr std::size_t uses = 1030;
+    void* block = AllocateWatched(bytes, 65536);
+    Require(block != nullptr, "cannot allocate the test block");
+    struct Cleanup {
+        const Context& context;
+        void* block;
+        ~Cleanup() {
+            {
+                GuestAllocations::Mutation mutation;
+                mutation.Remove(block);
+            }
+            HostImportFor(context, reinterpret_cast<std::uint64_t>(block), bytes);
+            ReleaseWatched(block, bytes);
+        }
+    };
+    std::memset(block, 0x22, bytes);
+    const auto address = reinterpret_cast<std::uint64_t>(block);
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(block, bytes, true, true, true);
+    }
+    const Cleanup cleanup{context, block};
+    if (HostImportFor(context, address, bytes) == nullptr) {
+        std::cout << "skipped, host import of the test block refused: the whole-range copy-back trace bound not tested\n";
+        return false;
+    }
+    auto off = context;
+    off.pushDescriptors = false;
+    off.bufferDeviceAddress = false;
+    const auto before = GuestBufferMemory::WholeRangeCopyBacks();
+    for (std::size_t use = 0; use < uses; ++use) {
+        GuestBufferMemory memory(off);
+        memory.AllowDeviceStaging();
+        memory.AddWritable(address + 0x10000 + use * 4u, elementBytes, false, false);
+        memory.Upload(false);
+        memory.RecordCopyBacks(recorder);
+        recorder.Sync();
+        memory.MarkDirectWrites();
+        memory.WriteBack();
+    }
+    Require(GuestBufferMemory::WholeRangeCopyBacks() == before + uses, "the distinct staged ranges were not each copied back whole once");
+    return true;
+}
+
 bool readWrittenStagingTests(const Device& device, Recorder& recorder) {
     const auto& context = device.GetContext();
     if (context.hostImportAlignment == 0) {
@@ -20813,6 +21008,16 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--carried-shadow-only") {
             if (!carriedShadowTests(device, recorder)) return 77;
             std::cout << "carried shadow tests passed\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--whole-copy-back-only") {
+            if (!wholeCopyBackTests(device, recorder)) return 77;
+            std::cout << "whole-range copy-back tests passed\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--whole-copy-back-trace-cap-only") {
+            if (!wholeCopyBackTraceCapTests(device, recorder)) return 77;
+            std::cout << "whole-range copy-back trace bound tests passed\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--read-written-staging-only") {

@@ -6963,6 +6963,25 @@ private:
     bool stampsRequested = false;
 };
 
+bool traceWholeCopyBacks() {
+    static const bool trace = std::getenv("APS5_TRACE_WHOLE_COPY_BACK") != nullptr;
+    return trace;
+}
+
+std::atomic<std::uint64_t> wholeCopyBacks{0};
+
+constexpr std::size_t MaxTracedCopyBacks = 1024;
+
+bool traceCopyBackOnce(std::uint64_t from, std::uint64_t to, std::string_view kind) {
+    static AgcDriver::Mutex mutex;
+    static std::set<std::tuple<std::uint64_t, std::uint64_t, std::string>> traced;
+    std::lock_guard lock(mutex);
+    if (traced.size() > MaxTracedCopyBacks || !traced.emplace(from, to, std::string(kind)).second) return false;
+    if (traced.size() <= MaxTracedCopyBacks) return true;
+    std::fprintf(stderr, "[copy-back] not traced further: the first %zu distinct ranges were traced\n", MaxTracedCopyBacks);
+    return false;
+}
+
 void reportStaging() {
     auto& stats = Copies();
     const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -6973,7 +6992,9 @@ void reportStaging() {
     const auto staged = stats.staged.load();
     const auto in = stats.stagedInBytes.load();
     const auto out = stats.stagedOutBytes.load();
-    AgcDriver::ProfilePrint_nid_no_patch("[buffers] staging: %llu regions staged device-local (%llu with atomics, %llu of reused builds), %.0f KiB copied in, %.0f KiB copied back, %llu without copy-back, %llu shadows refused, %llu MiB in live shadows (limit %llu MiB); last 10 s: %llu regions, %.0f KiB in, %.0f KiB back\n", static_cast<unsigned long long>(staged), static_cast<unsigned long long>(stats.stagedAtomic.load()), static_cast<unsigned long long>(stats.stagedReused.load()), in / 1024.0, out / 1024.0, static_cast<unsigned long long>(stats.stagedLost.load()), static_cast<unsigned long long>(stats.stagingRefused.load()), static_cast<unsigned long long>(liveShadowBytes.load() >> 20u), static_cast<unsigned long long>(liveShadowLimit.load() >> 20u), static_cast<unsigned long long>(staged - lastStaged), (in - lastIn) / 1024.0, (out - lastOut) / 1024.0);
+    char whole[64] = "";
+    if (traceWholeCopyBacks()) std::snprintf(whole, sizeof(whole), "; %llu whole-range copy-backs", static_cast<unsigned long long>(wholeCopyBacks.load(std::memory_order_relaxed)));
+    AgcDriver::ProfilePrint_nid_no_patch("[buffers] staging: %llu regions staged device-local (%llu with atomics, %llu of reused builds), %.0f KiB copied in, %.0f KiB copied back, %llu without copy-back, %llu shadows refused, %llu MiB in live shadows (limit %llu MiB); last 10 s: %llu regions, %.0f KiB in, %.0f KiB back%s\n", static_cast<unsigned long long>(staged), static_cast<unsigned long long>(stats.stagedAtomic.load()), static_cast<unsigned long long>(stats.stagedReused.load()), in / 1024.0, out / 1024.0, static_cast<unsigned long long>(stats.stagedLost.load()), static_cast<unsigned long long>(stats.stagingRefused.load()), static_cast<unsigned long long>(liveShadowBytes.load() >> 20u), static_cast<unsigned long long>(liveShadowLimit.load() >> 20u), static_cast<unsigned long long>(staged - lastStaged), (in - lastIn) / 1024.0, (out - lastOut) / 1024.0, whole);
     lastStaged = staged;
     lastIn = in;
     lastOut = out;
@@ -7780,6 +7801,10 @@ std::shared_ptr<Buffer> takeCarriedShadow(const Context& context, const Recorder
     if (shadow.importSerial == 0 || HostImportSerial(context, begin, bytes, false) != shadow.importSerial) return nullptr;
     static_cast<void>(GuestMemory::CollectWrites(begin, bytes));
     if (!GuestMemory::UnchangedSince(begin, bytes, shadow.generation)) return nullptr;
+    if (traceWholeCopyBacks() && traceCopyBackOnce(begin, end, "carried shadow")) {
+        const auto site = recorder.NewestWriteNoteSite(begin, bytes);
+        std::fprintf(stderr, "[copy-back] carried shadow taken over 0x%llx+0x%llx: newest write note %llu (batch %llu) matched the shadow's, import serial %llu, batch %llu\n", static_cast<unsigned long long>(begin), static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(site.note), static_cast<unsigned long long>(site.batch), static_cast<unsigned long long>(shadow.importSerial), static_cast<unsigned long long>(recorder.OpenSerial()));
+    }
     return shadow.buffer;
 }
 
@@ -7793,11 +7818,28 @@ struct StagedCopyBack {
     std::uint64_t end;
 };
 
-void recordStagedCopyBack(const Context& context, Recorder& recorder, VkCommandBuffer commands, const StagedCopyBack& staged, std::uint64_t from, std::uint64_t to) {
+void noteWholeCopyBack(const Recorder& recorder, std::uint64_t from, std::uint64_t to, const char* reason) {
+    wholeCopyBacks.fetch_add(1, std::memory_order_relaxed);
+    if (!traceWholeCopyBacks() || !traceCopyBackOnce(from, to, reason)) return;
+    std::fprintf(stderr, "[copy-back] whole range 0x%llx+0x%llx (%s) batch %llu\n", static_cast<unsigned long long>(from), static_cast<unsigned long long>(to - from), reason, static_cast<unsigned long long>(recorder.OpenSerial()));
+}
+
+void tallyCopyBack(GuestBufferMemory::CopyBackTally* tally, const char* reason) {
+    if (tally == nullptr) return;
+    if (reason == nullptr) {
+        ++tally->changed;
+        return;
+    }
+    if (tally->whole++ == 0) tally->reason = reason;
+}
+
+const char* recordStagedCopyBack(const Context& context, Recorder& recorder, VkCommandBuffer commands, const StagedCopyBack& staged, std::uint64_t from, std::uint64_t to) {
     auto whole = from;
     auto wholeEnd = to;
+    const char* missed = nullptr;
     const bool addressed = addressedChangedCopyBacks(context);
-    if (staged.snapshot != nullptr && (addressed ? staged.copySourceAddress != 0 : staged.copySource != VK_NULL_HANDLE) && staged.begin % 4u == 0 && staged.copySourceBase % 4u == 0) {
+    const bool sourced = addressed ? staged.copySourceAddress != 0 : staged.copySource != VK_NULL_HANDLE;
+    if (staged.snapshot != nullptr && sourced && staged.begin % 4u == 0 && staged.copySourceBase % 4u == 0) {
         const auto alignedFrom = (from + 3u) & ~std::uint64_t{3};
         const auto alignedTo = to & ~std::uint64_t{3};
         static const bool traceDivergence = std::getenv("APS5_TRACE_COPY_BACK") != nullptr;
@@ -7825,10 +7867,18 @@ void recordStagedCopyBack(const Context& context, Recorder& recorder, VkCommandB
             if (alignedTo < to) CopyBuffer(context, commands, staged.buffer->Handle(), alignedTo - staged.begin, staged.copySource, alignedTo - staged.copySourceBase, to - alignedTo);
             whole = wholeEnd;
             recorder.Keep(staged.snapshot);
+        } else {
+            missed = alignedFrom < alignedTo ? "changed copy refused" : "no whole dword";
         }
     }
-    if (whole < wholeEnd) CopyBuffer(context, commands, staged.buffer->Handle(), whole - staged.begin, staged.copySource, whole - staged.copySourceBase, wholeEnd - whole);
+    if (whole < wholeEnd) {
+        CopyBuffer(context, commands, staged.buffer->Handle(), whole - staged.begin, staged.copySource, whole - staged.copySourceBase, wholeEnd - whole);
+        if (missed == nullptr && staged.snapshot == nullptr) missed = changedCopyBacks(context) ? "no snapshot: shadow refused" : "no snapshot: changed copy-backs off";
+        if (missed == nullptr) missed = sourced ? "unaligned" : "no copy source";
+        noteWholeCopyBack(recorder, whole, wholeEnd, missed);
+    }
     recorder.Keep(staged.buffer);
+    return missed;
 }
 
 struct PassShadow {
@@ -7846,6 +7896,7 @@ struct PassShadow {
     std::uint64_t generation = 0;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> owed;
     std::weak_ptr<void> owedToken;
+    std::vector<std::shared_ptr<GuestBufferMemory::CopyBackTally>> tallies;
 };
 
 struct SharedShadow {
@@ -7955,6 +8006,8 @@ void recordPassShadowCopyBack(const Context& context, PassShadow& shadow, Record
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     auto owed = std::move(shadow.owed);
     shadow.owed.clear();
+    const auto tallies = std::move(shadow.tallies);
+    shadow.tallies.clear();
     shadow.owedToken.reset();
     if (owed.empty()) return;
     VkAccessFlags covered = 0;
@@ -7967,7 +8020,8 @@ void recordPassShadowCopyBack(const Context& context, PassShadow& shadow, Record
     }
     std::uint64_t copiedBytes = 0;
     for (const auto& [from, to] : owed) {
-        recordStagedCopyBack(context, recorder, commands, StagedCopyBack{shadow.buffer, shadow.snapshot, shadow.copySource, shadow.copySourceBase, shadow.copySourceAddress, shadow.begin, shadow.end}, from, to);
+        const auto missed = recordStagedCopyBack(context, recorder, commands, StagedCopyBack{shadow.buffer, shadow.snapshot, shadow.copySource, shadow.copySourceBase, shadow.copySourceAddress, shadow.begin, shadow.end}, from, to);
+        for (const auto& tally : tallies) tallyCopyBack(tally.get(), missed);
         copiedBytes += to - from;
         if (profile) {
             Copies().gpuCopyBacks.fetch_add(1, std::memory_order_relaxed);
@@ -8050,6 +8104,7 @@ bool GuestBufferMemory::joinPassShadows(Recorder& recorder, std::span<Region* co
         auto* region = copies[index];
         region->passShadow = std::move(joined[index]);
         region->copiedBack = true;
+        region->copyIn = CopyIn::PassShadow;
         region->shadowCopy = nullptr;
         region->snapshot.clear();
         recorder.Keep(region->buffer);
@@ -8090,6 +8145,10 @@ void GuestBufferMemory::DeferCopyBacks(Recorder& recorder) {
             const auto from = std::max(begin, region.begin);
             const auto to = std::min(end, region.end);
             if (from < to) addOwedRange(shadow->owed, from, to);
+        }
+        if (region.copyBackTally != nullptr && std::find(shadow->tallies.begin(), shadow->tallies.end(), region.copyBackTally) == shadow->tallies.end()) {
+            region.copyBackTally->passShadow = true;
+            shadow->tallies.push_back(region.copyBackTally);
         }
         owePassShadow(recorder, context, shadow);
     }
@@ -8203,12 +8262,14 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
         if (region->deviceLocal && inputSnapshot == nullptr && !region->sparse && region->mirror == nullptr && region->bufferEnd == 0) carried = takeCarriedShadow(context, *recorder, region->begin, region->end);
         if (carried != nullptr) {
             carriedShadowCopies.fetch_add(1, std::memory_order_relaxed);
+            region->copyIn = carried->Handle() != region->buffer->Handle() ? CopyIn::Carried : CopyIn::CarriedBuffer;
             if (carried->Handle() != region->buffer->Handle()) {
                 CopyBuffer(context, commands, carried->Handle(), 0, region->buffer->Handle(), 0, bytes);
                 recorder->Keep(carried);
             }
         } else {
             CopyBuffer(context, commands, copySource, copyOffset, region->buffer->Handle(), 0, bytes);
+            region->copyIn = inputSnapshot != nullptr ? CopyIn::Snapshot : CopyIn::Import;
         }
         if (!expected.empty()) {
             auto readback = std::make_shared<Buffer>(context, expected.size(), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
@@ -8356,7 +8417,7 @@ void GuestBufferMemory::RecordCopyBacks(Recorder& recorder) {
             }
             // Exactly the sub-range the shader may write, in place in the import: what the shader
             // would have stored there itself had the range been bindable.
-            recordStagedCopyBack(context, recorder, commands, StagedCopyBack{region.buffer, region.shadowCopy, region.copySource, region.copySourceBase, region.copySourceAddress, region.begin, region.end}, from, to);
+            tallyCopyBack(region.copyBackTally.get(), recordStagedCopyBack(context, recorder, commands, StagedCopyBack{region.buffer, region.shadowCopy, region.copySource, region.copySourceBase, region.copySourceAddress, region.begin, region.end}, from, to));
             copiedBytes += to - from;
             if (profile) {
                 Copies().gpuCopyBacks.fetch_add(1, std::memory_order_relaxed);
@@ -8423,6 +8484,81 @@ bool GuestBufferMemory::TransferSource(std::uint64_t address, std::size_t bytes,
     offset = view.offset + adjustment;
     available = view.range > adjustment ? view.range - adjustment : 0u;
     return available != 0u;
+}
+
+std::uint64_t GuestBufferMemory::WholeRangeCopyBacks() {
+    return wholeCopyBacks.load(std::memory_order_relaxed);
+}
+
+std::shared_ptr<const GuestBufferMemory::CopyBackTally> GuestBufferMemory::TrackCopyBack(std::uint64_t address, std::size_t bytes) {
+    const auto* found = uploaded && !committed && bytes != 0 ? owner(address, address + bytes) : nullptr;
+    if (found == nullptr || !found->gpuCopy || regions.empty() || found < regions.data() || found >= regions.data() + regions.size()) return nullptr;
+    auto& region = regions[static_cast<std::size_t>(found - regions.data())];
+    if (!WritesOverlap(region.begin, static_cast<std::size_t>(region.end - region.begin))) return nullptr;
+    if (region.copyBackTally == nullptr) region.copyBackTally = std::make_shared<CopyBackTally>();
+    return region.copyBackTally;
+}
+
+std::string GuestBufferMemory::CopyBackText(const CopyBackTally& tally) {
+    std::string text = tally.passShadow ? "copy-back through a pass shadow: " : "copy-back: ";
+    if (tally.changed == 0 && tally.whole == 0) return text + "none recorded";
+    char part[160];
+    if (tally.changed != 0) {
+        if (tally.changed == 1) std::snprintf(part, sizeof(part), "changed bytes");
+        else std::snprintf(part, sizeof(part), "changed bytes (%u ranges)", tally.changed);
+        text += part;
+    }
+    if (tally.whole != 0) {
+        const char* separator = tally.changed != 0 ? ", " : "";
+        if (tally.whole == 1) std::snprintf(part, sizeof(part), "%swhole range (%s)", separator, tally.reason);
+        else std::snprintf(part, sizeof(part), "%swhole range (%s; %u ranges, the first one's reason)", separator, tally.reason, tally.whole);
+        text += part;
+    }
+    return text;
+}
+
+std::string GuestBufferMemory::BindingOf(std::uint64_t address, std::size_t bytes) const {
+    const auto* region = uploaded && !committed && bytes != 0 ? owner(address, address + bytes) : nullptr;
+    if (region == nullptr || address < region->begin || address + bytes > region->end) return "no GPU owner";
+    char text[192];
+    std::string binding;
+    if (region->direct != nullptr) {
+        std::snprintf(text, sizeof(text), "in place from host import 0x%llx+0x%llx", static_cast<unsigned long long>(region->direct->base), static_cast<unsigned long long>(region->direct->bytes));
+        binding = text;
+        if (region->direct->dmaBuf) binding += " (dma-buf)";
+        if (region->direct->label) binding += " (label import)";
+        if (region->direct->joined) binding += " (joined)";
+        if (region->runCut) binding += " (sparse run)";
+        if (region->adaptiveInPlace) binding += ", kept in place by adaptive staging";
+    } else if (region->mirror != nullptr) {
+        binding = region->mirror->heap ? (region->mirror->resident != nullptr ? "heap mirror (resident)" : "heap mirror") : region->mirror->writable ? "image mirror (writable)" : "image mirror (read-only)";
+        if (region->subrangeMirror) binding += ", descriptor sub-range";
+    } else if (region->gpuCopy) {
+        binding = region->deviceLocal ? "staged device-local copy" : region->unstaged ? "host-visible GPU copy (device-local shadow refused)" : "host-visible GPU copy (misaligned in its import)";
+        switch (region->copyIn) {
+        case CopyIn::Import: binding += ", copied in from the import"; break;
+        case CopyIn::Snapshot: binding += ", copied in from a CPU snapshot of guest memory"; break;
+        case CopyIn::Carried: binding += ", copied in from a carried shadow"; break;
+        case CopyIn::CarriedBuffer: binding += ", the carried shadow itself (no copy-in)"; break;
+        case CopyIn::PassShadow: binding += ", joined a pass shadow (no copy-in)"; break;
+        case CopyIn::None: binding += ", no copy-in recorded"; break;
+        }
+        if (!WritesOverlap(region->begin, static_cast<std::size_t>(region->end - region->begin))) binding += ", read-only (no copy-back)";
+        else if (region->passShadow != nullptr) binding += ", copy-back owed to a pass shadow";
+        else if (region->copiedBack) binding += ", copy-back recorded";
+        else binding += ", copy-back pending";
+    } else if (region->buffer != nullptr) {
+        binding = region->sparse ? "CPU copy of committed pages" : region->hostBacked || region->writable ? "CPU copy of guest memory" : "CPU copy of a snapshot";
+        if (region->writable && WritesOverlap(region->begin, static_cast<std::size_t>(region->end - region->begin))) binding += ", written back by the CPU after the batch";
+    } else {
+        binding = "other";
+    }
+    const bool shared = space != nullptr && !space->base.empty() && region >= space->base.data() && region < space->base.data() + space->base.size();
+    if (shared) binding += ", in the address-based build's shared space";
+    else if (space != nullptr || !lease.empty()) binding += ", address-based build";
+    if (region->overlay) binding += ", overlay";
+    std::snprintf(text, sizeof(text), ", region 0x%llx+0x%llx", static_cast<unsigned long long>(region->begin), static_cast<unsigned long long>(region->end - region->begin));
+    return binding + text;
 }
 
 std::uint64_t GuestBufferMemory::ViewBytes(std::uint64_t bytes, std::uint32_t adjustment) {
