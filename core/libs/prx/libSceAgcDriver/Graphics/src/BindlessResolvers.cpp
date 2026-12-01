@@ -140,7 +140,7 @@ BindlessPrepared DriverBindlessResolver::Prepare(const DeviceImageKeys::Key& key
     std::copy_n(key.begin(), Abi::DescriptorWords, state->words.begin());
     if (found->image.r128) {
         state->words = R128TextureWords(state->words);
-        static const bool stats = [] { const char* value = std::getenv("APS5_BINDLESS_STATS"); return value != nullptr && value[0] != '\0' && value[0] != '0'; }();
+        static const bool stats = std::getenv("APS5_BINDLESS_STATS") != nullptr || std::getenv("APS5_PROFILE_DRAW") != nullptr;
         static std::atomic<std::uint32_t> reports{0};
         if (stats && reports.fetch_add(1u, std::memory_order_relaxed) < 16u) {
             std::fprintf(stderr, "[bindless] 128-bit T# %08x %08x %08x %08x read as %08x %08x %08x %08x 0 %08x 0 0 (MAX_MIP from LAST_LEVEL%s)\n",
@@ -154,7 +154,6 @@ BindlessPrepared DriverBindlessResolver::Prepare(const DeviceImageKeys::Key& key
     static_cast<void>(ResolveTextureFormat(state->resource.format));
     state->guestBytes = DescribeSurface(state->resource).guestBytes;
     const auto address = state->resource.baseAddress;
-    const auto bytes = static_cast<std::size_t>(state->guestBytes);
     if (!GuestMemory::Accessible(reinterpret_cast<const void*>(address), 1u)) throw std::runtime_error("AGC graphics: the bindless entry's surface at " + Hex(address) + " (" + Hex(state->guestBytes) + " bytes) is not mapped at its base address");
     state->depthCompare = mode.depthCompare;
     state->mode = *match.mode;
