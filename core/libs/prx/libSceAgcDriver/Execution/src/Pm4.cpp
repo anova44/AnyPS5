@@ -1,4 +1,5 @@
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/WriteWatch.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libc/include/General.hpp"
@@ -195,9 +196,14 @@ std::vector<std::byte> dmaSourceBytes(std::span<const std::uint32_t> packet) {
     return copySource(GdsAddress() + packet[2], bytes, false);
 }
 
+void watchStore(const char* packet, std::uint64_t destination, std::size_t bytes) {
+    Graphics::WriteWatch::ReportStore("packet executed on the CPU", packet, destination, bytes);
+}
+
 void copyMemory(std::uint64_t source, std::uint64_t destination, std::size_t bytes, bool immediate) {
     if (bytes == 0) return;
     GuestMemory::CheckRange(reinterpret_cast<void*>(destination), bytes, 1, true);
+    watchStore("memory copy", destination, bytes);
     GuestMemory::Write(destination, copySource(source, bytes, immediate));
 }
 
@@ -1269,6 +1275,7 @@ void Execute(std::span<const std::uint32_t> packet, QueueState& queue) {
             if ((packet[3] >> 29u) == 6u) {
                 prepare();
                 const bool set = (packet[3] & 0x100000u) != 0;
+                watchStore("MEM_SEMAPHORE signal", semaphore, sizeof(*word));
                 GuestMemory::StoreOwnBytes(semaphore, sizeof(*word), [&] {
                     if (set) shared.store(1, std::memory_order_release);
                     else shared.fetch_add(1, std::memory_order_acq_rel);
@@ -1288,7 +1295,10 @@ void Execute(std::span<const std::uint32_t> packet, QueueState& queue) {
                     GuestMemory::StoreOwnBytes(semaphore, sizeof(*word), [&] {
                         taken = shared.compare_exchange_strong(value, value - 1, std::memory_order_acq_rel);
                     });
-                    if (taken) return;
+                    if (taken) {
+                        watchStore("MEM_SEMAPHORE wait", semaphore, sizeof(*word));
+                        return;
+                    }
                     continue;
                 }
                 PreciseSleepUs(50);
@@ -1305,6 +1315,7 @@ void Execute(std::span<const std::uint32_t> packet, QueueState& queue) {
             const auto destination = address(packet[3], packet[4]);
             if (dataSelect == 0 || destination == 0) return;
             const auto value = ReleaseMemValue(packet);
+            watchStore("RELEASE_MEM", destination, dataSelect == 1 ? 4 : 8);
             GuestMemory::Write(destination, std::as_bytes(std::span(&value, 1)).first(dataSelect == 1 ? 4 : 8), dataSelect == 1 ? 4 : 8);
             return;
         }
@@ -1326,6 +1337,7 @@ void Execute(std::span<const std::uint32_t> packet, QueueState& queue) {
             return;
         case 0x83: {
             const auto dump = DecodeConstantRamDump(packet);
+            watchStore("DUMP_CONST_RAM", dump.destination, std::size_t{dump.words} * 4u);
             GuestMemory::Write(dump.destination, std::as_bytes(queue.ConstantRam().subspan(dump.offset / 4, dump.words)), 4);
             return;
         }
@@ -1348,7 +1360,10 @@ void Execute(std::span<const std::uint32_t> packet, QueueState& queue) {
                 }
                 return;
             }
-            if (waitCompares(packet, false, value)) GuestMemory::Write(write.destination, std::as_bytes(std::span(&write.value, 1)), 4);
+            if (waitCompares(packet, false, value)) {
+                watchStore("COND_WRITE", write.destination, sizeof(write.value));
+                GuestMemory::Write(write.destination, std::as_bytes(std::span(&write.value, 1)), 4);
+            }
             return;
         }
         case 0x37: {
@@ -1359,8 +1374,12 @@ void Execute(std::span<const std::uint32_t> packet, QueueState& queue) {
             }
             const auto destination = address(packet[2], packet[3]);
             if ((packet[1] & 0x10000u) != 0) {
+                watchStore("WRITE_DATA", destination, 4);
                 for (const auto& value : packet.subspan(4)) GuestMemory::Write(destination, std::as_bytes(std::span(&value, 1)), 4);
-            } else GuestMemory::Write(destination, std::as_bytes(packet.subspan(4)), 4);
+            } else {
+                watchStore("WRITE_DATA", destination, packet.subspan(4).size_bytes());
+                GuestMemory::Write(destination, std::as_bytes(packet.subspan(4)), 4);
+            }
             return;
         }
         case 0x40: {
@@ -1375,6 +1394,7 @@ void Execute(std::span<const std::uint32_t> packet, QueueState& queue) {
             const auto destination = CopyDataDestination(packet) == CopyDataSelectGds ? GdsAddress() + packet[4] : address(packet[4], packet[5]);
             const auto data = copyDataSource(packet, queue, CopyDataBytes(packet));
             GuestMemory::CheckRange(reinterpret_cast<void*>(destination), data.size(), 1, true);
+            watchStore("COPY_DATA", destination, data.size());
             GuestMemory::Write(destination, data);
             return;
         }
@@ -1385,6 +1405,7 @@ void Execute(std::span<const std::uint32_t> packet, QueueState& queue) {
             auto data = dmaSourceBytes(packet);
             const auto destination = dmaDestination(packet) == DmaSelectGds ? GdsAddress() + packet[4] : address(packet[4], packet[5]);
             GuestMemory::CheckRange(reinterpret_cast<void*>(destination), bytes, 1, true);
+            watchStore("DMA_DATA", destination, bytes);
             GuestMemory::Write(destination, data);
             return;
         }

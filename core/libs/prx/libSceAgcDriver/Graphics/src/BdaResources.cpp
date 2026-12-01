@@ -565,6 +565,7 @@ void BdaResources::CheckUse(const BdaResources* record) const {
 
 void BdaResources::checkFault(const BdaResources& record) const {
     if (record.faultChunk == nullptr) return;
+    if (&record == this && loopGuardStamp) loopGuardStamp();
     record.collectStorePages();
     if (!reportOnly) markWrittenPages(record);
     ShaderRecompiler::BdaAbi::Fault report{};

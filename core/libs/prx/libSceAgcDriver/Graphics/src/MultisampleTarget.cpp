@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/MapImportGate.hpp"
 #include <shared_mutex>
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/WriteWatch.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/FirstSampleCopy.hpp"
@@ -737,6 +738,7 @@ public:
         Require(!StorageTexture::AnyPendingOverlaps(ranges), "pending storage image results overlap native color publication");
         const auto used = use->writes.load(std::memory_order_acquire);
         Require(used == 0 || !GuestMemory::Watched(target.address, bytes) || (GuestMemory::UnchangedSinceCollected(target.address, bytes, used) && !GuestMemory::StoredOver(target.address, bytes, used)), "guest color was written before native multisample publication");
+        WriteWatch::ReportStore("native multisample color publication", "changed texels by the CPU", target.address, bytes);
         GuestMemory::StoreOwnBytes(target.address, bytes, [&] {
             Require(active->load(std::memory_order_acquire), "multisampled color target was retired before publication");
             Require(GuestMemory::CompareMapped(target.address, snapshot.original) == GuestMemory::Compare::Equal, "guest color changed before native multisample publication");

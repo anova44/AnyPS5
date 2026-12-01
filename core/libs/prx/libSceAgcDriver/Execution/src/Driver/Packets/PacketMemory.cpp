@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/WriteWatch.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/SynchronizationStatistics.hpp"
@@ -325,6 +326,7 @@ void Driver::dumpSampleCounters(std::uint64_t address, std::uint32_t blocks) {
     for (std::uint64_t db = 0; db < Pm4::SampleDumpBlocks; ++db) {
         if (((blocks >> db) & 1u) == 0) continue;
         const std::uint64_t value = ready | (db == first ? samples : 0u);
+        Graphics::WriteWatch::ReportStore("occlusion counter dump", "by the CPU", address + db * Pm4::SampleDumpStride, Pm4::SampleDumpBlockBytes);
         GuestMemory::Write(address + db * Pm4::SampleDumpStride, std::as_bytes(std::span(&value, 1)).first(Pm4::SampleDumpBlockBytes), 8);
     }
 }
@@ -487,6 +489,7 @@ void Driver::commitStore(std::uint32_t queue, std::uint64_t address, std::span<c
         else ++storesBehindCompletions;
     } else {
         if (reason != 1 && reason != 7 && localDevice != nullptr) localDevice->WaitIdle();
+        if (stamp == 0) Graphics::WriteWatch::ReportStore("packet store", localDevice == nullptr ? "by the CPU without a device" : "by the CPU after a device wait, over the 64 KiB GPU store limit", address, bytes.size(), [](const Graphics::WriteWatch::Watcher&) { return Graphics::WriteWatch::PacketText(); });
         GuestMemory::Write(address, bytes, 1);
         noteLabelStore(address, bytes, stamp != 0 ? stamp : ++eventSerial, queue, false);
         if (reason == 7) ++storesSyncedUnimported;

@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/WriteWatch.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/BufferFill.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include "ThreadOwned.hpp"
@@ -410,6 +411,7 @@ void Driver::storeBufferFill(std::uint32_t queueId, std::uint64_t base, std::siz
     }
     phase(FillFlush);
     const bool stored = cleared || absorbed || localDevice->FillBuffer(base, bytes, pattern);
+    if (cleared || absorbed) Graphics::WriteWatch::ReportStore("buffer fill", cleared ? "as a clear of the storage image over the range" : "absorbed by a multisampled color target", base, bytes);
     phase(FillDevice);
     if (stored && !cleared && !absorbed) {
         if (const auto filled = KeysFillMemo(pattern, uniformKeysFill, memoryValueFill)) Graphics::NoteKeysFillOnGpu(base, bytes, *filled);
@@ -428,6 +430,7 @@ void Driver::storeBufferFill(std::uint32_t queueId, std::uint64_t base, std::siz
         const auto chunk = std::min<std::size_t>(bytes, 1u << 20u);
         block.resize(chunk);
         for (std::size_t at = 0; at < chunk; at += 16) std::memcpy(block.data() + at, pattern.data(), 16);
+        Graphics::WriteWatch::ReportStore("buffer fill", "by the CPU after a drain", base, bytes);
         for (std::size_t done = 0; done < bytes; done += chunk) GuestMemory::Write(base + done, std::span<const std::byte>(block).first(std::min(chunk, bytes - done)), 16);
         phase(FillCpu);
     }

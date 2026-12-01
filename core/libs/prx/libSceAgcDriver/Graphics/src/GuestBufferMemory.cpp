@@ -17,6 +17,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/ReferenceStorage.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/UnitShadow.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/WriteWatch.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/CaptureTrace.hpp"
 #include "prx/libc/include/CpuTopology.hpp"
@@ -7756,6 +7757,8 @@ struct CarriedShadow {
     std::uint64_t importSerial = 0;
     std::uint64_t note = 0;
     std::uint64_t generation = 0;
+    std::uint64_t program = 0;
+    std::uint64_t batch = 0;
 };
 
 struct CarriedShadows {
@@ -7804,6 +7807,14 @@ std::shared_ptr<Buffer> takeCarriedShadow(const Context& context, const Recorder
     if (traceWholeCopyBacks() && traceCopyBackOnce(begin, end, "carried shadow")) {
         const auto site = recorder.NewestWriteNoteSite(begin, bytes);
         std::fprintf(stderr, "[copy-back] carried shadow taken over 0x%llx+0x%llx: newest write note %llu (batch %llu) matched the shadow's, import serial %llu, batch %llu\n", static_cast<unsigned long long>(begin), static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(site.note), static_cast<unsigned long long>(site.batch), static_cast<unsigned long long>(shadow.importSerial), static_cast<unsigned long long>(recorder.OpenSerial()));
+    }
+    if (WriteWatch::Enabled()) {
+        const auto origin = WriteWatch::CurrentOrigin();
+        WriteWatch::Report({"carried-shadow take", "a staged copy-in starts from the device shadow instead of the import", origin.kind, origin.program, -1, begin, end, recorder.OpenSerial()}, [&shadow](const WriteWatch::Watcher&) {
+            char text[96];
+            std::snprintf(text, sizeof(text), ", the shadow of program 0x%llx from batch %llu", static_cast<unsigned long long>(shadow.program), static_cast<unsigned long long>(shadow.batch));
+            return std::string(text);
+        });
     }
     return shadow.buffer;
 }
@@ -7878,6 +7889,11 @@ const char* recordStagedCopyBack(const Context& context, Recorder& recorder, VkC
         noteWholeCopyBack(recorder, whole, wholeEnd, missed);
     }
     recorder.Keep(staged.buffer);
+    if (WriteWatch::Enabled()) {
+        const auto origin = WriteWatch::CurrentOrigin();
+        const auto batch = recorder.OpenSerial();
+        WriteWatch::Report({missed != nullptr ? "staged copy-back, whole range" : "staged copy-back, changed bytes", missed, origin.kind, origin.program, -1, from, to, batch}, [origin, batch](const WriteWatch::Watcher&) { return origin.batch != 0 && origin.batch != batch ? ", the writer's batch " + std::to_string(origin.batch) : std::string(); });
+    }
     return missed;
 }
 
@@ -7897,6 +7913,7 @@ struct PassShadow {
     std::vector<std::pair<std::uint64_t, std::uint64_t>> owed;
     std::weak_ptr<void> owedToken;
     std::vector<std::shared_ptr<GuestBufferMemory::CopyBackTally>> tallies;
+    WriteWatch::Origin writer;
 };
 
 struct SharedShadow {
@@ -8004,6 +8021,8 @@ void reportPassStaging() {
 
 void recordPassShadowCopyBack(const Context& context, PassShadow& shadow, Recorder& recorder) {
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    std::optional<WriteWatch::OriginScope> watchScope;
+    if (WriteWatch::Enabled()) watchScope.emplace(WriteWatch::Origin{"draw through a pass shadow", shadow.writer.program, shadow.writer.batch});
     auto owed = std::move(shadow.owed);
     shadow.owed.clear();
     const auto tallies = std::move(shadow.tallies);
@@ -8150,6 +8169,7 @@ void GuestBufferMemory::DeferCopyBacks(Recorder& recorder) {
             region.copyBackTally->passShadow = true;
             shadow->tallies.push_back(region.copyBackTally);
         }
+        if (WriteWatch::Enabled()) shadow->writer = WriteWatch::CurrentOrigin();
         owePassShadow(recorder, context, shadow);
     }
 }
@@ -8170,6 +8190,7 @@ void GuestBufferMemory::NoteCarriedShadows(const Recorder& recorder) const {
     if (!carriedShadowsEnabled()) return;
     auto& shadows = Carried();
     std::uint64_t generation = 0;
+    const auto origin = WriteWatch::Enabled() ? WriteWatch::CurrentOrigin() : WriteWatch::Origin{};
     for (const auto& region : regions) {
         if (!region.gpuCopy || !region.deviceLocal || !region.copiedBack || region.buffer == nullptr || region.sparse || region.mirror != nullptr || region.bufferEnd != 0) continue;
         const auto bytes = region.end - region.begin;
@@ -8180,11 +8201,12 @@ void GuestBufferMemory::NoteCarriedShadows(const Recorder& recorder) const {
         std::lock_guard lock(shadows.mutex);
         auto [entry, inserted] = shadows.entries.try_emplace({region.begin, region.end});
         if (inserted) shadows.bytes += bytes;
-        entry->second = {region.buffer, context.device, recorder.Id(), serial, note, generation};
+        entry->second = {region.buffer, context.device, recorder.Id(), serial, note, generation, origin.program, recorder.OpenSerial()};
         if (shadows.entries.size() > CarriedShadows::MaxEntries || shadows.bytes > CarriedShadows::MaxBytes) {
             shadows.entries.clear();
             shadows.bytes = 0;
         }
+        if (WriteWatch::Enabled()) WriteWatch::Report({"carried-shadow publish", "the device shadow of the region is kept for the next copy-in", origin.kind, origin.program, -1, region.begin, region.end, recorder.OpenSerial()});
     }
 }
 
@@ -9157,6 +9179,13 @@ void GuestBufferMemory::WriteBack() {
             const auto served = std::min(end, servedEnd(region));
             if (mirror.heap && begin >= served) continue;
             const auto length = static_cast<std::size_t>((mirror.heap ? served : end) - begin);
+            if (WriteWatch::Enabled()) {
+                const auto origin = WriteWatch::CurrentOrigin();
+                WriteWatch::Report({"CPU write-back", mirror.heap ? "heap mirror, changed bytes" : "image mirror, changed bytes", origin.kind, origin.program, -1, begin, begin + length, origin.batch}, [&](const WriteWatch::Watcher& watcher) {
+                    const auto changed = mirror.heap ? std::string() : WriteWatch::ChangedText(begin, mirror.buffer->Bytes().subspan(offset, length), std::span<const std::byte>(mirror.shadow).subspan(offset, length), watcher);
+                    return changed + WriteWatch::Landing(watcher.batch);
+                });
+            }
             if (mirror.heap) {
                 auto& tally = AddressStoreTallies();
                 if (storeRuns) tally.spanBytes.fetch_add(length, std::memory_order_relaxed);
@@ -9264,6 +9293,10 @@ void GuestBufferMemory::WriteBack() {
             // No copy-back was recorded (a synchronous draw): the staging bytes of the written
             // sub-range are stored whole, which is what the copy-back would have done. There is no
             // reference copy to diff against (the copy in never passed through the CPU).
+            if (WriteWatch::Enabled()) {
+                const auto origin = WriteWatch::CurrentOrigin();
+                WriteWatch::Report({"CPU write-back", "staging bytes without a copy-back, whole range", origin.kind, origin.program, -1, begin, end, origin.batch}, [](const WriteWatch::Watcher& watcher) { return WriteWatch::Landing(watcher.batch); });
+            }
             GuestMemory::Write(begin, region.buffer->Bytes().subspan(static_cast<std::size_t>(begin - region.begin), static_cast<std::size_t>(end - begin)));
             if (profile) Copies().stagingStores.fetch_add(1, std::memory_order_relaxed);
             continue;
@@ -9271,6 +9304,14 @@ void GuestBufferMemory::WriteBack() {
         Require(region.buffer != nullptr && region.writable && end <= region.end, "write-back range exceeds its GPU owner");
         static const bool traceBig = std::getenv("APS5_TRACE_BIGBUF") != nullptr;
         if (traceBig && end - begin >= (1u << 20u)) std::fprintf(stderr, "[bigbuf] writeback 0x%llx+0x%llx sparse=%d\n", static_cast<unsigned long long>(begin), static_cast<unsigned long long>(end - begin), region.sparse ? 1 : 0);
+        if (WriteWatch::Enabled()) {
+            const auto origin = WriteWatch::CurrentOrigin();
+            WriteWatch::Report({"CPU write-back", region.sparse ? "sparse CPU copy, changed bytes, keeping guest changes" : "CPU copy, changed bytes, keeping guest changes", origin.kind, origin.program, -1, begin, end, origin.batch}, [&](const WriteWatch::Watcher& watcher) {
+                const auto first = static_cast<std::size_t>(begin - region.begin);
+                const auto changed = region.sparse ? std::string() : WriteWatch::ChangedText(begin, region.buffer->Bytes().subspan(first, static_cast<std::size_t>(end - begin)), std::span<const std::byte>(region.uploaded).subspan(first, static_cast<std::size_t>(end - begin)), watcher);
+                return changed + WriteWatch::Landing(watcher.batch);
+            });
+        }
         if (!region.sparse) {
             const auto first = static_cast<std::size_t>(begin - region.begin);
             const auto length = static_cast<std::size_t>(end - begin);

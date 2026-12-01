@@ -2868,6 +2868,7 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
                 if (flat != programBindings.end()) srtGuardFaults.push_back({IrStage(shader.stage), flat->guestDescriptor});
             }
             if (shader.programAddress != 0u) stageShaders.emplace_back(IrStage(shader.stage), shader.programAddress);
+            if (shader.programAddress != 0u && std::find(stagePrograms.begin(), stagePrograms.end(), shader.programAddress) == stagePrograms.end()) stagePrograms.push_back(shader.programAddress);
             const VkShaderStageFlags flags = VulkanStage(shader.stage);
             for (const auto& [base, bytes] : BindlessReadableRanges(*shader.program)) guestMemory.AddReadable(base, static_cast<std::size_t>(bytes));
             std::uint64_t stageStorageBuffers = 0;
@@ -2948,6 +2949,7 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
                         const std::uint32_t extent = element < binding.bufferExtent.size() ? binding.bufferExtent[element] : 0u;
                         const std::uint32_t readBound = element < binding.bufferReadBound.size() ? binding.bufferReadBound[element] : 0u;
                         const auto index = addGuestBuffer(std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 4, 4), target, indexAddress, indexBytes, written, atomic, read, extent, readBound, noteWritten);
+                        allocations[index].program = shader.programAddress;
                         const bool classified = element < binding.bufferWritten.size() && element < binding.bufferRead.size() && element < binding.bufferAtomic.size();
                         allocations[index].writeOnly = classified && allocations[index].guest && allocations[index].written && binding.bufferWritten[element] && !read && !atomic;
                         const auto& push = shader.program->pushConstants;
@@ -3305,7 +3307,11 @@ void ShaderResources::buildComplete() {
         Require(registeredImageViewsCurrent(registeredImageViews), "AGC graphics: registered image range changed during resource materialization");
         timing.bindingsMs += phase(BuildPhase::Images);
         requireGuestBuffers();
-        guestMemory.UploadFinish(usesBda, htileClear);
+        {
+            std::optional<WriteWatch::OriginScope> watchScope;
+            if (WriteWatch::Enabled()) watchScope.emplace(watchOrigin(0));
+            guestMemory.UploadFinish(usesBda, htileClear);
+        }
         timing.uploadMs += phase(BuildPhase::Upload);
         if (usesBda) bda = std::make_unique<BdaResources>(context, guestMemory, faultReportOnly);
         else if (usesFaultBuffer) bda = std::make_unique<BdaResources>(context, faultReportOnly);
@@ -5370,6 +5376,8 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
     if (!guestMemory.StagingDecisionsCurrent()) return finish(fast, false, ProofFailure::Changed);
     if (auto* recorder = Recorder::Active(); recorder != nullptr) {
         try {
+            std::optional<WriteWatch::OriginScope> watchScope;
+            if (WriteWatch::Enabled()) watchScope.emplace(watchOrigin(0));
             guestMemory.RecordStagingCopies(*recorder);
         } catch (const std::exception& error) {
             std::fprintf(stderr, "[resources] staging copies of a reused build failed: %s\n", error.what());
@@ -8218,7 +8226,70 @@ bool ShaderResources::StorePages() const {
     return bda != nullptr && bda->StorePages();
 }
 
-void ShaderResources::MarkGpuWrites(Recorder& recorder) {
+WriteWatch::Origin ShaderResources::watchOrigin(std::uint64_t batch) const {
+    const auto program = watchedProgram != 0 ? watchedProgram : builtProgram != 0 ? builtProgram : stagePrograms.empty() ? 0 : stagePrograms.front();
+    return {watchedKind != nullptr ? watchedKind : drawBuild ? "draw" : "dispatch", program, batch};
+}
+
+WriteWatch::Origin ShaderResources::watchUse(std::uint64_t batch, std::uint64_t program, std::uint32_t token, const char* kind) {
+    watchedProgram = program;
+    watchedBatch = batch;
+    watchedKind = kind;
+    std::uint64_t spaceWatcher = WriteWatch::Listed(program) ? program : 0;
+    for (const auto stage : stagePrograms) {
+        if (program == 0 && spaceWatcher == 0 && WriteWatch::Listed(stage)) spaceWatcher = stage;
+    }
+    std::uint32_t element = 0;
+    for (const auto& allocation : allocations) {
+        if (!allocation.guest || allocation.size == 0) continue;
+        const auto watcher = program != 0 ? program : allocation.program;
+        if (WriteWatch::Listed(watcher)) WriteWatch::Watch(allocation.address, allocation.address + allocation.size, WriteWatch::Kind::Element, {watcher, batch, token, element});
+        ++element;
+    }
+    if (spaceWatcher != 0 && guestMemory.HoldsLease()) {
+        auto ranges = guestMemory.AddressRanges();
+        std::sort(ranges.begin(), ranges.end(), [](const auto& left, const auto& right) { return left.begin < right.begin; });
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> merged;
+        for (const auto& range : ranges) {
+            if (range.end <= range.begin) continue;
+            if (!merged.empty() && range.begin <= merged.back().second) merged.back().second = std::max(merged.back().second, range.end);
+            else merged.emplace_back(range.begin, range.end);
+        }
+        for (const auto& [begin, end] : merged) WriteWatch::Watch(begin, end, WriteWatch::Kind::Space, {spaceWatcher, batch, token, 0});
+    }
+    return watchOrigin(batch);
+}
+
+void ShaderResources::reportWatchedWrites(const WriteWatch::Origin& origin) const {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> elements;
+    std::int64_t element = 0;
+    for (const auto& allocation : allocations) {
+        if (!allocation.guest || allocation.size == 0) continue;
+        const auto index = element++;
+        if (!allocation.written) continue;
+        const std::pair<std::uint64_t, std::uint64_t> range{allocation.address, allocation.address + allocation.size};
+        elements.push_back(range);
+        WriteWatch::Report({"GPU write note", allocation.notedWritten ? "noted written (APS5_ALL_BUFFERS_WRITTEN)" : nullptr, origin.kind, watchedProgram != 0 ? watchedProgram : allocation.program, index, range.first, range.second, origin.batch});
+    }
+    for (const auto& range : guestMemory.Writes()) {
+        if (std::find(elements.begin(), elements.end(), range) != elements.end()) continue;
+        WriteWatch::Report({"GPU write note", "written range outside the elements", origin.kind, origin.program, -1, range.first, range.second, origin.batch});
+    }
+}
+
+void ShaderResources::WatchSynchronousUse() {
+    if (!WriteWatch::Enabled()) return;
+    const auto origin = watchUse(0, 0, 0, "synchronous draw");
+    reportWatchedWrites(origin);
+    if (!usesBda || bdaReadOnly) return;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> reachable;
+    guestMemory.AddressStores(reachable);
+    for (const auto& [begin, end] : reachable) WriteWatch::Report({"GPU address-store reach", nullptr, origin.kind, origin.program, -1, begin, end, origin.batch});
+}
+
+void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program, std::uint32_t token) {
+    std::optional<WriteWatch::OriginScope> watchScope;
+    if (WriteWatch::Enabled()) watchScope.emplace(watchUse(recorder.OpenSerial(), program, token, nullptr));
     if (bda != nullptr && recorder.Device() == context.device) bda->NoteUse(recorder.OpenSerial());
     // The ranges this use reads in place through their host imports (read-only and written elements
     // alike, and an address-based build's whole leased heaps), before the writes: a CPU store into
@@ -8238,11 +8309,16 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder) {
         storageTextures[index]->MarkDirty();
         static_cast<void>(DepthSurfaceStoreBack(context, *storageTextures[index]));
     }
+    if (watchScope) reportWatchedWrites(WriteWatch::CurrentOrigin());
     // Written sub-ranges of buffers the GPU copied out of a host import go back into it by the GPU,
     // recorded here after the work: those regions then need no CPU write-back (HasCopiedWrites),
     // and the note and mark below cover them like direct writes.
     if (inRun != nullptr && recorder.RunOpen() && guestMemory.HasGpuCopies()) {
-        recorder.AfterRun([inRun](Recorder& after) { inRun->guestMemory.RecordCopyBacks(after); });
+        recorder.AfterRun([inRun, origin = watchScope ? WriteWatch::CurrentOrigin() : WriteWatch::Origin{}](Recorder& after) {
+            std::optional<WriteWatch::OriginScope> scope;
+            if (origin.kind != nullptr) scope.emplace(origin);
+            inRun->guestMemory.RecordCopyBacks(after);
+        });
         guestMemory.MarkStagedWrites();
     } else {
         guestMemory.DeferCopyBacks(recorder);
@@ -8256,6 +8332,10 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder) {
         std::vector<std::pair<std::uint64_t, std::uint64_t>> reachable;
         guestMemory.AddressStores(reachable);
         recorder.NotePendingReach(reachable);
+        if (watchScope) {
+            const auto origin = WriteWatch::CurrentOrigin();
+            for (const auto& [begin, end] : reachable) WriteWatch::Report({"GPU address-store reach", nullptr, origin.kind, origin.program, -1, begin, end, origin.batch});
+        }
     }
     guestMemory.MarkDirectWrites();
     guestMemory.NoteCarriedShadows(recorder);
@@ -8453,6 +8533,19 @@ void ShaderResources::RecordLoopGuardReadback(VkCommandBuffer commands, Recorder
     RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
     if (setting.kib == 0) recorder.Keep(readback);
     else recorder.Keep(readback, readback->Bytes().size());
+    if (WriteWatch::Listed(dispatch.program)) {
+        std::vector<std::array<std::uint64_t, 4>> stamped;
+        for (const auto& element : elements) stamped.push_back({element.address, element.bytes, element.slot, element.copied});
+        bda->SetLoopGuardStamp([readback, stamped = std::move(stamped), watcher = WriteWatch::Watcher{dispatch.program, dispatch.batch, dispatch.token, 0}] {
+            const auto bytes = readback->Bytes();
+            for (std::size_t index = 0; index < stamped.size(); ++index) {
+                const auto& [address, size, slot, copied] = stamped[index];
+                auto element = watcher;
+                element.element = static_cast<std::uint32_t>(index);
+                WriteWatch::Stamp(element, address, size, bytes.subspan(static_cast<std::size_t>(slot), static_cast<std::size_t>(copied)));
+            }
+        });
+    }
     bda->SetLoopGuardReport([readback, elements = std::move(elements), dispatch = std::move(dispatch), &setting] {
         const auto bytes = readback->Bytes();
         std::array<std::uint32_t, 3> groups = dispatch.groups;
@@ -8489,6 +8582,8 @@ void ShaderResources::RecordLoopGuardReadback(VkCommandBuffer commands, Recorder
 }
 
 void ShaderResources::WriteBackBuffers() {
+    std::optional<WriteWatch::OriginScope> watchScope;
+    if (WriteWatch::Enabled()) watchScope.emplace(watchOrigin(watchedBatch));
     std::exception_ptr unaligned;
     if (bda) {
         try {

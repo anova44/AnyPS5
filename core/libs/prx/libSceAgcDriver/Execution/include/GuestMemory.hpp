@@ -268,6 +268,8 @@ std::function<bool()> YieldToGpuMutexWaiters(std::function<bool()> stop);
 // work the hold deferred to run without it (the recorder's release of the objects completed batches
 // kept). One hook, set once; it must not take GpuMutex itself.
 void SetGpuUnlockHook(void (*hook)());
+void SetGuestLabelStoreHook(void (*hook)(std::uint64_t address, std::size_t bytes));
+void NoteGuestLabelStore(std::uint64_t address, std::size_t bytes);
 std::uint64_t GpuHoldSerial();
 // Debug aid (APS5_ASSERT_GPU_LOCK=1): aborts with a [lock] line naming `where` when the calling
 // thread does not hold GpuMutex. Recording, submits, command batches and the detiler's pools must

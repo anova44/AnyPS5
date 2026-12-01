@@ -3880,10 +3880,19 @@ bool GpuMutexType::try_lock() {
 
 namespace {
 std::atomic<void (*)()> gpuUnlockHook{nullptr};
+std::atomic<void (*)(std::uint64_t, std::size_t)> guestLabelStoreHook{nullptr};
 }
 
 void SetGpuUnlockHook(void (*hook)()) {
     gpuUnlockHook.store(hook, std::memory_order_release);
+}
+
+void SetGuestLabelStoreHook(void (*hook)(std::uint64_t address, std::size_t bytes)) {
+    guestLabelStoreHook.store(hook, std::memory_order_release);
+}
+
+void NoteGuestLabelStore(std::uint64_t address, std::size_t bytes) {
+    if (auto* hook = guestLabelStoreHook.load(std::memory_order_acquire); hook != nullptr) hook(address, bytes);
 }
 
 std::uint64_t GpuHoldSerial() {
@@ -4759,6 +4768,7 @@ extern "C" void AgcDriverCheckGuestMemory_nid_postfix(const void* pointer, std::
 }
 
 extern "C" void AgcDriverStoreGuestLabel_nid_postfix(std::uint64_t* pointer, std::uint64_t value) {
+    AgcDriver::GuestMemory::NoteGuestLabelStore(reinterpret_cast<std::uintptr_t>(pointer), sizeof(*pointer));
     AgcDriver::GuestMemory::StoreOwnBytes(reinterpret_cast<std::uintptr_t>(pointer), sizeof(*pointer), [&](std::span<std::byte> image) {
         AgcDriver::GuestMemory::CheckRange(pointer, sizeof(*pointer), std::atomic_ref<std::uint64_t>::required_alignment, true);
         std::atomic_ref(*pointer).store(value, std::memory_order_release);

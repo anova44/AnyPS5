@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetTransfer.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/WriteWatch.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include <vector>
@@ -25,6 +26,7 @@ void WriteColorTarget(const ColorTarget& target, std::span<const std::byte> sour
     PerformanceTimer timing("ColorTarget.Write");
     const ColorTargetLayout layout(target.extent.width, target.extent.height, target.tileMode, target.elementBytes, target.pipeBankXor);
     Require(target.bytes == layout.Bytes() && source.size() == layout.LinearBytes(), "color target transfer size mismatch");
+    WriteWatch::ReportStore("color target store-back", "by the CPU", target.address, layout.Bytes());
     if (ColorTileModeIsLinear(target.tileMode) && layout.Bytes() == layout.LinearBytes()) {
         GuestMemory::Write(target.address, source, layout.Alignment());
         return;

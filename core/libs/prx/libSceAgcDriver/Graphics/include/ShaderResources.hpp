@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/BdaResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Sampler.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/WriteWatch.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include "Recompiler.hpp"
 #include "IntermediateRepresentation/IrMetadata/ResourcePlan.hpp"
@@ -302,7 +303,8 @@ public:
     // Deferred completion: MarkGpuWrites registers the results the recorded work leaves on the GPU
     // (storage images stay there; buffer ranges are noted so CPU reads wait); WriteBackBuffers runs
     // once the work completed.
-    void MarkGpuWrites(Recorder& recorder);
+    void MarkGpuWrites(Recorder& recorder, std::uint64_t program = 0, std::uint32_t token = 0);
+    void WatchSynchronousUse();
     void WriteBackBuffers();
     // Whether WriteBackBuffers has anything the CPU must see (copied written buffers, BDA faults).
     bool NeedsCompletion() const { return (bda != nullptr && faultChecks) || guestMemory.HasCopiedWrites(); }
@@ -523,6 +525,7 @@ private:
         bool oversized = false;
         std::uint32_t stride = 0;
         bool notedWritten = false;
+        std::uint64_t program = 0;
     };
     struct DataPatch {
         std::size_t allocation;
@@ -883,6 +886,13 @@ private:
     // the build (Complete() for a deferred one) is done, and reset then (forgetDeferredInputs).
     CompiledShader deferredCompute{};
     std::uint64_t builtProgram = 0;
+    std::vector<std::uint64_t> stagePrograms;
+    std::uint64_t watchedProgram = 0;
+    std::uint64_t watchedBatch = 0;
+    const char* watchedKind = nullptr;
+    WriteWatch::Origin watchUse(std::uint64_t batch, std::uint64_t program, std::uint32_t token, const char* kind);
+    WriteWatch::Origin watchOrigin(std::uint64_t batch) const;
+    void reportWatchedWrites(const WriteWatch::Origin& origin) const;
     std::span<const GuestMemorySnapshot> deferredSnapshots;
     // The deferred build is address-based: everything runs in Complete().
     bool lockedBuild = false;

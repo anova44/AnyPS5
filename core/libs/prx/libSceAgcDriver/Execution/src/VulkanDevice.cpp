@@ -24,6 +24,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/WriteWatch.hpp"
 #include "prx/libSceAgcDriver/Execution/include/BdaFeatures.hpp"
 #include "prx/libSceAgcDriver/Execution/include/HostReportSources.hpp"
 #include "prx/libSceAgcDriver/Execution/include/HostReportVulkan.hpp"
@@ -3415,6 +3416,20 @@ bool VulkanDevice::StoresPendingOver(std::uint64_t address, std::size_t bytes) c
 }
 
 int VulkanDevice::WriteLabelOnGpu(std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t stamp, std::uint32_t queue, bool reapFirst) {
+    const int reason = writeLabelOnGpu(address, bytes, stamp, queue, reapFirst);
+    if (!Graphics::WriteWatch::Enabled() || bytes.empty()) return reason;
+    static constexpr std::array<const char*, 8> routes{"on the GPU", "by the CPU at once, nothing is recorded", "by the CPU after a drain, behind a listed copied writer", "by the CPU, no host import (after a drain, or at once for a GPU-clock COPY_DATA)", "by the CPU after a drain, not storable on the GPU", "by the CPU at the reap of its batch, behind its completions (over a copied writer's range also recorded on the GPU first)", "by the CPU", "by the CPU after a sync, no host import"};
+    const auto* recorder = state->recorder.get();
+    const auto batch = recorder == nullptr ? 0 : reason == 5 && !recorder->Recording() ? recorder->Submissions() : recorder->OpenSerial();
+    Graphics::WriteWatch::Report({"label store", routes[static_cast<std::size_t>(reason) < routes.size() ? static_cast<std::size_t>(reason) : 6], nullptr, 0, -1, address, address + bytes.size(), batch}, [queue, stamp, packet = Graphics::WriteWatch::PacketText()](const Graphics::WriteWatch::Watcher&) {
+        char text[64];
+        std::snprintf(text, sizeof(text), ", queue 0x%x, stamp %llu", queue, static_cast<unsigned long long>(stamp));
+        return packet + text;
+    });
+    return reason;
+}
+
+int VulkanDevice::writeLabelOnGpu(std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t stamp, std::uint32_t queue, bool reapFirst) {
     static const bool storeAtLabel = Graphics::StorageTexture::StoreAtLabelRequested(std::getenv("APS5_STORE_AT_LABEL"));
     if (storeAtLabel) Graphics::StorageTexture::FlushAllPending("label", state->device);
     if (queue == 0) static_cast<void>(Graphics::StorageTexture::StoreDrawnLinear("label"));
@@ -3564,6 +3579,7 @@ bool VulkanDevice::DumpSamplesOnGpu(std::uint64_t address, std::uint32_t blocks)
     if (!recorder.DumpSamples(import->address + (address - import->base), address, blocks)) return false;
     recorder.NotePendingWrite(address, bytes);
     GuestMemory::MarkWritten(address, bytes);
+    if (Graphics::WriteWatch::Enabled()) Graphics::WriteWatch::Report({"occlusion counter dump", "on the GPU", nullptr, 0, -1, address, address + bytes, recorder.OpenSerial()}, [](const Graphics::WriteWatch::Watcher&) { return Graphics::WriteWatch::PacketText(); });
     return true;
 }
 
@@ -3759,6 +3775,14 @@ bool VulkanDevice::FillBuffer(std::uint64_t address, std::size_t bytes, std::spa
     phase(recordMs);
     if (uniform) recorder.NotePendingWordFill(address, bytes, pattern[0]);
     else recorder.NotePendingWrite(address, bytes);
+    if (Graphics::WriteWatch::Enabled()) {
+        const auto origin = Graphics::WriteWatch::CurrentOrigin();
+        Graphics::WriteWatch::Report({"buffer fill", "on the GPU", origin.kind, origin.program, -1, address, address + bytes, recorder.OpenSerial()}, [pattern = std::array<std::uint32_t, 4>{pattern[0], pattern[1], pattern[2], pattern[3]}](const Graphics::WriteWatch::Watcher&) {
+            char text[80];
+            std::snprintf(text, sizeof(text), ", pattern %08x %08x %08x %08x", pattern[0], pattern[1], pattern[2], pattern[3]);
+            return text + Graphics::WriteWatch::PacketText();
+        });
+    }
     const auto generation = GuestMemory::MarkWritten(address, bytes);
     if (elideRepeats && generation != 0) {
         constexpr std::size_t RepeatedFillsKept = 256;
@@ -3887,6 +3911,18 @@ bool VulkanDevice::GpuCopyPossible(std::uint64_t destination, std::uint64_t sour
 }
 
 VulkanDevice::CopyOutcome VulkanDevice::CopyBuffer(std::uint64_t destination, std::uint64_t source, std::size_t bytes, std::size_t cpuMax, std::size_t gpuMax, std::size_t knownMax, std::uint64_t programAddress, std::uint32_t queue, const CopyWriterNote& noteWriter) {
+    const auto outcome = copyBuffer(destination, source, bytes, cpuMax, gpuMax, knownMax, programAddress, queue, noteWriter);
+    if (!Graphics::WriteWatch::Enabled() || state->recorder == nullptr || (outcome.path != 0 && outcome.path != 1 && outcome.path != 3)) return outcome;
+    const char* route = outcome.path == 0 ? "CPU copy" : outcome.path == 1 ? "GPU copy" : "storage image copy";
+    Graphics::WriteWatch::Report({programAddress != 0 ? "copy HLE" : "DMA_DATA copy", route, nullptr, programAddress, -1, destination, destination + bytes, state->recorder->OpenSerial()}, [source, packet = Graphics::WriteWatch::PacketText()](const Graphics::WriteWatch::Watcher&) {
+        char text[48];
+        std::snprintf(text, sizeof(text), " from 0x%llx", static_cast<unsigned long long>(source));
+        return text + packet;
+    });
+    return outcome;
+}
+
+VulkanDevice::CopyOutcome VulkanDevice::copyBuffer(std::uint64_t destination, std::uint64_t source, std::size_t bytes, std::size_t cpuMax, std::size_t gpuMax, std::size_t knownMax, std::uint64_t programAddress, std::uint32_t queue, const CopyWriterNote& noteWriter) {
     CopyOutcome outcome{2, false, 0, CopyOutcome::None, false, false, 0, 0, 0, 0, false};
     if (!state->recorder || bytes == 0) return outcome;
     auto& recorder = *state->recorder;
@@ -6799,10 +6835,11 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
         const auto htileClear = *record.htileClear;
         recorder.ChangeUndoneOnDiscard([htileClear] { Graphics::ArmHtileDepthClear(htileClear.first, htileClear.second); }, [htileClear, htileDispatch] { Graphics::DiscardHtileDepthClear(*htileDispatch, htileClear.first, htileClear.second); });
     }
-    resources.MarkGpuWrites(recorder);
+    resources.MarkGpuWrites(recorder, record.programAddress, static_cast<std::uint32_t>(faultToken));
     if (record.htileClear.has_value()) {
         Graphics::QueueHtileDepthClear(*htileDispatch, record.htileClear->first, record.htileClear->second);
         recorder.NotePendingWrite(record.htileClear->first, record.htileClear->second);
+        if (Graphics::WriteWatch::Enabled()) Graphics::WriteWatch::Report({"HTILE depth clear", "on the GPU", "dispatch", record.programAddress, -1, record.htileClear->first, record.htileClear->first + record.htileClear->second, recorder.OpenSerial()});
     }
     recordStep(PhaseRecordMarks);
     // Only copied written buffers (and BDA fault checks) need work once the GPU is done; without them

@@ -63,6 +63,7 @@ public:
     };
     void SetSrtGuards(std::vector<SrtGuardFaults> guards);
     void SetLoopGuardReport(std::function<void()> report) { loopGuardReport = std::move(report); }
+    void SetLoopGuardStamp(std::function<void()> stamp) { loopGuardStamp = std::move(stamp); }
     // APS5_PROFILE_DRAW: page tables served from the per-device cache and built anew (cumulative),
     // and how many recent tables the cache holds right now.
     struct TableCacheStats {
@@ -112,6 +113,7 @@ private:
     std::size_t tableBytes = 0;
     std::uint64_t tableGuardSerial = 0;
     std::function<void()> loopGuardReport;
+    std::function<void()> loopGuardStamp;
     std::vector<ImageTableFaults> imageTables;
     std::vector<std::pair<std::uint32_t, std::uint64_t>> stageShaders;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> imageTableRanges;

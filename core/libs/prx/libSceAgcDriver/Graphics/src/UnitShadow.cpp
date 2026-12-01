@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/WriteWatch.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/UnitShadow.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/SlimMutex.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
@@ -304,6 +305,9 @@ bool recordCopiesOnCpu(const UnitShadow& shadow, const std::vector<SlabCopies>& 
     Recorder::CountBarriers(Recorder::CommandClass::ShadowPublish);
     recorder->EndGpuTiming(timing, bytes);
     recorder->NotePendingWrites(ranges);
+    if (WriteWatch::Enabled()) {
+        for (const auto& [first, last] : ranges) WriteWatch::Report({"unit shadow publish", "through a host buffer, stored by the CPU at the reap of its batch", nullptr, 0, -1, first, last, recorder->OpenSerial()});
+    }
     recorder->OnComplete([host, pieces = std::move(pieces), checked] {
         host->Invalidate();
         for (const auto& piece : pieces) {
@@ -361,6 +365,9 @@ void recordCopies(const UnitShadow& shadow, const std::vector<SlabCopies>& copie
     for (const auto& entry : copies) recorder->Keep(entry.slab);
     // CPU readers reach the import's bytes only after the hook's SyncThrough waits by this note.
     recorder->NoteStampedWrites(ranges);
+    if (WriteWatch::Enabled()) {
+        for (const auto& [first, last] : ranges) WriteWatch::Report({"unit shadow publish", "into the import on the GPU", nullptr, 0, -1, first, last, recorder->OpenSerial()});
+    }
 }
 
 // APS5_SHADOW_VERIFY=1: the published bytes read back from the slabs equal the guest bytes.

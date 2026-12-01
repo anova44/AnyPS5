@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Graphics/include/GpuColorTransfer.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/WriteWatch.hpp"
 #include "prx/libSceAgcDriver/Graphics/shaders/ColorTransfer_spv.h"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PqToSdr.hpp"
@@ -180,6 +181,7 @@ void GpuColorTransfer::WriteBack(std::uint64_t address) {
     Require(tiled != nullptr, "color transfer is not prepared for writeback");
     Require(elementBytes == 4u, "color transfer cannot write 16-bit float texels back to the guest");
     const ColorTargetLayout layout(width, height, mode, elementBytes);
+    WriteWatch::ReportStore("color target store-back", "tiled on the GPU, stored by the CPU", address, tiled->Bytes().size());
     GuestMemory::Write(address, tiled->Bytes(), layout.Alignment());
 }
 
