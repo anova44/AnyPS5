@@ -125,6 +125,8 @@ public:
         std::size_t maxIdleTables = 4096u;
         bool lateBinding = false;
         bool sweepWatched = false;
+        bool lateLines = false;
+        std::uint64_t lateLinePeriodNanoseconds = 10'000'000'000ull;
     };
 
     struct Counts {
@@ -200,6 +202,7 @@ public:
         std::uint64_t sweepNanoseconds = 0;
         std::uint64_t maxServeNanoseconds = 0;
         std::uint64_t unwaitedPresents = 0;
+        std::uint64_t lateLines = 0;
     };
 
     TextureService(BindlessTable& table, std::shared_ptr<BindlessResolver> resolver, std::shared_ptr<BindlessMemory> memory, Options options);
