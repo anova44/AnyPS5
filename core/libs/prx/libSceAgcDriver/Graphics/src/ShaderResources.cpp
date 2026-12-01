@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <cerrno>
 #include <memory>
 #include <mutex>
 #include <array>
@@ -32,6 +33,7 @@
 #include <exception>
 #include <functional>
 #include <stdexcept>
+#include <string_view>
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PageDigest.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
@@ -2931,6 +2933,7 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
                 Binding item{{binding.binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, binding.count, flags, nullptr}, {}};
                 if (binding.role == ShaderRecompiler::DescriptorRole::GuestBuffers) {
                     Require(binding.guestDescriptor.size() == static_cast<std::uint64_t>(binding.count) * 4, "guest buffer descriptor must contain four DWORDs per array element");
+                    const bool noteWritten = AllBuffersWritten(shader.programAddress);
                     for (std::uint32_t element = 0; element < binding.count; ++element) {
                         // An element the recompiler did not classify (a producer without the
                         // vector) counts as written, like imageWritten below.
@@ -2939,7 +2942,7 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
                         const bool read = element < binding.bufferRead.size() && binding.bufferRead[element];
                         const std::uint32_t extent = element < binding.bufferExtent.size() ? binding.bufferExtent[element] : 0u;
                         const std::uint32_t readBound = element < binding.bufferReadBound.size() ? binding.bufferReadBound[element] : 0u;
-                        const auto index = addGuestBuffer(std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 4, 4), target, indexAddress, indexBytes, written, atomic, read, extent, readBound);
+                        const auto index = addGuestBuffer(std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 4, 4), target, indexAddress, indexBytes, written, atomic, read, extent, readBound, noteWritten);
                         const bool classified = element < binding.bufferWritten.size() && element < binding.bufferRead.size() && element < binding.bufferAtomic.size();
                         allocations[index].writeOnly = classified && allocations[index].guest && allocations[index].written && binding.bufferWritten[element] && !read && !atomic;
                         const auto& push = shader.program->pushConstants;
@@ -3497,10 +3500,71 @@ bool LoopGuardEnabled() {
     return enabled;
 }
 
+struct AllWrittenPrograms {
+    bool every = false;
+    std::vector<std::uint64_t> programs;
+};
+
+std::string_view TrimBlanks(std::string_view text) {
+    const auto begin = text.find_first_not_of(" \t");
+    if (begin == std::string_view::npos) return {};
+    return text.substr(begin, text.find_last_not_of(" \t") - begin + 1);
 }
 
+const AllWrittenPrograms& AllWrittenSetting() {
+    static const AllWrittenPrograms setting = [] {
+        AllWrittenPrograms parsed;
+        const char* value = std::getenv("APS5_ALL_BUFFERS_WRITTEN");
+        if (value == nullptr) return parsed;
+        const std::string_view text = TrimBlanks(value);
+        bool listed = true;
+        for (std::size_t begin = 0; begin <= text.size() && listed;) {
+            const auto end = std::min(text.find(',', begin), text.size());
+            const std::string entry(TrimBlanks(text.substr(begin, end - begin)));
+            char* parsedEnd = nullptr;
+            errno = 0;
+            const auto address = std::strtoull(entry.c_str(), &parsedEnd, 16);
+            listed = !entry.empty() && entry.find_first_not_of("0123456789abcdefABCDEFxX") == std::string::npos && parsedEnd == entry.c_str() + entry.size() && errno != ERANGE && address > 1u;
+            if (listed) parsed.programs.push_back(address);
+            begin = end + 1;
+        }
+        if (!listed) {
+            Require(text.find(',') == std::string_view::npos, "APS5_ALL_BUFFERS_WRITTEN=\"" + std::string(value) + "\" is neither a value without a program list (every buffer) nor a comma-separated list of hex program addresses");
+            parsed.programs.clear();
+            parsed.every = true;
+            std::fprintf(stderr, "[gpu] APS5_ALL_BUFFERS_WRITTEN=\"%s\": every shader buffer element of every program is noted as written\n", value);
+            return parsed;
+        }
+        std::string programs;
+        for (const auto program : parsed.programs) {
+            char name[24];
+            std::snprintf(name, sizeof(name), "%s0x%llx", programs.empty() ? "" : ", ", static_cast<unsigned long long>(program));
+            programs += name;
+        }
+        std::fprintf(stderr, "[gpu] APS5_ALL_BUFFERS_WRITTEN=\"%s\": only the guest buffer elements of programs %s are noted as written\n", value, programs.c_str());
+        return parsed;
+    }();
+    return setting;
+}
+
+bool ListedAllWritten(std::uint64_t programAddress) {
+    const auto& programs = AllWrittenSetting().programs;
+    return std::ranges::find(programs, programAddress) != programs.end();
+}
+
+}
+
+bool ShaderResources::AllBuffersWritten(std::uint64_t programAddress) {
+    return AllWrittenSetting().every || ListedAllWritten(programAddress);
+}
+
+bool ShaderResources::AllBuffersWrittenListed() {
+    return !AllWrittenSetting().programs.empty();
+}
+
+
 void ShaderResources::noteReusable() {
-    const bool spaceReusable = !htileClear.has_value() && drawBuild && usesBda && bdaReadOnly && !SpaceReuseDisabled() && guestMemory.SpaceOnly() && !guestMemory.HasCopiedWrites() && multisampleSources.empty() && !(bda != nullptr && LoopGuardEnabled());
+    const bool spaceReusable = !htileClear.has_value() && drawBuild && usesBda && bdaReadOnly && !SpaceReuseDisabled() && guestMemory.SpaceOnly() && !guestMemory.HasCopiedWrites() && multisampleSources.empty() && !(bda != nullptr && (LoopGuardEnabled() || loopGuardedProgram));
     // Taken whether or not the object turns out reusable: the lookups' records are this build's.
     captureValidation(spaceReusable);
     reusable = false;
@@ -3508,7 +3572,7 @@ void ShaderResources::noteReusable() {
     importsReconcilable = false;
     spaceReuse = false;
     directRegions.clear();
-    if (!spaceReusable && (htileClear.has_value() || guestMemory.HasCopiedWrites() || HoldsLease() || usesBda || !multisampleSources.empty() || (bda != nullptr && LoopGuardEnabled()))) return;
+    if (!spaceReusable && (htileClear.has_value() || guestMemory.HasCopiedWrites() || HoldsLease() || usesBda || !multisampleSources.empty() || (bda != nullptr && (LoopGuardEnabled() || loopGuardedProgram)))) return;
     static const bool noPerUseTemplates = std::getenv("APS5_NO_PER_USE_TEXTURE_TEMPLATES") != nullptr;
     const bool perUse = std::any_of(textures.begin(), textures.end(), [](const std::shared_ptr<Texture>& texture) { return texture != nullptr && texture->RefreshedPerUse(); });
     if (perUse && (noPerUseTemplates || spaceReusable || !recordsEveryTexture())) return;
@@ -3554,7 +3618,7 @@ std::uint64_t ShaderResources::DepthGuardRefusals() {
 bool ShaderResources::NeverReusable(std::span<const CompiledShader> shaders) {
     const bool loopGuard = LoopGuardEnabled();
     return std::any_of(shaders.begin(), shaders.end(), [loopGuard](const CompiledShader& shader) {
-        return shader.program != nullptr && std::any_of(shader.program->bindings.begin(), shader.program->bindings.end(), [&](const ShaderRecompiler::DescriptorBinding& binding) { return (binding.role == ShaderRecompiler::DescriptorRole::BdaPagetable && (SpaceReuseDisabled() || ShaderStoresThroughAddresses(shader.program->spirv))) || (loopGuard && binding.role == ShaderRecompiler::DescriptorRole::FaultBuffer); });
+        return shader.program != nullptr && std::any_of(shader.program->bindings.begin(), shader.program->bindings.end(), [&](const ShaderRecompiler::DescriptorBinding& binding) { return (binding.role == ShaderRecompiler::DescriptorRole::BdaPagetable && (SpaceReuseDisabled() || ShaderStoresThroughAddresses(shader.program->spirv))) || ((loopGuard || shader.program->loopGuarded) && binding.role == ShaderRecompiler::DescriptorRole::FaultBuffer); });
     });
 }
 
@@ -3621,7 +3685,7 @@ template<typename TVisitor>
 void VisitContentKey(const CompiledShader& shader, bool dataWords, bool movableBuffers, const TVisitor& visit) {
     Require(shader.program != nullptr, "missing compiled shader");
     const auto& program = *shader.program;
-    visit(dataWords ? 1u : 0u);
+    visit((dataWords ? 1u : 0u) | (ListedAllWritten(shader.programAddress) ? 2u : 0u));
     visit(static_cast<std::uint32_t>(shader.stage));
     visit(static_cast<std::uint32_t>(program.PipelineVariantId()));
     visit(static_cast<std::uint32_t>(program.PipelineVariantId() >> 32u));
@@ -3730,7 +3794,7 @@ bool LabelShaderKey(std::span<const std::uint32_t> key, std::size_t at, std::siz
         return true;
     };
     if (!label(at, 5, Component::Layout)) return false;
-    const bool dataWords = key[at] != 0;
+    const bool dataWords = (key[at] & 1u) != 0u;
     const auto bindings = key[at + 4];
     at += 5;
     for (std::uint32_t binding = 0; binding < bindings; ++binding) {
@@ -4094,7 +4158,7 @@ void LastRecordIndices(std::span<const void* const> logged, std::span<const void
 
 bool ShaderResources::keepsTemplateRecords() const {
     static const bool always = std::getenv("APS5_KEEP_TEMPLATE_RECORDS") != nullptr;
-    return always || !(usesBda || (usesFaultBuffer && LoopGuardEnabled()));
+    return always || !(usesBda || (usesFaultBuffer && (LoopGuardEnabled() || loopGuardedProgram)));
 }
 
 bool ShaderResources::recordsEveryTexture() const {
@@ -5392,7 +5456,7 @@ bool chargeShaderKey(ChurnCounts& profile, const ResourceCache::Key& key, std::s
         ++profile.layout;
         return true;
     }
-    const bool dataWords = key[at] != 0;
+    const bool dataWords = (key[at] & 1u) != 0u;
     const auto bindings = key[at + 4];
     at += 5;
     for (std::uint32_t binding = 0; binding < bindings; ++binding) {
@@ -6058,7 +6122,7 @@ static std::uint64_t ReadBoundBytes(const ShaderRecompiler::DescriptorBinding& b
     return ReadBoundBytes(declared, written, atomic, element < binding.bufferReadBound.size() ? binding.bufferReadBound[element] : 0u);
 }
 
-std::size_t ShaderResources::addGuestBuffer(std::span<const std::uint32_t> words, const ColorTarget* target, std::uint64_t indexAddress, std::size_t indexBytes, bool written, bool atomic, bool read, std::uint32_t extent, std::uint32_t readBound) {
+std::size_t ShaderResources::addGuestBuffer(std::span<const std::uint32_t> words, const ColorTarget* target, std::uint64_t indexAddress, std::size_t indexBytes, bool written, bool atomic, bool read, std::uint32_t extent, std::uint32_t readBound, bool noteWritten) {
     Require(words.size() == 4, "buffer descriptor must contain four DWORDs");
     const ShaderRecompiler::ShaderBufferResource descriptor{{words[0], words[1] & ~0x40000000u, words[2], words[3]}};
     Require(descriptor.Type() == 0u, "buffer descriptor uses an unsupported type");
@@ -6075,10 +6139,8 @@ std::size_t ShaderResources::addGuestBuffer(std::span<const std::uint32_t> words
     const auto declaredSize = BytesUpToTarget(address, declaredBytes, descriptor.Stride(), written ? nullptr : target);
     Require(target == nullptr || !overlap(address, declaredSize, target->MemoryAddress(), target->bytes), "shader buffer aliases the render target");
     const auto size = static_cast<std::size_t>(std::min(byteSize, declaredSize));
-    // APS5_ALL_BUFFERS_WRITTEN=1: every element is noted as written, as before bufferWritten existed.
-    static const bool allWritten = std::getenv("APS5_ALL_BUFFERS_WRITTEN") != nullptr;
     Require(!written || !overlap(address, size, indexAddress, indexBytes), "writable shader buffer aliases the index buffer");
-    written = written || allWritten;
+    written = written || noteWritten;
     const std::uint64_t recordBytes = descriptor.Stride() != 0 ? descriptor.Stride() : extent;
     const bool swept = (read || (context.discreteGpu && descriptor.Stride() != 0)) && dispatchThreads != 0 && recordBytes != 0 && dispatchThreads * recordBytes * 2u >= byteSize;
     if (written) guestMemory.AddWritable(address, size, atomic, swept);
@@ -8203,6 +8265,67 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder) {
 
 void ShaderResources::CheckFaults() const {
     if (bda) bda->CheckFault();
+}
+
+void ShaderResources::RecordLoopGuardReadback(VkCommandBuffer commands, Recorder& recorder, LoopGuardDispatch dispatch) {
+    if (bda == nullptr) return;
+    constexpr VkDeviceSize ArgumentBytes = 12;
+    constexpr VkDeviceSize ElementBytes = 64;
+    struct Element {
+        std::uint64_t address;
+        std::uint64_t bytes;
+        VkDeviceSize copied;
+    };
+    std::vector<Element> elements;
+    std::vector<std::pair<VkBuffer, VkBufferCopy>> copies;
+    for (const auto& allocation : allocations) {
+        if (!allocation.guest || allocation.size == 0) continue;
+        const VkDeviceSize slot = ArgumentBytes + elements.size() * ElementBytes;
+        VkBuffer source = VK_NULL_HANDLE;
+        VkDeviceSize offset = 0;
+        VkDeviceSize available = 0;
+        const auto copied = guestMemory.TransferSource(allocation.address, allocation.size, source, offset, available) ? std::min<VkDeviceSize>({ElementBytes, allocation.size, available}) : VkDeviceSize{0};
+        if (copied != 0) copies.push_back({source, {offset, slot, copied}});
+        elements.push_back({allocation.address, allocation.size, copied});
+    }
+    if (dispatch.argumentBuffer != VK_NULL_HANDLE) copies.push_back({dispatch.argumentBuffer, {dispatch.argumentOffset, 0, ArgumentBytes}});
+    auto readback = std::make_shared<Buffer>(context, static_cast<std::size_t>(ArgumentBytes + std::max<std::size_t>(elements.size(), 1u) * ElementBytes), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    std::memset(readback->Bytes().data(), 0, readback->Bytes().size());
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    const auto copy = context.Resolved(&DeviceFunctions::cmdCopyBuffer, "vkCmdCopyBuffer");
+    for (const auto& [source, region] : copies) copy(commands, source, readback->Handle(), 1, &region);
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+    recorder.Keep(readback);
+    bda->SetLoopGuardReport([readback, elements = std::move(elements), dispatch = std::move(dispatch)] {
+        const auto bytes = readback->Bytes();
+        std::array<std::uint32_t, 3> groups = dispatch.groups;
+        if (dispatch.argumentBuffer != VK_NULL_HANDLE) std::memcpy(groups.data(), bytes.data(), sizeof(groups));
+        std::fprintf(stderr, "[gpu] loop guard dispatch: program 0x%llx, groups %ux%ux%u", static_cast<unsigned long long>(dispatch.program), groups[0], groups[1], groups[2]);
+        if (dispatch.arguments != 0) std::fprintf(stderr, " (indirect at 0x%llx%s)", static_cast<unsigned long long>(dispatch.arguments), dispatch.argumentBuffer != VK_NULL_HANDLE ? ", as the dispatch read them" : ", not read back");
+        if (!dispatch.part.empty()) std::fprintf(stderr, ", %s", dispatch.part.c_str());
+        std::fprintf(stderr, ", token %u, batch %llu, %zu buffer elements, first %llu bytes of each copied after the dispatch\n", dispatch.token, static_cast<unsigned long long>(dispatch.batch), elements.size(), static_cast<unsigned long long>(ElementBytes));
+        for (std::size_t index = 0; index < elements.size(); ++index) {
+            const auto& element = elements[index];
+            std::string text;
+            if (element.copied == 0) {
+                text = " not copied: its GPU owner cannot be a transfer source";
+            } else {
+                const auto* data = bytes.data() + ArgumentBytes + index * ElementBytes;
+                char word[12];
+                for (VkDeviceSize at = 0; at + 4 <= element.copied; at += 4) {
+                    std::uint32_t value = 0;
+                    std::memcpy(&value, data + at, sizeof(value));
+                    std::snprintf(word, sizeof(word), " %08x", value);
+                    text += word;
+                }
+                for (auto at = element.copied & ~VkDeviceSize{3}; at < element.copied; ++at) {
+                    std::snprintf(word, sizeof(word), " %02x", static_cast<unsigned>(data[at]));
+                    text += word;
+                }
+            }
+            std::fprintf(stderr, "[gpu] loop guard buffer %zu at 0x%llx+0x%llx:%s\n", index, static_cast<unsigned long long>(element.address), static_cast<unsigned long long>(element.bytes), text.c_str());
+        }
+    });
 }
 
 void ShaderResources::WriteBackBuffers() {

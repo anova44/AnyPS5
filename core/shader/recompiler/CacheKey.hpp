@@ -94,6 +94,10 @@ public:
 private:
     static void appendInterface(std::vector<std::uint64_t>& key, const RecompileRequest& request) {
         if (NanSpeculationSuppressed(request.shader.codeAddress)) append(key, 0x6e616e73757070ull);
+        if (const auto limit = LoopGuardLimit(request.shader.codeAddress); limit != 0u) {
+            append(key, 0x6c6f6f7067756172ull);
+            append(key, limit);
+        }
         append(key, request.context.waveSize);
         append(key, request.context.userDataBaseRegister);
         append(key, request.context.userData.size());

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -268,6 +269,43 @@ bool ExactF32Arithmetic() {
         return text == nullptr || *text == '\0' || std::strcmp(text, "0") == 0;
     }();
     return exact;
+}
+
+std::uint32_t LoopGuardLimit(std::uint64_t codeAddress) {
+    struct Guarded {
+        std::vector<std::uint64_t> programs;
+        std::uint32_t limit = 0x400000u;
+    };
+    static const Guarded guarded = [] {
+        const auto trim = [](std::string_view text) {
+            const auto begin = text.find_first_not_of(" \t");
+            return begin == std::string_view::npos ? std::string_view{} : text.substr(begin, text.find_last_not_of(" \t") - begin + 1);
+        };
+        Guarded parsed;
+        const char* programs = std::getenv("APS5_LOOP_GUARD_PROGRAMS");
+        const std::string_view text = programs != nullptr ? trim(programs) : std::string_view{};
+        if (text.empty()) return parsed;
+        for (std::size_t begin = 0; begin <= text.size();) {
+            const auto end = std::min(text.find(',', begin), text.size());
+            const std::string entry(trim(text.substr(begin, end - begin)));
+            char* parsedEnd = nullptr;
+            errno = 0;
+            const auto address = std::strtoull(entry.c_str(), &parsedEnd, 16);
+            if (entry.empty() || entry.find_first_not_of("0123456789abcdefABCDEFxX") != std::string::npos || parsedEnd != entry.c_str() + entry.size() || errno == ERANGE) throw std::runtime_error("APS5_LOOP_GUARD_PROGRAMS: \"" + entry + "\" is not a hex program address");
+            parsed.programs.push_back(address);
+            begin = end + 1;
+        }
+        const char* limitValue = std::getenv("APS5_LOOP_GUARD_LIMIT");
+        if (const std::string limit(limitValue != nullptr ? trim(limitValue) : std::string_view{}); !limit.empty()) {
+            char* parsedEnd = nullptr;
+            errno = 0;
+            const auto value = std::strtoull(limit.c_str(), &parsedEnd, 0);
+            if (limit.front() == '-' || limit.front() == '+' || parsedEnd != limit.c_str() + limit.size() || errno == ERANGE || value == 0u || value > 0xffffffffull) throw std::runtime_error(std::string("APS5_LOOP_GUARD_LIMIT: \"") + limitValue + "\" is not a count of loop exit evaluations from 1 to 0xffffffff");
+            parsed.limit = static_cast<std::uint32_t>(value);
+        }
+        return parsed;
+    }();
+    return std::ranges::find(guarded.programs, codeAddress) != guarded.programs.end() ? guarded.limit : 0u;
 }
 
 DebugProbe DebugProbeConfig() {

@@ -863,6 +863,7 @@ void prepareInterface(const RecompileRequest& request, IrProgram& program) {
         program.Info().usesDma = true;
         program.Info().usesFaultBuffer = true;
     }
+    if (LoopGuardLimit(request.shader.codeAddress) != 0u) program.Info().usesFaultBuffer = true;
 }
 
 CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program) {
@@ -943,6 +944,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     targetOptions.spannedUnreachableVerify = request.target.spannedUnreachableVerify;
     targetOptions.bindlessImages = BindlessLowering(request);
     targetOptions.twoLaneSpanReadInline = request.target.twoLaneSpanReadInline;
+    targetOptions.loopGuardLimit = LoopGuardLimit(request.shader.codeAddress);
 
     constexpr SpirvEmitter spirvEmitter;
     CompiledShaderArtifact result;
@@ -967,6 +969,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     if (request.shader.stage == ShaderStage::Mesh && request.graphics) result.meshBarycentrics = request.graphics->meshBarycentrics;
     result.layerReplaySafe = LayerReplaySafe(program);
     result.bindlessHeap = BindlessLowering(request) && ResourceMaterializer::UsesBindlessImages(program.Info(), program.Resources().stage);
+    result.loopGuarded = targetOptions.loopGuardLimit != 0u;
     if (result.bindlessHeap) ResourceMaterializer::RegisterBindlessInterfaces(program.Info(), program.Resources().stage);
     result.stencilReplaySafe = (request.shader.stage == ShaderStage::Vertex || stencilReplay) && StencilReplaySafe(program, stencilReplay && StencilReplayNeedsStore(program, request.target.supportedCapabilities));
     result.bdaWrites = program.Info().bdaWrites;
@@ -1679,6 +1682,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
         .layerReplaySafe = artifact.layerReplaySafe,
         .stencilReferenceDword = artifact.stencilReferenceDword,
         .bindlessHeap = artifact.bindlessHeap,
+        .loopGuarded = artifact.loopGuarded,
         .variantId = artifact.variantId
     };
     for (const auto reg : variant.bindings.layout.userDataRegisters) {
@@ -2800,6 +2804,7 @@ std::string PatchedResultDifference(const RecompileResult& patched, const Recomp
         {"layerReplaySafe", patched.layerReplaySafe == full.layerReplaySafe},
         {"stencilReferenceDword", patched.stencilReferenceDword == full.stencilReferenceDword},
         {"bindlessHeap", patched.bindlessHeap == full.bindlessHeap},
+        {"loopGuarded", patched.loopGuarded == full.loopGuarded},
         {"variantId", patched.variantId == full.variantId},
         {"specialization", patched.specialization == full.specialization},
         {"specializationId", patched.specializationId == full.specializationId},

@@ -5,6 +5,7 @@
 #include "Recompiler.hpp"
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -60,6 +61,7 @@ public:
         std::vector<std::uint32_t> flattenedSrt;
     };
     void SetSrtGuards(std::vector<SrtGuardFaults> guards);
+    void SetLoopGuardReport(std::function<void()> report) { loopGuardReport = std::move(report); }
     // APS5_PROFILE_DRAW: page tables served from the per-device cache and built anew (cumulative),
     // and how many recent tables the cache holds right now.
     struct TableCacheStats {
@@ -108,6 +110,7 @@ private:
     mutable std::vector<GuestBufferMemory::StorePage> storePages;
     std::size_t tableBytes = 0;
     std::uint64_t tableGuardSerial = 0;
+    std::function<void()> loopGuardReport;
     std::vector<ImageTableFaults> imageTables;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> imageTableRanges;
     std::vector<SrtGuardFaults> srtGuards;

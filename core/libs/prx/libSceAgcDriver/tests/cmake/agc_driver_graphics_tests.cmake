@@ -233,6 +233,42 @@ if(BUILD_TESTING)
         set_tests_properties(agc_driver_fault_only_template_records agc_driver_fault_only_template_records_kept agc_driver_fault_only_template_records_loop_guard agc_driver_fault_only_template_records_loop_guard_kept PROPERTIES ENVIRONMENT_MODIFICATION
                 "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    set(allBuffersWrittenCases
+            "none|none"
+            "every|every|APS5_ALL_BUFFERS_WRITTEN=1"
+            "listed|listed|APS5_ALL_BUFFERS_WRITTEN=a952e00,0xA906200"
+            "listed_blanks|listed-blanks|APS5_ALL_BUFFERS_WRITTEN= a952e00 ,\t0xA906200 "
+            "space_separated|every|APS5_ALL_BUFFERS_WRITTEN=a952e00 a906200"
+            "invalid|invalid|APS5_ALL_BUFFERS_WRITTEN=a952e00,zz")
+    foreach(allBuffersWrittenCase IN LISTS allBuffersWrittenCases)
+        string(REPLACE "|" ";" allBuffersWrittenCase "${allBuffersWrittenCase}")
+        list(GET allBuffersWrittenCase 0 allBuffersWrittenName)
+        list(GET allBuffersWrittenCase 1 allBuffersWrittenMode)
+        list(LENGTH allBuffersWrittenCase allBuffersWrittenFields)
+        set(allBuffersWrittenEnvironment "ANYPS5_NO_SHADER_CACHE=1")
+        if(allBuffersWrittenFields GREATER 2)
+            list(GET allBuffersWrittenCase 2 allBuffersWrittenSetting)
+            string(APPEND allBuffersWrittenEnvironment ";${allBuffersWrittenSetting}")
+        endif()
+        set(allBuffersWrittenTest agc_driver_all_buffers_written_programs_${allBuffersWrittenName})
+        add_test(NAME ${allBuffersWrittenTest} COMMAND agc_driver_graphics_tests --all-buffers-written-programs ${allBuffersWrittenMode})
+        set_tests_properties(${allBuffersWrittenTest} PROPERTIES ENVIRONMENT "${allBuffersWrittenEnvironment}" SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 60)
+        if(allBuffersWrittenMode STREQUAL "every")
+            set_tests_properties(${allBuffersWrittenTest} PROPERTIES PASS_REGULAR_EXPRESSION "\\[gpu\\] APS5_ALL_BUFFERS_WRITTEN=\"[^\"]*\": every shader buffer element of every program is noted as written.*all buffers written program tests passed")
+        elseif(allBuffersWrittenMode MATCHES "^listed")
+            set_tests_properties(${allBuffersWrittenTest} PROPERTIES PASS_REGULAR_EXPRESSION "\\[gpu\\] APS5_ALL_BUFFERS_WRITTEN=\"[^\"]*\": only the guest buffer elements of programs 0xa952e00, 0xa906200 are noted as written.*all buffers written program tests passed")
+        else()
+            set_tests_properties(${allBuffersWrittenTest} PROPERTIES FAIL_REGULAR_EXPRESSION "APS5_ALL_BUFFERS_WRITTEN=\"[^\"]*\": ")
+        endif()
+        if(WIN32)
+            set_tests_properties(${allBuffersWrittenTest} PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+    endforeach()
+    add_test(NAME agc_driver_loop_guard_readback_barriers COMMAND agc_driver_graphics_tests --loop-guard-readback)
+    set_tests_properties(agc_driver_loop_guard_readback_barriers PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 60)
+    if(WIN32)
+        set_tests_properties(agc_driver_loop_guard_readback_barriers PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
     add_test(NAME agc_driver_pm4_failure COMMAND agc_driver_pm4_tests failure)
     set_tests_properties(agc_driver_pm4_failure PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77 TIMEOUT 30)
     set(pm4RingCases "ring|APS5_PM4_RING=4" "ring-dump-record|APS5_PM4_RING=64" "ring-empty|APS5_PM4_RING=16" "ring-disabled|APS5_PM4_RING=0" "ring-invalid|APS5_PM4_RING=4x" "ring-report|APS5_PM4_RING=2" "stall-watchdog|APS5_STALL_WATCHDOG_SECS=1"

@@ -1300,6 +1300,8 @@ void FillDrawResourceKey(const Context& context, std::span<const CompiledShader>
         } else if (auto words = memo.words.load(std::memory_order_acquire); words != nullptr) {
             memo.raw.store(words.get(), std::memory_order_release);
             key.insert(key.end(), words->begin(), words->end());
+        } else if (ShaderResources::AllBuffersWrittenListed()) {
+            ShaderResources::AppendContentKey(shader, true, MovableBuffers(), key);
         } else {
             ShaderResources::AppendContentKey(shader, true, MovableBuffers(), key);
             if (raw == nullptr) {

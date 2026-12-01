@@ -991,6 +991,7 @@ struct CompiledShaderArtifact {
     bool layerReplaySafe = false;
     std::uint32_t stencilReferenceDword = 0xffffffffu;
     bool bindlessHeap = false;
+    bool loopGuarded = false;
     std::uint64_t variantId = 0;
 };
 
@@ -1116,6 +1117,7 @@ void SetDebugProbeActive(bool active);
 [[nodiscard]] bool RayTracingStrict();
 [[nodiscard]] bool RayTracingMiss();
 [[nodiscard]] bool ExactF32Arithmetic();
+[[nodiscard]] std::uint32_t LoopGuardLimit(std::uint64_t codeAddress);
 struct NanSpeculationConfig {
     bool enabled = false;
     std::uint32_t stageMask = 0x7u;

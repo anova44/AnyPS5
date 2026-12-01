@@ -385,6 +385,19 @@ public:
     static std::size_t LookupLogCapacity();
     bool ChecksFaults() const { return bda != nullptr; }
     void CheckFaults() const;
+    struct LoopGuardDispatch {
+        std::uint64_t program = 0;
+        std::array<std::uint32_t, 3> groups{};
+        std::uint64_t arguments = 0;
+        VkBuffer argumentBuffer = VK_NULL_HANDLE;
+        VkDeviceSize argumentOffset = 0;
+        std::uint32_t token = 0;
+        std::uint64_t batch = 0;
+        std::string part;
+    };
+    void RecordLoopGuardReadback(VkCommandBuffer commands, Recorder& recorder, LoopGuardDispatch dispatch);
+    static bool AllBuffersWritten(std::uint64_t programAddress);
+    static bool AllBuffersWrittenListed();
     // `shaders` are the stages the object was built from, in build order (a recorded draw's vertex
     // and fragment stages, or one compute stage): their bindings are walked like the build did.
     // How a Revalidate proved (or refused) the object, for the [recipe] line: the proof path taken
@@ -574,7 +587,7 @@ private:
     // `written` is the element's DescriptorBinding::bufferWritten: a read-only element binds the
     // same way but is left out of the write set (no write-back, no pending-write note). `atomic`
     // is its bufferAtomic (see GuestBufferMemory::AddWritable).
-    std::size_t addGuestBuffer(std::span<const std::uint32_t> words, const ColorTarget* target, std::uint64_t indexAddress, std::size_t indexBytes, bool written, bool atomic, bool read, std::uint32_t extent, std::uint32_t readBound = 0);
+    std::size_t addGuestBuffer(std::span<const std::uint32_t> words, const ColorTarget* target, std::uint64_t indexAddress, std::size_t indexBytes, bool written, bool atomic, bool read, std::uint32_t extent, std::uint32_t readBound = 0, bool noteWritten = false);
     std::uint64_t guestBufferBytes(std::span<const std::uint32_t> words) const;
     std::size_t addDataBuffer(std::span<const std::uint32_t> words);
     void requireGuestBuffers(std::span<const MovedBuffer> moved = {}) const;
@@ -738,6 +751,7 @@ private:
     std::vector<std::uint64_t> multisampleSources;
     bool usesFaultBuffer = false;
     bool faultChecks = false;
+    bool loopGuardedProgram = false;
     VkDescriptorSetLayout _layout = VK_NULL_HANDLE;
     // Whether the layout is this object's own (no cache) and destroyed with it.
     bool ownsLayout = false;

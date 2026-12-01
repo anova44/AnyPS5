@@ -629,6 +629,7 @@ void encodeArtifact(Writer& writer, const CompiledShaderArtifact& result) {
     writer.Value(result.layerReplaySafe);
     writer.Value(result.stencilReferenceDword);
     writer.Value(result.bindlessHeap);
+    writer.Value(result.loopGuarded);
 }
 
 void decodeArtifact(Reader& reader, CompiledShaderArtifact& result) {
@@ -703,6 +704,7 @@ void decodeArtifact(Reader& reader, CompiledShaderArtifact& result) {
     reader.Value(result.layerReplaySafe);
     reader.Value(result.stencilReferenceDword);
     reader.Value(result.bindlessHeap);
+    reader.Value(result.loopGuarded);
     result.variantId = 0;
 }
 
@@ -1512,6 +1514,8 @@ constexpr std::string_view NeutralSwitches[] = {
     "APS5_DUMP_IR",
     "APS5_DUMP_SPIRV",
     "APS5_KEEP_SPECIALIZED_MIB",
+    "APS5_LOOP_GUARD_LIMIT",
+    "APS5_LOOP_GUARD_PROGRAMS",
     "APS5_NO_CODE_HASH_KEY",
     "APS5_NO_FAILURE_MEMO",
     "APS5_NO_MASKED_RESULT_MEMO",

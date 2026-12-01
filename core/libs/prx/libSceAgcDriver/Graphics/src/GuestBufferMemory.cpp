@@ -8414,6 +8414,17 @@ VkDescriptorBufferInfo GuestBufferMemory::Descriptor(std::uint64_t address, std:
     return {handle, offset - adjustment, range};
 }
 
+bool GuestBufferMemory::TransferSource(std::uint64_t address, std::size_t bytes, VkBuffer& buffer, VkDeviceSize& offset, VkDeviceSize& available) const {
+    std::uint32_t adjustment = 0;
+    const auto view = Descriptor(address, bytes, adjustment);
+    const auto* region = owner(address, address + bytes);
+    if (region->direct == nullptr && region->mirror != nullptr && region->mirror->resident == nullptr && !region->mirror->heap) return false;
+    buffer = view.buffer;
+    offset = view.offset + adjustment;
+    available = view.range > adjustment ? view.range - adjustment : 0u;
+    return available != 0u;
+}
+
 std::uint64_t GuestBufferMemory::ViewBytes(std::uint64_t bytes, std::uint32_t adjustment) {
     if (adjustment % 4 == 0) return bytes + adjustment;
     const auto dwords = adjustment / 4 + bytes / 4 + (adjustment % 4 + bytes % 4 + 3) / 4;

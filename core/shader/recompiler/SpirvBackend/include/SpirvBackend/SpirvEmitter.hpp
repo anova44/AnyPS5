@@ -57,6 +57,7 @@ struct SpirvTargetOptions {
     bool spannedUnreachableVerify = false;
     bool bindlessImages = false;
     bool twoLaneSpanReadInline = false;
+    std::uint32_t loopGuardLimit = 0;
 };
 
 struct SpirvEmitInfo {

@@ -6438,6 +6438,9 @@ struct MockVulkan {
     std::uint64_t fenceWaits = 0;
     struct BufferCopy { VkBuffer source; VkBuffer destination; VkBufferCopy region; };
     std::vector<BufferCopy> bufferCopies;
+    struct PipelineBarrier { VkPipelineStageFlags source; VkPipelineStageFlags destination; VkAccessFlags sourceAccess; VkAccessFlags destinationAccess; std::size_t copiesBefore; };
+    bool recordBarriers = false;
+    std::vector<PipelineBarrier> pipelineBarriers;
     struct ImageBufferCopy { VkImage image; VkBuffer buffer; VkBufferImageCopy region; bool fromImage; };
     std::vector<ImageBufferCopy> imageBufferCopies;
     std::set<VkImage> destroyedImages;
@@ -6868,7 +6871,16 @@ VKAPI_ATTR VkResult VKAPI_CALL mockQueueSubmit(VkQueue, std::uint32_t, const VkS
 VKAPI_ATTR void VKAPI_CALL mockCmdCopyBuffer(VkCommandBuffer, VkBuffer source, VkBuffer destination, std::uint32_t count, const VkBufferCopy* regions) {
     for (std::uint32_t index = 0; index < count; ++index) mock.bufferCopies.push_back({source, destination, regions[index]});
 }
-VKAPI_ATTR void VKAPI_CALL mockCmdPipelineBarrier(VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags, VkDependencyFlags, std::uint32_t, const VkMemoryBarrier*, std::uint32_t, const VkBufferMemoryBarrier*, std::uint32_t, const VkImageMemoryBarrier*) {}
+VKAPI_ATTR void VKAPI_CALL mockCmdPipelineBarrier(VkCommandBuffer, VkPipelineStageFlags source, VkPipelineStageFlags destination, VkDependencyFlags, std::uint32_t count, const VkMemoryBarrier* barriers, std::uint32_t, const VkBufferMemoryBarrier*, std::uint32_t, const VkImageMemoryBarrier*) {
+    if (!mock.recordBarriers) return;
+    VkAccessFlags sourceAccess = 0;
+    VkAccessFlags destinationAccess = 0;
+    for (std::uint32_t index = 0; index < count; ++index) {
+        sourceAccess |= barriers[index].srcAccessMask;
+        destinationAccess |= barriers[index].dstAccessMask;
+    }
+    mock.pipelineBarriers.push_back({source, destination, sourceAccess, destinationAccess, mock.bufferCopies.size()});
+}
 VKAPI_ATTR void VKAPI_CALL mockCmdBeginQuery(VkCommandBuffer, VkQueryPool, std::uint32_t, VkQueryControlFlags) {}
 VKAPI_ATTR void VKAPI_CALL mockCmdEndQuery(VkCommandBuffer, VkQueryPool, std::uint32_t) {}
 VKAPI_ATTR VkResult VKAPI_CALL mockCreateQueryPool(VkDevice, const VkQueryPoolCreateInfo* info, const VkAllocationCallbacks*, VkQueryPool* pool) {
@@ -15926,7 +15938,120 @@ void faultOnlyTemplateRecordTests() {
         const bool kept = resources.DataWordsHash() == AgcDriver::Graphics::ShaderResources::DataWordsHash(stages[0]);
         Require(kept == (keep || !guarded), "a build's template data words were kept or dropped against its reusability");
     }
+    program.loopGuarded = true;
+    {
+        AgcDriver::Graphics::ShaderResources resources(context, stages, AgcDriver::Graphics::ColorTarget{}, 0, 0, 0, {});
+        Require(AgcDriver::Graphics::ShaderResources::NeverReusable(stages), "a fault-only build of a program listed in APS5_LOOP_GUARD_PROGRAMS was reusable");
+        Require(!resources.Reusable(), "a fault-only build of a program listed in APS5_LOOP_GUARD_PROGRAMS was reused");
+        Require(resources.NeedsCompletion(), "a fault-only build of a program listed in APS5_LOOP_GUARD_PROGRAMS skipped its fault check");
+        const bool kept = resources.DataWordsHash() == AgcDriver::Graphics::ShaderResources::DataWordsHash(stages[0]);
+        Require(kept == keep, "a loop-guarded program's template data words were kept or dropped against its reusability");
+    }
     Require(mock.live == 0, "the fault-only template record test leaked Vulkan objects");
+}
+
+void allBuffersWrittenProgramTests(std::string_view mode) {
+    using AgcDriver::Graphics::CompiledShader;
+    using AgcDriver::Graphics::DescriptorCache;
+    using AgcDriver::Graphics::ShaderResources;
+    constexpr std::uint64_t First = 0xa952e00u;
+    constexpr std::uint64_t Second = 0xa906200u;
+    constexpr std::uint64_t Unlisted = 0xa906300u;
+    const char* setting = std::getenv("APS5_ALL_BUFFERS_WRITTEN");
+    const std::string value = setting != nullptr ? setting : "";
+    Require(mode == "none" || mode == "every" || mode == "listed" || mode == "listed-blanks" || mode == "invalid", "unknown APS5_ALL_BUFFERS_WRITTEN test mode " + std::string(mode));
+    Require((setting == nullptr) == (mode == "none"), "the APS5_ALL_BUFFERS_WRITTEN test mode does not match the environment");
+    Require(mode != "listed-blanks" || (value.starts_with(' ') && value.ends_with(' ') && value.find('\t') != std::string::npos), "the blank-padded APS5_ALL_BUFFERS_WRITTEN list lost its spaces or tab before the test read it");
+    if (mode == "invalid") {
+        bool refused = false;
+        try {
+            static_cast<void>(ShaderResources::AllBuffersWritten(First));
+        } catch (const std::exception& error) {
+            refused = std::string_view(error.what()).find("APS5_ALL_BUFFERS_WRITTEN=\"" + value + "\"") != std::string_view::npos;
+        }
+        Require(refused, "a program list with an entry that is not a hex address was accepted");
+        return;
+    }
+    const bool listed = mode == "listed" || mode == "listed-blanks";
+    const bool every = mode == "every";
+    mock = MockVulkan{};
+    mock.allowCopies = true;
+    auto context = mockContext();
+    {
+        DescriptorCache cache(context);
+        context.descriptorCache = &cache;
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        ShaderRecompiler::RecompileResult program;
+        auto inputs = makeBinding(Role::GuestBuffers, 0, 1, vsharp(guestFirst.data(), 16));
+        inputs.bufferWritten = {false};
+        program.bindings.push_back(inputs);
+        const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(guestFirst.data()));
+        const CompiledShader unlisted{ShaderRecompiler::ShaderStage::Compute, &program, 0, nullptr, Unlisted};
+        for (const std::uint64_t programAddress : {First, Second, Unlisted, std::uint64_t{0}}) {
+            const bool expected = every || (listed && (programAddress == First || programAddress == Second));
+            const CompiledShader shader{ShaderRecompiler::ShaderStage::Compute, &program, 0, nullptr, programAddress};
+            Require(ShaderResources::AllBuffersWritten(programAddress) == expected, "APS5_ALL_BUFFERS_WRITTEN selected another set of programs");
+            ShaderResources resources(context, shader);
+            Require(resources.WritesOverlap(address, 16) == expected, "a read-only buffer element was noted as written for a program APS5_ALL_BUFFERS_WRITTEN does not select, or not noted for one it selects");
+            const bool keyedApart = ShaderResources::ContentKey(shader, false, true) != ShaderResources::ContentKey(unlisted, false, true);
+            Require(keyedApart == (listed && expected), "a build of a program APS5_ALL_BUFFERS_WRITTEN lists can serve another program's dispatch, or two unlisted programs' builds are keyed apart");
+        }
+        ShaderRecompiler::RecompileResult pixelProgram;
+        pixelProgram.bindings.push_back(inputs);
+        const CompiledShader unlistedPixel{ShaderRecompiler::ShaderStage::Fragment, &pixelProgram, 0, nullptr, Unlisted};
+        const CompiledShader listedPixel{ShaderRecompiler::ShaderStage::Fragment, &pixelProgram, 0, nullptr, First};
+        const AgcDriver::Graphics::State state{};
+        const AgcDriver::Pm4::DrawParameters draw{};
+        const auto first = AgcDriver::Graphics::DrawResourceContentKey(context, state, draw, std::span(&unlistedPixel, 1));
+        const auto memoized = AgcDriver::Graphics::DrawResourceContentKey(context, state, draw, std::span(&unlistedPixel, 1));
+        const auto other = AgcDriver::Graphics::DrawResourceContentKey(context, state, draw, std::span(&listedPixel, 1));
+        Require(!first.empty() && first == memoized, "an unlisted draw stage's resource key changed between two draws");
+        Require((other != memoized) == listed, "a draw stage of a program APS5_ALL_BUFFERS_WRITTEN lists shares its resource key with an unlisted program translated to the same result, or two draw stages are keyed apart without a list");
+    }
+    Require(mock.live == 0, "the APS5_ALL_BUFFERS_WRITTEN program test leaked Vulkan objects");
+}
+
+void loopGuardReadbackTests() {
+    using AgcDriver::Graphics::CompiledShader;
+    using AgcDriver::Graphics::DescriptorCache;
+    using AgcDriver::Graphics::Recorder;
+    using AgcDriver::Graphics::ShaderResources;
+    constexpr std::uint64_t Program = 0xa906200u;
+    mock = MockVulkan{};
+    mock.allowCopies = true;
+    auto context = mockContext();
+    context.limits.maxStorageBufferRange = 1u << 27;
+    {
+        DescriptorCache cache(context);
+        context.descriptorCache = &cache;
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        ShaderRecompiler::RecompileResult program;
+        program.bdaAbiVersion = ShaderRecompiler::BdaAbi::Version;
+        program.loopGuarded = true;
+        program.bindings.push_back(makeBinding(Role::GuestBuffers, 0, 1, vsharp(guestFirst.data(), 16)));
+        program.bindings.push_back({ShaderRecompiler::DescriptorKind::StorageBuffer, ShaderRecompiler::DescriptorRole::FaultBuffer, 0, 5, 1, {}, false});
+        const CompiledShader shader{ShaderRecompiler::ShaderStage::Compute, &program, 0, nullptr, Program};
+        ShaderResources resources(context, shader);
+        Recorder recorder(context);
+        recorder.Activate();
+        mock.bufferCopies.clear();
+        mock.pipelineBarriers.clear();
+        mock.recordBarriers = true;
+        ShaderResources::LoopGuardDispatch dispatch;
+        dispatch.program = Program;
+        dispatch.groups = {1, 1, 1};
+        resources.RecordLoopGuardReadback(reinterpret_cast<VkCommandBuffer>(std::uintptr_t{1}), recorder, dispatch);
+        mock.recordBarriers = false;
+        Require(mock.bufferCopies.size() == 1 && mock.bufferCopies.front().region.size == 16, "the loop guard readback did not copy the bound guest buffer element's first bytes");
+        Require(mock.pipelineBarriers.size() == 2, "the loop guard readback did not record one barrier before and one after its copies");
+        const auto& before = mock.pipelineBarriers.front();
+        const auto& after = mock.pipelineBarriers.back();
+        Require(before.copiesBefore == 0 && (before.source & VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) != 0 && (before.destination & VK_PIPELINE_STAGE_TRANSFER_BIT) != 0 && (before.sourceAccess & VK_ACCESS_SHADER_WRITE_BIT) != 0 && (before.destinationAccess & VK_ACCESS_TRANSFER_READ_BIT) != 0, "the loop guard readback can copy a buffer before the dispatch's writes to it are visible");
+        Require(after.copiesBefore == mock.bufferCopies.size() && (after.source & VK_PIPELINE_STAGE_TRANSFER_BIT) != 0 && (after.destination & VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) != 0, "a later command of the batch can overwrite a loop-guarded dispatch's buffers before the readback copies them");
+        Require((after.destination & VK_PIPELINE_STAGE_HOST_BIT) != 0 && (after.sourceAccess & VK_ACCESS_TRANSFER_WRITE_BIT) != 0 && (after.destinationAccess & VK_ACCESS_HOST_READ_BIT) != 0, "the loop guard readback is not made visible to the host that prints it");
+        recorder.Sync();
+    }
+    Require(mock.live == 0, "the loop guard readback test leaked Vulkan objects");
 }
 
 void commandStateTests() {
@@ -16388,6 +16513,16 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--fault-only-template-records") {
             faultOnlyTemplateRecordTests();
+            return 0;
+        }
+        if (argc == 3 && std::string_view(argv[1]) == "--all-buffers-written-programs") {
+            allBuffersWrittenProgramTests(argv[2]);
+            std::cout << "all buffers written program tests passed\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--loop-guard-readback") {
+            loopGuardReadbackTests();
+            std::cout << "loop guard readback tests passed\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--descriptor-cache") {
