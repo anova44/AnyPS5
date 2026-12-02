@@ -3034,6 +3034,13 @@ void Recorder::NoteSampledDraw(VkCommandBuffer commands) {
     if (open->sampleActive) open->samplesDrawn = true;
 }
 
+bool Recorder::NoteUncountedDraw(VkCommandBuffer commands) {
+    if (open == nullptr || !countingSamples || commands != open->commands) return true;
+    if (!segmentMode()) return !open->sampleActive;
+    if (open->segmentActive) endSegment(*open);
+    return true;
+}
+
 void Recorder::NoteDrawTraceToken(std::uint64_t token) noexcept {
     if (token == 0 || open == nullptr) return;
     try {

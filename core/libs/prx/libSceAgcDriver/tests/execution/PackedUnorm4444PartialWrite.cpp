@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/KeptPixelCounter.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderInputState.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
@@ -322,6 +323,7 @@ std::uint32_t Draw(AgcDriver::VulkanDevice& device, AgcDriver::Graphics::ColorTa
 #if ANYPS5_ENABLE_SPIRV_TOOLS
     ValidateKeptPixelModule(device.graphicsContext(), state, shaders, *pixelResult);
 #endif
+    if (AgcDriver::Graphics::KeptPixelCountPoint(device.graphicsContext(), state, shaders) != AgcDriver::Graphics::KeptPixelPoint::None) Require(AgcDriver::Graphics::ShadersWriteMemory(shaders), "a merge whose pixel program counts its samples writes no memory, so a separate alpha blend into a two-channel target could draw it and its count twice");
     device.Draw(state, draw, shaders);
     return color.partialWriteMask;
 }

@@ -14604,6 +14604,20 @@ public:
         return continued;
     }
 
+    bool DrawUncounted(Recorder& recorder) const {
+        const auto start = recorder.StartDrawPass(PassKey, false, false, PassAccess{});
+        const auto commands = start.commands;
+        if (!start.continued) {
+            recorder.PrepareSampleSlot();
+            begin(commands);
+        }
+        recorder.GraphicsState().BindPipeline(context, pipeline, 0);
+        const bool keptOut = recorder.NoteUncountedDraw(commands);
+        context.Function<PFN_vkCmdDraw>("vkCmdDraw")(commands, 3, 1, 0, 0);
+        recorder.LeaveRenderPassOpen(PassKey, Recorder::NoTiming, false, PassAccess{});
+        return keptOut;
+    }
+
     auto DrawSecondary(Recorder& recorder) const {
         const auto start = recorder.StartDrawPass(PassKey, false, false, PassAccess{}, true);
         if (!start.continued) begin(start.commands, true);
@@ -15358,6 +15372,47 @@ void keptPixelCellRuns(const Device& device) {
     }
     Require(refusal.find("one query per batch") != std::string::npos, "a recorder that counts samples with one query per batch gave a kept-pixel cell (" + refusal + ")");
     std::cout << "Recorder kept-pixel cell tests passed\n";
+}
+
+void uncountedDrawTests(const Device& device) {
+    if (!device.Graphics() || !device.GetContext().bufferDeviceAddress) {
+        std::cout << "the test queue has no graphics or buffer device addresses: uncounted draws not tested\n";
+        return;
+    }
+    auto context = device.GetContext();
+    CoverPass cover(context);
+    Recorder idle(context);
+    Require(cover.DrawUncounted(idle), "a recorder that counts no samples counted a draw kept out of the occlusion count");
+    idle.Submit();
+    idle.Sync();
+    Recorder recorder(context);
+    recorder.CountSamples();
+    if (!recorder.CellsAvailable()) {
+        std::cout << "occlusion samples are not counted in segments: uncounted draws not tested\n";
+        return;
+    }
+    recorder.Sync();
+    const auto base = recorder.SamplesTotal();
+    Require(!cover.Draw(recorder), "the first draw of the uncounted draw tests continued a pass");
+    Require(recorder.SegmentActive(), "a counted draw opened no occlusion segment");
+    Require(cover.DrawUncounted(recorder), "a recorder counting samples in segments did not keep a draw out of the count");
+    Require(!recorder.SegmentActive(), "an occlusion segment stayed open across a draw kept out of the count");
+    Require(cover.Draw(recorder), "a counted draw after an uncounted one did not continue its pass");
+    Require(cover.DrawUncounted(recorder) && cover.DrawUncounted(recorder), "a recorder counting samples in segments did not keep two draws out of the count");
+    recorder.Submit();
+    recorder.Sync();
+    const auto total = recorder.SamplesTotal() - base;
+    Require(total != 0, "the counted draws around uncounted ones were not counted");
+    if (context.occlusionQueryPrecise) Require(total == 2 * CoverPass::Samples, "two counted and three uncounted draws of one pass counted " + std::to_string(total) + " samples, not the " + std::to_string(2 * CoverPass::Samples) + " of the counted ones");
+    auto batchContext = context;
+    batchContext.bufferDeviceAddress = false;
+    Recorder batch(batchContext);
+    batch.CountSamples();
+    cover.Draw(batch);
+    Require(!cover.DrawUncounted(batch), "a recorder counting samples with one query per batch claimed to keep a draw inside its pass out of the count");
+    batch.Submit();
+    batch.Sync();
+    std::cout << "Recorder uncounted draw tests passed\n";
 }
 
 void discardActionTests(const Device& device) {
@@ -21209,6 +21264,7 @@ int main(int argc, char** argv) {
             }
             sampleDumpTests(device, recorder);
             keptPixelCellTests(device);
+            uncountedDrawTests(device);
             std::cout << "Occlusion counter dump tests passed\n";
             return 0;
         }
@@ -21492,6 +21548,7 @@ int main(int argc, char** argv) {
         discardActionTests(device);
         discardedSampleTests(device);
         keptPixelCellTests(device);
+        uncountedDrawTests(device);
         copiedDirectOrderingTests(device, recorder);
         copiedWriteBackTests(device, recorder);
         gpu.unlock();
