@@ -912,29 +912,14 @@ void CheckUmount2BackupModes() {
     SaveDataMountInfo info{};
     Check(sceSaveDataGetMountInfo(&mounted.mount_point, &info) == SaveDataErrorNotMounted, "umount2(0x10000) unmounts the save when backup copy fails");
 
-    for (const std::uint32_t unknownMode : {4u, 0x20000u, 0x10004u}) {
+    Check(sceSaveDataUmount2(2u, &missing) == SaveDataErrorNotMounted, "invalidate checks the mounted point");
+    for (const std::uint32_t unknownMode : {4u, 0x20000u, 0x10002u}) {
         Check(Umount2Throws(unknownMode, &missing), "umount2 throws on unknown mode " + std::to_string(unknownMode));
     }
 
     SaveDataDelete del{};
     del.dir_name = &name;
     Check(sceSaveDataDelete(&del) == 0, "umount2 backup save deletes cleanly");
-
-    SceSaveDataDirName commitName{};
-    std::memcpy(commitName.data, "umount2_commit", sizeof("umount2_commit"));
-    Check(sceSaveDataUmount2(2u, &missing) == SaveDataErrorNotMounted, "umount2(2) unmounted point is NOT_MOUNTED");
-    SaveDataMountResult committed{};
-    Check(MountSave(&commitName, MountReadWrite | MountCreate2, &committed), "umount2(2) save mounts with CREATE2");
-    WriteText(std::filesystem::path("_sd") / "umount2_commit" / "data.bin", "payload-commit");
-    Check(sceSaveDataUmount2(2u, &committed.mount_point) == 0, "umount2(2) succeeds");
-    Check(sceSaveDataGetMountInfo(&committed.mount_point, &info) == SaveDataErrorNotMounted, "umount2(2) unmounts the save");
-    SaveDataEvent commitEvent{};
-    Check(sceSaveDataGetEventResult(nullptr, &commitEvent) == SaveDataErrorNotFound, "umount2(2) does not post a backup event");
-    Check(!std::filesystem::exists(std::filesystem::path("_sd_backup") / "umount2_commit"), "umount2(2) does not back up the save");
-    Check(ReadText(std::filesystem::path("_sd") / "umount2_commit" / "data.bin") == "payload-commit", "umount2(2) keeps the written data");
-    SaveDataDelete commitDel{};
-    commitDel.dir_name = &commitName;
-    Check(sceSaveDataDelete(&commitDel) == 0, "umount2(2) save deletes cleanly");
 
     SceSaveDataDirName forceName{};
     std::memcpy(forceName.data, "umount2_force", sizeof("umount2_force"));
@@ -951,6 +936,54 @@ void CheckUmount2BackupModes() {
     SaveDataDelete forceDel{};
     forceDel.dir_name = &forceName;
     Check(sceSaveDataDelete(&forceDel) == 0, "umount2(1) save deletes cleanly");
+}
+
+void CheckTransactionInvalidation() {
+    SceSaveDataDirName name{};
+    std::memcpy(name.data, "transaction", sizeof("transaction"));
+    SaveDataPrepareParam prepare{};
+    prepare.resource = sceSaveDataCreateTransactionResource(0);
+    Check(prepare.resource > 0, "a transaction resource is created");
+    SaveDataMountResult mounted{};
+    Check(MountSave(&name, MountCreate2, &mounted), "the new empty save mounts");
+    const auto live = std::filesystem::path("_sd") / name.data;
+    Check(sceSaveDataPrepare(&mounted.mount_point, &prepare) == 0, "prepare the new save");
+    auto active = ResolveDiskPath_nid_no_patch(mounted.mount_point.data);
+    WriteText(active / "probe", "scratch");
+    Check(sceSaveDataUmount2(2, &mounted.mount_point) == 0, "unmount invalidates the prepared write");
+    Check(MountSave(&name, 1, &mounted), "the previously empty save can be reopened read-only");
+    Check(!std::filesystem::exists(ResolveDiskPath_nid_no_patch(mounted.mount_point.data) / "probe"), "the uncommitted file is absent after remount");
+    Check(sceSaveDataUmount2(0, &mounted.mount_point) == 0, "the read-only save unmounts");
+
+    Check(MountSave(&name, MountReadWrite, &mounted), "the same save can be prepared again");
+    Check(sceSaveDataPrepare(&mounted.mount_point, &prepare) == 0, "prepare the existing save");
+    active = ResolveDiskPath_nid_no_patch(mounted.mount_point.data);
+    WriteText(active / "keep", "committed");
+    SaveDataParam metadata{};
+    std::memcpy(metadata.title, "saved", sizeof("saved"));
+    Check(sceSaveDataSetParam(&mounted.mount_point, 0, &metadata, sizeof(metadata)) == 0, "metadata can be prepared");
+    SaveDataCommitParam commit{};
+    commit.resource = prepare.resource;
+    FailStep("transaction.place", 2);
+    Check(sceSaveDataCommit(&commit) == SaveDataErrorInternal, "failure while publishing metadata is reported");
+    ClearFailingStep();
+    Check(!std::filesystem::exists(live / "keep") && !std::filesystem::exists(live.string() + ".param"), "a failed commit retains the previous file and metadata state");
+    Check(sceSaveDataCommit(&commit) == 0, "the prepared transaction can be committed after a failed attempt");
+    Check(ReadText(live / "keep") == "committed", "the committed contents reach the save");
+    std::filesystem::remove(active / "keep");
+    WriteText(active / "probe", "another change");
+    std::memcpy(metadata.title, "dirty", sizeof("dirty"));
+    Check(sceSaveDataSetParam(&mounted.mount_point, 0, &metadata, sizeof(metadata)) == 0, "metadata can change after commit");
+    Check(sceSaveDataUmount2(2, &mounted.mount_point) == 0, "invalidate the changes made after commit");
+    Check(MountSave(&name, 1, &mounted), "reopen the last committed version");
+    active = ResolveDiskPath_nid_no_patch(mounted.mount_point.data);
+    Check(ReadText(active / "keep") == "committed" && !std::filesystem::exists(active / "probe"), "commit survives invalidate and the later changes disappear");
+    SaveDataParam reopened{};
+    Check(sceSaveDataGetParam(&mounted.mount_point, 0, &reopened, sizeof(reopened), nullptr) == 0 && std::strcmp(reopened.title, "saved") == 0, "committed metadata also survives invalidation");
+    Check(sceSaveDataUmount2(0, &mounted.mount_point) == 0, "the final read-only mount releases normally");
+    SaveDataEvent event{};
+    Check(sceSaveDataGetEventResult(nullptr, &event) == SaveDataErrorNotFound, "invalidation produces no backup event");
+    Check(sceSaveDataDeleteTransactionResource(prepare.resource) == 0, "the transaction resource releases");
 }
 
 void CheckMountCapacityAndLifecycle() {
@@ -1102,6 +1135,7 @@ int main() {
     CheckLinkedPaths();
     CheckBackupGuestErrors();
     CheckUmount2BackupModes();
+    CheckTransactionInvalidation();
     Check(sceSaveDataTerminate() == 0, "SaveData terminates");
     Check(sceSaveDataAbort() == SaveDataErrorNotInitialized, "abort post-terminate returns NOT_INITIALIZED");
     Check(sceSaveDataClearProgress() == SaveDataErrorNotInitialized, "clearProgress post-terminate returns NOT_INITIALIZED");
