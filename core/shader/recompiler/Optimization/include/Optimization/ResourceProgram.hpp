@@ -29,6 +29,7 @@ private:
 [[nodiscard]] IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparationContext* preparation);
 [[nodiscard]] std::uint64_t FrontEndBuilds();
 [[nodiscard]] std::shared_ptr<const IrResourcePlan> GetResourcePlan(const RecompileRequest& request);
+[[nodiscard]] std::uint64_t ResourcePlanBytes(const IrResourcePlan& plan);
 
 struct ResourceCapture {
     std::shared_ptr<const IrResourcePlan> plan;

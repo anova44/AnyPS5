@@ -54,6 +54,7 @@
 #include "Optimization/include/Optimization/VectorWindowStoreEliminator.hpp"
 #include "Optimization/include/Optimization/ShaderInfoCollector.hpp"
 #include "Optimization/include/Optimization/SrtWalker.hpp"
+#include "Optimization/include/Optimization/SrtWalker/SrtTape.hpp"
 #include "Optimization/include/Optimization/SsaBuilder.hpp"
 #include "Optimization/include/Optimization/TessellationLowering.hpp"
 #include "SpirvBackend/include/SpirvBackend/SpirvEmitter.hpp"
@@ -514,6 +515,7 @@ struct SourceEntry : std::enable_shared_from_this<SourceEntry> {
     std::uint64_t planShaderHash = 0;
     std::uint64_t planBytes = 0;
     std::uint64_t planUsed = 0;
+    bool planTapeCounted = false;
     bool nanSpeculated = false;
     bool runtimeCaptured = false;
     // A plan build that threw (an unsupported resource chain or control flow) is remembered and
@@ -620,13 +622,32 @@ std::atomic<std::uint64_t>& resourcePlanBudgetBytes() {
 std::uint64_t resourcePlanBytes(const IrResourcePlan& plan) {
     const auto bytes = [](const auto& values) { return static_cast<std::uint64_t>(values.capacity()) * sizeof(values[0]); };
     auto total = static_cast<std::uint64_t>(sizeof(IrResourcePlan)) + static_cast<std::uint64_t>(plan.valueStorage.Size()) * sizeof(IrValue) + static_cast<std::uint64_t>(plan.blockStorage.size()) * sizeof(IrBlock);
-    for (const auto& value : plan.valueStorage) {
-        if (value.Arguments().capacity() > IrOperands::InlineCapacity) total += static_cast<std::uint64_t>(value.Arguments().capacity()) * sizeof(IrValue*);
-        total += bytes(value.OperandUses());
-    }
+    for (const auto& value : plan.valueStorage) total += value.HeapBytes();
     total += bytes(plan.blockStorage) + bytes(plan.memoryInfo) + bytes(plan.descriptorSources) + bytes(plan.controlFlow) + bytes(plan.materializationSources) + bytes(plan.srtReads) + bytes(plan.guardedSrtSlots) + bytes(plan.cleanFlatSlots) + bytes(plan.pureFlatSlots);
+    for (const auto& source : plan.descriptorSources) {
+        total += bytes(source.requiredBlocks);
+        if (source.tableColumn.has_value()) total += bytes(source.tableColumn->keyDomains) + bytes(source.tableColumn->pointerHops);
+    }
+    for (const auto& block : plan.controlFlow) total += bytes(block.successors) + bytes(block.sources) + bytes(block.images) + bytes(block.flatSlots);
+    const auto& info = plan.info;
+    total += bytes(info.buffers) + bytes(info.images) + bytes(info.runtimeImageModes) + bytes(info.samplers) + bytes(info.sampledPairs) + bytes(info.inputs) + bytes(info.outputs);
+    for (const auto& modes : info.runtimeImageModes) total += bytes(modes);
+    const auto text = [](const std::string& value) { return value.capacity() > std::string().capacity() ? static_cast<std::uint64_t>(value.capacity()) + 1u : std::uint64_t{0}; };
+    for (const auto& input : info.inputs) total += text(input.debugName);
+    for (const auto& output : info.outputs) total += text(output.debugName);
     total += bytes(plan.compact.values) + bytes(plan.compact.arguments) + bytes(plan.compact.sourceDwords) + bytes(plan.compact.srtReads) + bytes(plan.compact.conditions);
+    if (plan.tapeSlot != nullptr) total += sizeof(SrtTapeSlot);
     return total;
+}
+
+void countPlanTape(SourceEntry& source) {
+    if (source.planTapeCounted) return;
+    const auto* tape = Detail::SrtTape::Compiled(*source.plan);
+    if (tape == nullptr) return;
+    const auto bytes = tape->Bytes();
+    source.planBytes += bytes;
+    source.planTapeCounted = true;
+    resourcePlans().heldBytes.fetch_add(bytes, std::memory_order_relaxed);
 }
 
 void holdPlan(SourceEntry& source) {
@@ -643,6 +664,7 @@ std::shared_ptr<const IrResourcePlan> takePlan(SourceEntry& source) {
     plans.heldBytes.fetch_sub(source.planBytes, std::memory_order_relaxed);
     plans.heldPlans.fetch_sub(1, std::memory_order_relaxed);
     source.planBytes = 0;
+    source.planTapeCounted = false;
     return std::exchange(source.plan, nullptr);
 }
 
@@ -815,6 +837,7 @@ std::shared_ptr<const IrResourcePlan> acquirePlan(const RecompileRequest& reques
             if (source->plan != nullptr || reloadPlan(*source)) {
                 if (runtimeCapture) source->runtimeCaptured = true;
                 source->planUsed = resourcePlans().clock.fetch_add(1, std::memory_order_relaxed) + 1u;
+                countPlanTape(*source);
                 return source->plan;
             }
         }
@@ -3535,6 +3558,11 @@ void SetResourcePlanReportHook(std::function<void()> hook) {
     auto& plans = resourcePlans();
     std::lock_guard lock(plans.reportMutex);
     plans.reportHook = std::move(hook);
+}
+
+std::uint64_t ResourcePlanBytes(const IrResourcePlan& plan) {
+    const auto* tape = Detail::SrtTape::Compiled(plan);
+    return resourcePlanBytes(plan) + (tape != nullptr ? tape->Bytes() : 0u);
 }
 
 ResourcePlanCounters ResourcePlanTotals() {

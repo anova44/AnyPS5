@@ -16,6 +16,7 @@
 #include "tests/CommandLineArgument.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -35,6 +36,8 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <new>
+#include <unordered_map>
 #include <vector>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -46,8 +49,126 @@
 #include <windows.h>
 #include <io.h>
 #include <fcntl.h>
+#include <malloc.h>
 #include "prx/libc/include/General.hpp"
 #endif
+
+namespace {
+
+template<typename T>
+struct LedgerAllocator {
+    using value_type = T;
+    LedgerAllocator() = default;
+    template<typename U>
+    LedgerAllocator(const LedgerAllocator<U>&) noexcept {}
+    T* allocate(std::size_t count) {
+        if (auto* memory = static_cast<T*>(std::malloc(count * sizeof(T)))) return memory;
+        throw std::bad_alloc();
+    }
+    void deallocate(T* memory, std::size_t) noexcept { std::free(memory); }
+    friend bool operator==(const LedgerAllocator&, const LedgerAllocator&) noexcept { return true; }
+};
+
+using AllocationLedger = std::unordered_map<const void*, std::size_t, std::hash<const void*>, std::equal_to<const void*>, LedgerAllocator<std::pair<const void* const, std::size_t>>>;
+
+thread_local AllocationLedger* allocationLedger = nullptr;
+
+void* recordAllocation(void* memory, std::size_t bytes) {
+    if (memory == nullptr) throw std::bad_alloc();
+    if (allocationLedger != nullptr) allocationLedger->emplace(memory, bytes);
+    return memory;
+}
+
+void recordRelease(const void* memory) {
+    if (allocationLedger != nullptr) allocationLedger->erase(memory);
+}
+
+void* allocateAligned(std::size_t bytes, std::size_t alignment) {
+#ifdef _WIN32
+    return _aligned_malloc(bytes, alignment);
+#else
+    return std::aligned_alloc(alignment, (bytes + alignment - 1u) / alignment * alignment);
+#endif
+}
+
+void releaseAligned(void* memory) {
+#ifdef _WIN32
+    _aligned_free(memory);
+#else
+    std::free(memory);
+#endif
+}
+
+template<typename TStep>
+std::uint64_t retainedBytes(TStep&& step) {
+    AllocationLedger ledger;
+    allocationLedger = &ledger;
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    try {
+        step();
+    } catch (...) {
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+        allocationLedger = nullptr;
+        throw;
+    }
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    allocationLedger = nullptr;
+    std::uint64_t bytes = 0;
+    for (const auto& [memory, size] : ledger) bytes += size;
+    return bytes;
+}
+
+}
+
+void* operator new(std::size_t bytes) {
+    return recordAllocation(std::malloc(bytes == 0u ? 1u : bytes), bytes);
+}
+
+void* operator new[](std::size_t bytes) {
+    return ::operator new(bytes);
+}
+
+void* operator new(std::size_t bytes, std::align_val_t alignment) {
+    return recordAllocation(allocateAligned(bytes == 0u ? 1u : bytes, static_cast<std::size_t>(alignment)), bytes);
+}
+
+void* operator new[](std::size_t bytes, std::align_val_t alignment) {
+    return ::operator new(bytes, alignment);
+}
+
+void operator delete(void* memory) noexcept {
+    recordRelease(memory);
+    std::free(memory);
+}
+
+void operator delete[](void* memory) noexcept {
+    ::operator delete(memory);
+}
+
+void operator delete(void* memory, std::size_t) noexcept {
+    ::operator delete(memory);
+}
+
+void operator delete[](void* memory, std::size_t) noexcept {
+    ::operator delete(memory);
+}
+
+void operator delete(void* memory, std::align_val_t) noexcept {
+    recordRelease(memory);
+    releaseAligned(memory);
+}
+
+void operator delete[](void* memory, std::align_val_t alignment) noexcept {
+    ::operator delete(memory, alignment);
+}
+
+void operator delete(void* memory, std::size_t, std::align_val_t alignment) noexcept {
+    ::operator delete(memory, alignment);
+}
+
+void operator delete[](void* memory, std::size_t, std::align_val_t alignment) noexcept {
+    ::operator delete(memory, alignment);
+}
 
 namespace {
 
@@ -3075,16 +3196,51 @@ void verifyPlanReport() {
 
 void verifyPlanMemory() {
     require(sizeof(IrValue) <= 136u, "plan memory: a plan value takes " + std::to_string(sizeof(IrValue)) + " bytes, more than the 136 a packed value needs");
+    std::shared_ptr<const SrtTapeSlot> slot;
+    const auto sharedOwner = retainedBytes([&] { slot = std::make_shared<const SrtTapeSlot>(); }) - sizeof(SrtTapeSlot);
+    IrBlock left(1u);
+    IrBlock right(2u);
+    IrValueArena values;
+    const auto operandBytes = retainedBytes([&] {
+        values.Reserve(3u);
+        auto& value = *values.Create(IrOpcode::ReadConst, IrType::U32, 0u);
+        auto& user = *values.Create(IrOpcode::ReadConst, IrType::U32, 1u);
+        auto& phi = *values.Create(IrOpcode::Phi, IrType::U32, 2u);
+        for (std::uint32_t operand = 0; operand < 5u; ++operand) user.AddArgument(&value);
+        for (std::uint32_t operand = 0; operand < 5u; ++operand) phi.AddPhiOperand(operand % 2u == 0u ? &left : &right, &value);
+    });
+    std::uint64_t valueHeapBytes = 0;
+    for (const auto& value : values) valueHeapBytes += value.HeapBytes();
+    require(valueHeapBytes != 0u && valueHeapBytes + 3u * sizeof(IrValue) == operandBytes, "plan memory: three values count " + std::to_string(valueHeapBytes) + " heap bytes for operands, uses and phi blocks that hold " + std::to_string(operandBytes - 3u * sizeof(IrValue)));
     std::vector<std::pair<std::string, std::vector<std::byte>>> payloads;
     payloads.emplace_back("hand-built plan", encodedPlan(handBuiltPlan()));
+    auto described = handBuiltPlan();
+    described.descriptorSources[0].requiredBlocks = {0u, 2u};
+    StageInput input;
+    input.debugName = "a stage input whose debug name outgrows a short string";
+    StageOutput longOutput;
+    longOutput.debugName = "a stage output whose debug name outgrows a short string";
+    StageOutput shortOutput;
+    shortOutput.index = 1u;
+    shortOutput.debugName = "short";
+    described.info.inputs = {input};
+    described.info.outputs = {longOutput, shortOutput};
+    payloads.emplace_back("hand-built plan with required blocks and stage names", encodedPlan(described));
     for (auto& fixture : planFixtures()) payloads.emplace_back(fixture.name, encodedPlan(*GetResourcePlan(fixture.Request(false))));
     std::size_t modes = 0;
     std::size_t arguments = 0;
     std::size_t nodes = 0;
+    std::uint64_t held = 0;
     for (const auto& [name, bytes] : payloads) {
-        IrResourcePlan decoded;
-        require(ShaderDiskCache::DecodePlan(bytes, decoded), name + ": the plan does not decode");
-        const auto plan = std::make_shared<const IrResourcePlan>(std::move(decoded));
+        IrResourcePlan warm;
+        require(ShaderDiskCache::DecodePlan(bytes, warm), name + ": the plan does not decode");
+        static_cast<void>(Detail::SrtTape::For(warm));
+        std::shared_ptr<const IrResourcePlan> plan;
+        const auto planBytes = retainedBytes([&] {
+            IrResourcePlan decoded;
+            static_cast<void>(ShaderDiskCache::DecodePlan(bytes, decoded));
+            plan = std::make_shared<const IrResourcePlan>(std::move(decoded));
+        });
         require(encodedPlan(*plan) == bytes, name + ": the plan changed in a round trip");
         require(plan->info.runtimeImageModes.size() == plan->info.images.size(), name + ": the decoded plan has no runtime modes for each image");
         for (std::size_t image = 0; image < plan->info.images.size(); ++image) {
@@ -3095,13 +3251,52 @@ void verifyPlanMemory() {
         }
         require(plan->compact.arguments.capacity() == plan->compact.arguments.size(), name + ": the compact plan's arguments hold " + std::to_string(plan->compact.arguments.capacity() - plan->compact.arguments.size()) + " unused entries");
         arguments += plan->compact.arguments.size();
-        if (const auto* tape = Detail::SrtTape::For(*plan); tape != nullptr) {
+        const auto counted = ResourcePlanBytes(*plan);
+        require(counted + 2u * sharedOwner == planBytes, name + ": the plan budget counts " + std::to_string(counted) + " bytes for a decoded plan that holds " + std::to_string(planBytes - 2u * sharedOwner));
+        const Detail::SrtTape* tape = nullptr;
+        const auto tapeBytes = retainedBytes([&] { tape = Detail::SrtTape::For(*plan); });
+        const auto countedTape = ResourcePlanBytes(*plan) - counted;
+        if (tape == nullptr) {
+            require(countedTape == 0u && tapeBytes == 0u, name + ": a plan without an SRT tape changed its counted bytes by " + std::to_string(countedTape) + " or held " + std::to_string(tapeBytes) + " bytes for it");
+        } else {
             require(tape->NodeCapacity() == tape->Nodes(), name + ": the SRT tape holds " + std::to_string(tape->NodeCapacity() - tape->Nodes()) + " unused nodes");
+            require(countedTape == tape->Bytes() && countedTape + sharedOwner == tapeBytes, name + ": the plan budget counts " + std::to_string(countedTape) + " bytes for an SRT tape that holds " + std::to_string(tapeBytes - sharedOwner));
             nodes += tape->Nodes();
         }
+        held += planBytes + tapeBytes;
     }
     require(modes != 0u && arguments != 0u && nodes != 0u, "plan memory: the fixtures hold no runtime image modes, compact arguments or tape nodes");
-    std::cout << "plan memory: " << payloads.size() << " decoded plans fit " << modes << " runtime image modes, " << arguments << " compact arguments and " << nodes << " tape nodes\n";
+
+    SetResourcePlanBudget(0u);
+    auto fixture = planFixtures().front();
+    fixture.waveSize = 32u;
+    fixture.code.insert(fixture.code.begin(), 0xbf80000cu);
+    fixture.codeAddress += 0x70000u;
+    const auto request = fixture.Request(true);
+    const auto before = ResourcePlanTotals();
+    auto plan = GetResourcePlan(request);
+    const auto loaded = ResourcePlanTotals();
+    require(loaded.heldPlans == before.heldPlans + 1u && loaded.heldBytes - before.heldBytes == ResourcePlanBytes(*plan), "plan memory budget: a held plan was not counted at its bytes");
+    const auto* tape = Detail::SrtTape::For(*plan);
+    require(tape != nullptr && ResourcePlanTotals().heldBytes == loaded.heldBytes, "plan memory budget: compiling the SRT tape changed the held bytes before the plan was used");
+    static_cast<void>(GetResourcePlan(request));
+    const auto used = ResourcePlanTotals();
+    require(used.heldBytes - loaded.heldBytes == tape->Bytes() && used.heldBytes - before.heldBytes == ResourcePlanBytes(*plan), "plan memory budget: the compiled SRT tape was not counted when its plan was used");
+    static_cast<void>(GetResourcePlan(request));
+    require(ResourcePlanTotals().heldBytes == used.heldBytes, "plan memory budget: the SRT tape was counted twice");
+    ShaderDiskCache::Flush();
+    plan.reset();
+    SetResourcePlanBudget(1u);
+    const auto evicted = ResourcePlanTotals();
+    require(evicted.evictions == used.evictions + 1u && evicted.heldPlans == before.heldPlans && evicted.heldBytes == before.heldBytes, "plan memory budget: evicting the plan did not release every byte it counted");
+    SetResourcePlanBudget(0u);
+    const auto reloaded = GetResourcePlan(request);
+    const auto reloadedTotals = ResourcePlanTotals();
+    require(reloadedTotals.reloads == evicted.reloads + 1u && Detail::SrtTape::Compiled(*reloaded) == nullptr && reloadedTotals.heldBytes - before.heldBytes == ResourcePlanBytes(*reloaded), "plan memory budget: the reloaded plan was not counted at its bytes");
+    const auto* reloadedTape = Detail::SrtTape::For(*reloaded);
+    static_cast<void>(GetResourcePlan(request));
+    require(reloadedTape != nullptr && ResourcePlanTotals().heldBytes - reloadedTotals.heldBytes == reloadedTape->Bytes(), "plan memory budget: the reloaded plan's SRT tape was not counted when the plan was used");
+    std::cout << "plan memory: " << payloads.size() << " decoded plans hold " << held << " bytes with " << modes << " runtime image modes, " << arguments << " compact arguments and " << nodes << " tape nodes, all counted\n";
 }
 
 void verifyPlanKey() {

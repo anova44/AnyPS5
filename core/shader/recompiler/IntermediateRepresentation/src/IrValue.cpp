@@ -97,6 +97,13 @@ const IrUseList& IrValue::OperandUses() const {
     return operandUses;
 }
 
+std::size_t IrValue::HeapBytes() const {
+    auto bytes = phiBlocks.capacity() * sizeof(IrBlock*);
+    if (arguments.capacity() > IrOperands::InlineCapacity) bytes += arguments.capacity() * sizeof(IrValue*);
+    if (operandUses.get_allocator().Arena() == nullptr) bytes += operandUses.capacity() * sizeof(IrUse);
+    return bytes;
+}
+
 void IrValue::MoveUsesToHeap() {
     if (operandUses.get_allocator().Arena() == nullptr) return;
     operandUses = IrUseList(operandUses.begin(), operandUses.end(), IrUseAllocator<IrUse>{});

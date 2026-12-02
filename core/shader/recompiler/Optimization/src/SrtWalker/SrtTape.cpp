@@ -321,6 +321,17 @@ const SrtTape* SrtTape::For(const IrResourcePlan& plan) {
     return static_cast<const SrtTape*>(slot->tape.get());
 }
 
+const SrtTape* SrtTape::Compiled(const IrResourcePlan& plan) {
+    const auto* slot = plan.tapeSlot.get();
+    if (slot == nullptr || !slot->ready.load(std::memory_order_acquire)) return nullptr;
+    return static_cast<const SrtTape*>(slot->tape.get());
+}
+
+std::uint64_t SrtTape::Bytes() const {
+    const auto bytes = [](const auto& values) { return static_cast<std::uint64_t>(values.capacity()) * sizeof(values[0]); };
+    return sizeof(SrtTape) + bytes(nodes) + bytes(sourceDwords) + bytes(flatRoots) + bytes(conditionRoots);
+}
+
 struct SrtTape::Frame {
     const SrtRuntime& runtime;
     std::uint64_t* values;
