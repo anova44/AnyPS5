@@ -8640,7 +8640,16 @@ void verifyBindlessTableFacts() {
             else column.addresses[key] = SecondBase + (100000u - key) * 32ull;
         }
     });
-    require(secondRuns(check(info, indirect, "indirect")) > 1, "bindless table facts: the indirect column kept no runs");
+    const auto indirectRuns = check(info, indirect, "indirect");
+    require(secondRuns(indirectRuns) > 1, "bindless table facts: the indirect column kept no runs");
+    const auto readdressed = second([&](ImageTableColumnSnapshot& column) {
+        column = indirect.tables.tables[1];
+        column.addresses[5u] = SecondBase + 70000u * 32ull;
+        std::fill_n(column.addresses.begin() + 30000, 10, 0u);
+    });
+    before = ResourceMaterializer::BindlessFacts();
+    require(check(info, readdressed, "readdressed indirect") != indirectRuns, "bindless table facts: other addresses for the same blocks of an indirect column kept its registrations");
+    counted(delta(before, ResourceMaterializer::BindlessFacts()), 3u, 0u, 1u, "an indirect column with the same blocks and other addresses");
     const auto pointer = second([&](ImageTableColumnSnapshot& column) { column.pointer = true; column.stride = 32u; });
     require(secondRuns(check(info, pointer, "pointer")) > 1, "bindless table facts: the pointer column kept no runs");
     const auto misaligned = second([&](ImageTableColumnSnapshot& column) { column.pointer = true; column.stride = 32u; column.base += 2u; });
@@ -8668,6 +8677,31 @@ void verifyBindlessTableFacts() {
     auto outside = info;
     outside.images[2].table = 7u;
     require(secondRuns(check(outside, snapshot, "table outside the snapshot")) == 0, "bindless table facts: an image whose table is outside the snapshot kept a run");
+
+    const auto alone = [&](const std::string& field, const std::function<void(ImageTableColumnSnapshot&)>& common, const std::function<void(ImageTableColumnSnapshot&)>& change) {
+        const auto base = second(common);
+        const auto changed = second([&](ImageTableColumnSnapshot& column) {
+            common(column);
+            change(column);
+        });
+        const auto baseRuns = check(info, base, field + " base");
+        before = ResourceMaterializer::BindlessFacts();
+        require(check(info, changed, "other " + field) != baseRuns, "bindless table facts: a column that differs only in its " + field + " kept the registrations");
+        counted(delta(before, ResourceMaterializer::BindlessFacts()), 3u, 0u, 1u, "a column that differs only in its " + field);
+    };
+    const auto same = [](ImageTableColumnSnapshot&) {};
+    alone("size", same, [](ImageTableColumnSnapshot& column) { column.size /= 2u; });
+    alone("addend", same, [](ImageTableColumnSnapshot& column) { column.addend = 32u; });
+    alone("offset", same, [](ImageTableColumnSnapshot& column) { column.offset = 32u; });
+    alone("stride", same, [](ImageTableColumnSnapshot& column) { column.stride = 128u; });
+    alone("pointer flag", [](ImageTableColumnSnapshot& column) { column.size /= 4u; }, [](ImageTableColumnSnapshot& column) { column.pointer = true; });
+    const auto tiny = second([&](ImageTableColumnSnapshot& column) { column = imageColumn(SecondBase, 64u, 32u, 0u); });
+    const auto tinyRuns = check(info, tiny, "64 keys");
+    auto crossed = info;
+    crossed.samplers[1].table = 1u;
+    before = ResourceMaterializer::BindlessFacts();
+    require(check(crossed, tiny, "samplers from an image table") != tinyRuns, "bindless table facts: samplers read from an image table did not change the registrations");
+    counted(delta(before, ResourceMaterializer::BindlessFacts()), 3u, 0u, 1u, "samplers read from a column cached for its runs");
 
     const auto firstReference = ResourceMaterializer::BindlessTablesReference(info, Stage, snapshot);
     const auto secondReference = ResourceMaterializer::BindlessTablesReference(info, Stage, cleared);
