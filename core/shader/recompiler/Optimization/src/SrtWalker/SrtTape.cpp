@@ -301,6 +301,7 @@ std::shared_ptr<const SrtTape> SrtTape::Compile(const IrResourcePlan& plan) {
     auto tape = std::make_shared<SrtTape>();
     SrtTapeCompiler compiler(plan, *tape);
     if (!compiler.Build()) return nullptr;
+    tape->nodes.shrink_to_fit();
     return tape;
 }
 

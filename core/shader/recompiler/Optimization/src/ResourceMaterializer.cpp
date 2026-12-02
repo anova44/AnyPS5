@@ -3482,7 +3482,10 @@ void ResourceMaterializer::ApplyStaticInterface(IrProgram& program, bool nativeS
 void ResourceMaterializer::PrepareImageModes(ShaderInfo& info) {
     info.runtimeImageModes.clear();
     info.runtimeImageModes.reserve(info.images.size());
-    for (const auto& image : info.images) info.runtimeImageModes.push_back(RuntimeImageModes(image));
+    for (const auto& image : info.images) {
+        info.runtimeImageModes.push_back(RuntimeImageModes(image));
+        info.runtimeImageModes.back().shrink_to_fit();
+    }
 }
 
 namespace {
@@ -3635,6 +3638,9 @@ void buildCompactPlan(IrResourcePlan& plan) {
     };
     try {
         compact.values.reserve(plan.valueStorage.Size());
+        std::size_t argumentCount = 0;
+        for (const auto& stored : plan.valueStorage) argumentCount += stored.ArgumentCount();
+        compact.arguments.reserve(argumentCount);
         for (const auto& stored : plan.valueStorage) {
             const auto* value = &stored;
             if (value->ArgumentCount() > 0xffu) return;

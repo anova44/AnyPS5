@@ -11,6 +11,7 @@
 #include "ControlFlow/RequestSerializer.hpp"
 #include "Optimization/RequestMemoryView.hpp"
 #include "Optimization/SrtWalker.hpp"
+#include "Optimization/SrtWalker/SrtTape.hpp"
 #include "IntermediateRepresentation/IrBlock.hpp"
 #include "tests/CommandLineArgument.hpp"
 #include <algorithm>
@@ -3072,6 +3073,36 @@ void verifyPlanReport() {
     require(later.evictions == 0u && later.reloads == 0u, "plan report: the interval after two overlapping reporters is not empty");
 }
 
+void verifyPlanMemory() {
+    std::vector<std::pair<std::string, std::vector<std::byte>>> payloads;
+    payloads.emplace_back("hand-built plan", encodedPlan(handBuiltPlan()));
+    for (auto& fixture : planFixtures()) payloads.emplace_back(fixture.name, encodedPlan(*GetResourcePlan(fixture.Request(false))));
+    std::size_t modes = 0;
+    std::size_t arguments = 0;
+    std::size_t nodes = 0;
+    for (const auto& [name, bytes] : payloads) {
+        IrResourcePlan decoded;
+        require(ShaderDiskCache::DecodePlan(bytes, decoded), name + ": the plan does not decode");
+        const auto plan = std::make_shared<const IrResourcePlan>(std::move(decoded));
+        require(encodedPlan(*plan) == bytes, name + ": the plan changed in a round trip");
+        require(plan->info.runtimeImageModes.size() == plan->info.images.size(), name + ": the decoded plan has no runtime modes for each image");
+        for (std::size_t image = 0; image < plan->info.images.size(); ++image) {
+            const auto& imageModes = plan->info.runtimeImageModes[image];
+            require(imageModes.capacity() == imageModes.size(), name + ": an image's runtime modes hold " + std::to_string(imageModes.capacity() - imageModes.size()) + " unused entries");
+            require(imageModes == ResourceMaterializer::RuntimeImageModes(plan->info.images[image]), name + ": an image's runtime modes differ from the modes of its resource");
+            modes += imageModes.size();
+        }
+        require(plan->compact.arguments.capacity() == plan->compact.arguments.size(), name + ": the compact plan's arguments hold " + std::to_string(plan->compact.arguments.capacity() - plan->compact.arguments.size()) + " unused entries");
+        arguments += plan->compact.arguments.size();
+        if (const auto* tape = Detail::SrtTape::For(*plan); tape != nullptr) {
+            require(tape->NodeCapacity() == tape->Nodes(), name + ": the SRT tape holds " + std::to_string(tape->NodeCapacity() - tape->Nodes()) + " unused nodes");
+            nodes += tape->Nodes();
+        }
+    }
+    require(modes != 0u && arguments != 0u && nodes != 0u, "plan memory: the fixtures hold no runtime image modes, compact arguments or tape nodes");
+    std::cout << "plan memory: " << payloads.size() << " decoded plans fit " << modes << " runtime image modes, " << arguments << " compact arguments and " << nodes << " tape nodes\n";
+}
+
 void verifyPlanKey() {
     auto fixtures = planFixtures();
     auto& fixture = fixtures[1];
@@ -3398,6 +3429,17 @@ int main(int argc, char** argv) {
             verifyEntryRoundTrip();
             verifyPlanRoundTrip();
             std::cout << "resource plan codec tests passed\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--plan-memory") {
+            const auto directory = std::filesystem::temp_directory_path() / ("aps5-plan-memory-" + std::to_string(std::random_device{}()));
+            std::filesystem::remove_all(directory);
+            setEnvironment("ANYPS5_NO_SHADER_CACHE", "0");
+            setPathEnvironment("ANYPS5_SHADER_CACHE_DIR", directory);
+            verifyPlanMemory();
+            ShaderRecompiler::ShaderDiskCache::Flush();
+            removeCacheDirectory(directory);
+            std::cout << "resource plan memory tests passed\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--artifact-codec") {
