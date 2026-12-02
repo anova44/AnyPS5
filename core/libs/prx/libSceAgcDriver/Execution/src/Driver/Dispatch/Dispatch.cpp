@@ -26,6 +26,7 @@
 #include <chrono>
 #include <array>
 #include <atomic>
+#include <bitset>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -33,6 +34,7 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 
 namespace AgcDriver::DriverDetail {
@@ -71,6 +73,33 @@ void KeepGiantSpirv(std::uint64_t specialization, const Words& words) {
     }
 }
 
+enum GiantColumnField : std::size_t { GiantColumnCount, GiantBase, GiantSize, GiantRecords, GiantKeys, GiantFault, GiantFlags, GiantLayout, GiantPointers, GiantPointerCount, GiantCodes, GiantRecordWords, GiantRecordCount, GiantRecordShape, GiantTBaseAddress, GiantTMetadataAddress, GiantReadRanges, GiantResourceViews, GiantAddresses, GiantColumnFields };
+
+struct GiantTableFields {
+    static constexpr std::array<const char*, GiantColumnFields> ColumnNames{"column count", "base", "size", "records", "keys", "fault", "flags", "layout", "pointers", "pointer count", "codes", "record words", "record count", "record shape", "T# base address", "T# metadata address", "read ranges", "resource views", "addresses"};
+    static constexpr std::array<const char*, 2> GroupNames{"table", "nested"};
+    static constexpr std::size_t RecordDwords = 8;
+    static constexpr std::size_t RecordCounts = 9;
+    static constexpr std::size_t GroupFields = GiantColumnFields + RecordDwords * RecordCounts;
+    static constexpr std::size_t Ranges = GroupNames.size() * GroupFields;
+    static constexpr std::size_t Shader = Ranges + 1;
+    static constexpr std::size_t Count = Shader + 1;
+
+    static constexpr std::size_t Column(std::size_t group, std::size_t field) { return group * GroupFields + field; }
+    static constexpr std::size_t RecordDword(std::size_t group, std::size_t dword, std::uint32_t dwordCount) { return group * GroupFields + GiantColumnFields + dword * RecordCounts + std::min<std::size_t>(dwordCount, RecordCounts - 1u); }
+    static std::string Name(std::size_t field) {
+        if (field == Ranges) return "ranges";
+        if (field == Shader) return "shader";
+        const std::string group = GroupNames[field / GroupFields];
+        const auto local = field % GroupFields;
+        if (local < GiantColumnFields) return group + " " + ColumnNames[local];
+        const auto record = local - GiantColumnFields;
+        return group + " record dword " + std::to_string(record / RecordCounts) + " of " + std::to_string(record % RecordCounts);
+    }
+};
+
+using GiantTableDiff = std::bitset<GiantTableFields::Count>;
+
 struct GiantSnapshotDiff {
     static constexpr std::size_t Classes = 14;
     static constexpr std::array<const char*, Classes> Names{"image address", "image other", "sampler", "buffer address", "buffer size", "buffer other", "user data values", "user data size", "flattened SRT values", "flattened SRT size", "uniform fill", "registered views", "image tables", "poison/generation"};
@@ -84,71 +113,84 @@ struct GiantSnapshotDiff {
     std::uint64_t tablesOnly = 0;
     std::uint64_t tablesAddressOnly = 0;
     std::map<std::string, std::uint64_t> blockers;
-    std::map<std::string, std::uint64_t> tableFields;
+    std::array<std::uint64_t, GiantTableFields::Count> tableFields{};
     std::vector<std::string> tableExamples;
+    std::chrono::steady_clock::duration diffTime{};
     std::chrono::steady_clock::time_point printed = std::chrono::steady_clock::now();
 };
 
-std::set<std::string> DiffImageTables(GiantSnapshotDiff& state, std::uint64_t address, std::size_t words, const ShaderRecompiler::ImageTableSnapshot& before, const ShaderRecompiler::ImageTableSnapshot& after) {
-    std::set<std::string> fields;
-    const auto note = [&](const std::string& name, std::uint64_t from, std::uint64_t to) {
-        if (!fields.insert(name).second || state.tableExamples.size() >= 8) return;
+template <typename T>
+bool SameBlock(const ShaderRecompiler::SharedValues<T>& left, const ShaderRecompiler::SharedValues<T>& right) {
+    return left.Shares(right) || (left.size() == right.size() && left.Hash() == right.Hash() && left == right);
+}
+
+GiantTableDiff DiffImageTables(GiantSnapshotDiff& state, std::uint64_t address, std::size_t words, const ShaderRecompiler::ImageTableSnapshot& before, const ShaderRecompiler::ImageTableSnapshot& after) {
+    static const bool records = std::getenv("APS5_PROFILE_GIANT_TABLE_RECORDS") != nullptr;
+    GiantTableDiff fields;
+    const auto note = [&](std::size_t field, std::uint64_t from, std::uint64_t to) {
+        if (fields.test(field)) return;
+        fields.set(field);
+        if (state.tableExamples.size() >= 8) return;
         char line[200];
-        std::snprintf(line, sizeof(line), "0x%llx (%zu words) %s: 0x%llx -> 0x%llx", static_cast<unsigned long long>(address), words, name.c_str(), static_cast<unsigned long long>(from), static_cast<unsigned long long>(to));
+        std::snprintf(line, sizeof(line), "0x%llx (%zu words) %s: 0x%llx -> 0x%llx", static_cast<unsigned long long>(address), words, GiantTableFields::Name(field).c_str(), static_cast<unsigned long long>(from), static_cast<unsigned long long>(to));
         state.tableExamples.emplace_back(line);
     };
-    const auto columns = [&](const std::string& group, const std::vector<ShaderRecompiler::ImageTableColumnSnapshot>& left, const std::vector<ShaderRecompiler::ImageTableColumnSnapshot>& right) {
-        if (left.size() != right.size()) note(group + " column count", left.size(), right.size());
+    const auto columns = [&](std::size_t group, const std::vector<ShaderRecompiler::ImageTableColumnSnapshot>& left, const std::vector<ShaderRecompiler::ImageTableColumnSnapshot>& right) {
+        const auto field = [&](std::size_t local) { return GiantTableFields::Column(group, local); };
+        if (left.size() != right.size()) note(field(GiantColumnCount), left.size(), right.size());
         for (std::size_t column = 0; column < std::min(left.size(), right.size()); ++column) {
             const auto& a = left[column];
             const auto& b = right[column];
-            if (a.base != b.base) note(group + " base", a.base, b.base);
-            if (a.size != b.size) note(group + " size", a.size, b.size);
-            if (a.records != b.records) note(group + " records", a.records, b.records);
-            if (a.keys != b.keys) note(group + " keys", a.keys, b.keys);
-            if (a.fault != b.fault) note(group + " fault", a.fault, b.fault);
-            if (a.outside != b.outside || a.nested != b.nested || a.pointerKeyed != b.pointerKeyed || a.pointer != b.pointer || a.indirect != b.indirect) note(group + " flags", 0, column);
-            if (a.addend != b.addend || a.stride != b.stride || a.offset != b.offset || a.dwords != b.dwords) note(group + " layout", a.stride, b.stride);
-            if (!(a.pointers == b.pointers)) {
+            if (a.base != b.base) note(field(GiantBase), a.base, b.base);
+            if (a.size != b.size) note(field(GiantSize), a.size, b.size);
+            if (a.records != b.records) note(field(GiantRecords), a.records, b.records);
+            if (a.keys != b.keys) note(field(GiantKeys), a.keys, b.keys);
+            if (a.fault != b.fault) note(field(GiantFault), a.fault, b.fault);
+            if (a.outside != b.outside || a.nested != b.nested || a.pointerKeyed != b.pointerKeyed || a.pointer != b.pointer || a.indirect != b.indirect) note(field(GiantFlags), 0, column);
+            if (a.addend != b.addend || a.stride != b.stride || a.offset != b.offset || a.dwords != b.dwords) note(field(GiantLayout), a.stride, b.stride);
+            if (!SameBlock(a.pointers, b.pointers)) {
                 const auto count = std::min(a.pointers.size(), b.pointers.size());
                 std::size_t index = 0;
                 while (index < count && a.pointers[index] == b.pointers[index]) ++index;
-                if (index < count) note(group + " pointers", a.pointers[index], b.pointers[index]);
-                else note(group + " pointer count", a.pointers.size(), b.pointers.size());
+                if (index < count) note(field(GiantPointers), a.pointers[index], b.pointers[index]);
+                else note(field(GiantPointerCount), a.pointers.size(), b.pointers.size());
             }
-            if (!(a.codes == b.codes)) note(group + " codes", a.codes.size(), b.codes.size());
-            if (!(a.words == b.words)) {
-                if (a.words.size() != b.words.size()) note(group + " record count", a.words.size(), b.words.size());
-                for (std::size_t record = 0; record < std::min(a.words.size(), b.words.size()); ++record) {
+            if (!SameBlock(a.codes, b.codes)) note(field(GiantCodes), a.codes.size(), b.codes.size());
+            if (!SameBlock(a.words, b.words)) {
+                if (a.words.size() != b.words.size()) note(field(GiantRecordCount), a.words.size(), b.words.size());
+                if (!records) note(field(GiantRecordWords), a.words.size(), b.words.size());
+                for (std::size_t record = 0; records && record < std::min(a.words.size(), b.words.size()); ++record) {
                     const auto& x = a.words[record];
                     const auto& y = b.words[record];
-                    if (x.dwordCount != y.dwordCount || x.availableDwordMask != y.availableDwordMask) note(group + " record shape", x.dwordCount, y.dwordCount);
+                    if (x.dwordCount != y.dwordCount || x.availableDwordMask != y.availableDwordMask) note(field(GiantRecordShape), x.dwordCount, y.dwordCount);
                     for (std::size_t dword = 0; dword < x.dwords.size(); ++dword) {
                         if (x.dwords[dword] == y.dwords[dword]) continue;
-                        std::string kind;
-                        if (x.dwordCount == 8u && (dword == 0 || (dword == 1 && ((x.dwords[1] ^ y.dwords[1]) & ~0xffu) == 0))) kind = " T# base address";
-                        else if (x.dwordCount == 8u && dword == 7 && x.dwords[7] != 0u && y.dwords[7] != 0u) kind = " T# metadata address";
-                        else kind = " record dword " + std::to_string(dword) + " of " + std::to_string(x.dwordCount);
-                        note(group + kind, x.dwords[dword], y.dwords[dword]);
+                        auto kind = GiantTableFields::RecordDword(group, dword, x.dwordCount);
+                        if (x.dwordCount == 8u && (dword == 0 || (dword == 1 && ((x.dwords[1] ^ y.dwords[1]) & ~0xffu) == 0))) kind = field(GiantTBaseAddress);
+                        else if (x.dwordCount == 8u && dword == 7 && x.dwords[7] != 0u && y.dwords[7] != 0u) kind = field(GiantTMetadataAddress);
+                        note(kind, x.dwords[dword], y.dwords[dword]);
                     }
                 }
             }
-            if (!(a.readRanges == b.readRanges)) note(group + " read ranges", a.readRanges.empty() ? 0u : a.readRanges[0].first, b.readRanges.empty() ? 0u : b.readRanges[0].first);
-            if (a.resourceViews != b.resourceViews) note(group + " resource views", a.resourceViews.size(), b.resourceViews.size());
-            if (a.addresses != b.addresses) note(group + " addresses", a.addresses.empty() ? 0u : a.addresses[0], b.addresses.empty() ? 0u : b.addresses[0]);
+            if (!SameBlock(a.readRanges, b.readRanges)) note(field(GiantReadRanges), a.readRanges.empty() ? 0u : a.readRanges[0].first, b.readRanges.empty() ? 0u : b.readRanges[0].first);
+            if (a.resourceViews != b.resourceViews) note(field(GiantResourceViews), a.resourceViews.size(), b.resourceViews.size());
+            if (a.addresses != b.addresses) note(field(GiantAddresses), a.addresses.empty() ? 0u : a.addresses[0], b.addresses.empty() ? 0u : b.addresses[0]);
         }
     };
-    columns("table", before.tables, after.tables);
-    columns("nested", before.nested, after.nested);
-    if (before.ranges != after.ranges) note("ranges", before.ranges.empty() ? 0u : before.ranges[0].first, after.ranges.empty() ? 0u : after.ranges[0].first);
-    if (before.shader != after.shader) note("shader", before.shader, after.shader);
-    for (const auto& field : fields) ++state.tableFields[field];
+    columns(0, before.tables, after.tables);
+    columns(1, before.nested, after.nested);
+    if (before.ranges != after.ranges) note(GiantTableFields::Ranges, before.ranges.empty() ? 0u : before.ranges[0].first, after.ranges.empty() ? 0u : after.ranges[0].first);
+    if (before.shader != after.shader) note(GiantTableFields::Shader, before.shader, after.shader);
+    for (std::size_t field = 0; field < GiantTableFields::Count; ++field) {
+        if (fields.test(field)) ++state.tableFields[field];
+    }
     return fields;
 }
 
-void DiffGiantSnapshot(std::uint64_t address, std::size_t words, const ShaderRecompiler::ResourceSnapshot& snapshot) {
+bool DiffGiantSnapshot(std::uint64_t address, std::size_t words, const ShaderRecompiler::ResourceSnapshot& snapshot) {
     static GiantSnapshotDiff state;
-    if (words < GiantSpirvWords) return;
+    if (words < GiantSpirvWords) return false;
+    const auto started = std::chrono::steady_clock::now();
     std::lock_guard lock(state.mutex);
     const auto key = std::make_pair(address, words);
     const auto found = state.previous.find(key);
@@ -157,7 +199,7 @@ void DiffGiantSnapshot(std::uint64_t address, std::size_t words, const ShaderRec
         std::array<bool, GiantSnapshotDiff::Classes> differs{};
         bool imageBlocking = false;
         bool bufferBlocking = false;
-        std::set<std::string> tableFields;
+        GiantTableDiff tableFields;
         const auto example = [&](std::size_t kind, std::size_t index, std::uint32_t before, std::uint32_t after) {
             if (differs[kind] || state.examples.size() >= 8) return;
             char text[160];
@@ -192,18 +234,20 @@ void DiffGiantSnapshot(std::uint64_t address, std::size_t words, const ShaderRec
                 if (images) imageBlocking = true;
             }
             if (images) {
-                const auto firstEqual = [](const std::vector<ShaderRecompiler::DescriptorValue>& values, std::size_t index) {
-                    for (std::size_t other = 0; other < index; ++other) {
-                        if (values[other] == values[index]) return other;
-                    }
-                    return index;
+                const auto firstEqual = [](const std::vector<ShaderRecompiler::DescriptorValue>& values) {
+                    std::map<std::tuple<std::array<std::uint32_t, 8>, std::uint32_t, std::uint8_t>, std::size_t> seen;
+                    std::vector<std::size_t> first(values.size());
+                    for (std::size_t index = 0; index < values.size(); ++index) first[index] = seen.try_emplace(std::tuple(values[index].dwords, values[index].dwordCount, values[index].availableDwordMask), index).first->second;
+                    return first;
                 };
+                const auto firstBefore = firstEqual(before);
+                const auto firstAfter = firstEqual(after);
                 for (std::size_t index = 0; index < std::min(before.size(), after.size()); ++index) {
                     const auto& a = before[index];
                     const auto& b = after[index];
                     const bool nullA = a.dwords[0] == 0u && (a.dwords[1] & 0xffu) == 0u;
                     const bool nullB = b.dwords[0] == 0u && (b.dwords[1] & 0xffu) == 0u;
-                    if (nullA != nullB || firstEqual(before, index) != firstEqual(after, index)) imageBlocking = true;
+                    if (nullA != nullB || firstBefore[index] != firstAfter[index]) imageBlocking = true;
                 }
             } else {
                 const auto fields = [](const ShaderRecompiler::DescriptorValue& value) {
@@ -236,10 +280,8 @@ void DiffGiantSnapshot(std::uint64_t address, std::size_t words, const ShaderRec
         compareWords(old.flattenedSrt, snapshot.flattenedSrt, 8, 9);
         if (!(old.uniformFill == snapshot.uniformFill)) differs[10] = true;
         if (old.registeredImages != snapshot.registeredImages) differs[11] = true;
-        if (!(old.tables == snapshot.tables)) {
-            differs[12] = true;
-            tableFields = DiffImageTables(state, address, words, old.tables, snapshot.tables);
-        }
+        tableFields = DiffImageTables(state, address, words, old.tables, snapshot.tables);
+        differs[12] = tableFields.any();
         if (old.srtPoison.size() != snapshot.srtPoison.size() || old.nullRootReads != snapshot.nullRootReads || old.imageAllocationGeneration != snapshot.imageAllocationGeneration) differs[13] = true;
         ++state.compared;
         bool any = false;
@@ -258,8 +300,12 @@ void DiffGiantSnapshot(std::uint64_t address, std::size_t words, const ShaderRec
         if (blocking.empty()) ++state.patchable;
         else if (blocking.size() == 1 && differs[12]) {
             ++state.tablesOnly;
-            static const std::set<std::string> addressFields{"table base", "table T# base address", "table T# metadata address", "ranges", "table read ranges"};
-            if (std::ranges::all_of(tableFields, [&](const std::string& field) { return addressFields.contains(field); })) ++state.tablesAddressOnly;
+            static const GiantTableDiff addressFields = [] {
+                GiantTableDiff fields;
+                for (const std::size_t field : {GiantTableFields::Column(0, GiantBase), GiantTableFields::Column(0, GiantTBaseAddress), GiantTableFields::Column(0, GiantTMetadataAddress), GiantTableFields::Ranges, GiantTableFields::Column(0, GiantReadRanges)}) fields.set(field);
+                return fields;
+            }();
+            if ((tableFields & ~addressFields).none()) ++state.tablesAddressOnly;
         }
         for (const auto& name : blocking) ++state.blockers[name];
         found->second = snapshot;
@@ -267,17 +313,23 @@ void DiffGiantSnapshot(std::uint64_t address, std::size_t words, const ShaderRec
         state.previous.emplace(key, snapshot);
     }
     const auto now = std::chrono::steady_clock::now();
-    if (state.compared == 0 || now - state.printed < std::chrono::seconds(10)) return;
+    state.diffTime += now - started;
+    if (state.compared == 0 || now - state.printed < std::chrono::seconds(10)) return true;
     state.printed = now;
     std::string line = "[giant-snapshot] (10 s) " + std::to_string(state.compared) + " repeats of a giant program compared, " + std::to_string(state.identical) + " identical; differing:";
     for (std::size_t kind = 0; kind < state.counts.size(); ++kind) {
         if (state.counts[kind] != 0) line += " " + std::string(GiantSnapshotDiff::Names[kind]) + " " + std::to_string(state.counts[kind]) + ",";
     }
+    char took[64];
+    std::snprintf(took, sizeof(took), "; diff %.1f ms", std::chrono::duration<double, std::milli>(state.diffTime).count());
+    line += took;
     line += "\n[giant-snapshot] (10 s) repeats patchable by address: " + std::to_string(state.patchable) + ", blocked only by image tables: " + std::to_string(state.tablesOnly) + " (" + std::to_string(state.tablesAddressOnly) + " of them only by table addresses); repeats blocked by:";
     for (const auto& [name, count] : state.blockers) line += " " + name + " " + std::to_string(count) + ",";
-    if (!state.tableFields.empty()) {
+    if (std::ranges::any_of(state.tableFields, [](std::uint64_t count) { return count != 0u; })) {
         line += "\n[giant-snapshot] (10 s) image table fields differing:";
-        for (const auto& [name, count] : state.tableFields) line += " " + name + " " + std::to_string(count) + ",";
+        for (std::size_t field = 0; field < state.tableFields.size(); ++field) {
+            if (state.tableFields[field] != 0u) line += " " + GiantTableFields::Name(field) + " " + std::to_string(state.tableFields[field]) + ",";
+        }
     }
     line += "\n";
     for (const auto& text : state.examples) line += "[giant-snapshot]   " + text + "\n";
@@ -291,8 +343,10 @@ void DiffGiantSnapshot(std::uint64_t address, std::size_t words, const ShaderRec
     state.tablesOnly = 0;
     state.tablesAddressOnly = 0;
     state.blockers.clear();
-    state.tableFields.clear();
+    state.tableFields = {};
     state.tableExamples.clear();
+    state.diffTime = {};
+    return true;
 }
 
 struct PipelineSkips {
@@ -1138,7 +1192,6 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                 if (elapsed > 200) AgcDriver::ProfilePrint_nid_no_patch("[gpu] compute shader 0x%llx recompile took %.0f ms (%zu SPIR-V words, %zu captured regions, total %.1f s)\n", static_cast<unsigned long long>(address), elapsed, compiledResult->spirv.size(), captured.size(), total / 1000);
             }
             KeepGiantSpirv(compiledResult->specializationId, compiledResult->spirv);
-            if (profile && capture != nullptr) DiffGiantSnapshot(address, compiledResult->spirv.size(), capture->snapshot);
             if (const auto limit = MaxComputeSpirvWords(); limit != 0 && compiledResult->spirv.size() > limit)
                 throw std::runtime_error(std::to_string(compiledResult->spirv.size()) + " SPIR-V words, above APS5_MAX_COMPUTE_SPIRV_WORDS (" + std::to_string(limit) + ")");
         } catch (const DrawCompilePending&) {
@@ -1166,6 +1219,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         }
         if (profile) recompileMs.fetch_add(phaseTiming.Elapsed(), std::memory_order_relaxed);
         phaseTiming.Phase(PhaseRecompile);
+        if (profile && capture != nullptr && DiffGiantSnapshot(address, compiledResult->spirv.size(), capture->snapshot)) phaseLap = lap = std::chrono::steady_clock::now();
         if (!resolving) insertDispatch(address, key, noDispatchCache || !CacheableResult(*compiledResult), profile, registeredShader, forgetAtCapture, memory, shaderMemory, captured, capture, compiledResult, missedEntry, missedDiffering, attachVariant, phaseTiming, linking);
         if (linking != nullptr) linking->AppendRegions(captured);
     }
