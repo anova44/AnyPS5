@@ -45,6 +45,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 namespace AgcDriver {
@@ -288,6 +289,7 @@ std::string Section(const std::string& text, std::string_view from, std::string_
 
 int Table() {
     Require(History::Enabled() && !WriteWatch::Enabled() && WriteWatch::Tracking(), "store history table: the switch did not enable the history alone");
+    Require(!History::SummaryEnabled(), "store history table: the summary is on without APS5_STORE_HISTORY_SUMMARY");
     const auto& ranges = History::Configured();
     Require(ranges.size() == 2 && ranges[0] == std::pair<std::uint64_t, std::uint64_t>{0x10000, 0x11000} && ranges[1] == std::pair<std::uint64_t, std::uint64_t>{0x20000, 0x20100}, "store history table: the ranges were not parsed with their blanks and 0x prefix");
     Require(History::Intersects(0x10fff, 0x11000) && !History::Intersects(0x11000, 0x12000) && !History::Intersects(0xf000, 0x10000) && History::Intersects(0x200ff, 0x20100) && !History::Intersects(0x20100, 0x30000) && !History::Intersects(0x10800, 0x10800), "store history table: the intersection test is off at the range ends");
@@ -401,8 +403,9 @@ int Table() {
     Require(label != all.newest.end() && History::WaitLine(*label, label->ns).find("label by the CPU at the reap of its batch, behind its completions, queue 0x1 at 0x50000+0x4 value 0x12345678 batch - stamp 31") != std::string::npos, "store history table: the label outcome prints wrong");
     Require(History::WaitLine(all.newest.back(), all.newest.back().ns).find("wait satisfied at entry, queue 0x0 on 0x60000+0x4 ref 0x1 value 0x1 (landing)") != std::string::npos, "store history table: a landing wait prints wrong");
 
-    std::size_t printed = 0;
-    for (unsigned trips = 0; trips < History::MaxTrips + 2; ++trips) printed += History::PrintTrip(std::span(elements).subspan(2), 0x2a0000u, 1600).empty() ? 0 : 1;
+    Require(trip.find("[store summary]") == std::string::npos && History::PrintTrip(std::span(elements).subspan(2), 0x2a0000u, 1600).find("[store summary]") == std::string::npos, "store history table: a trip printed the summary without APS5_STORE_HISTORY_SUMMARY");
+    std::size_t printed = 1;
+    for (unsigned trips = 1; trips < History::MaxTrips + 2; ++trips) printed += History::PrintTrip(std::span(elements).subspan(2), 0x2a0000u, 1600).empty() ? 0 : 1;
     Require(printed == History::MaxTrips, "store history table: " + std::to_string(printed) + " trips printed, expected the bound of " + std::to_string(History::MaxTrips));
 
     const auto before = History::StoresRecorded();
@@ -423,7 +426,7 @@ int Table() {
 }
 
 int Unset() {
-    Require(!History::Enabled() && !WriteWatch::Tracking() && History::Configured().empty(), "store history unset: the history is on without the switch");
+    Require(!History::Enabled() && !History::SummaryEnabled() && !WriteWatch::Tracking() && History::Configured().empty(), "store history unset: the history is on without the switch");
     WriteWatch::Report({"GPU write note", nullptr, "dispatch", 0x1c0000u, 3, 0x10800, 0x10900, 6, Path::GpuWriteNote, 0, 4});
     WriteWatch::ReportStore(Path::PacketOnCpu, "packet executed on the CPU", "WRITE_DATA", 0x10800, 4);
     WriteWatch::NoteStore(Path::PacketStore, 0x20000, 8, 2);
@@ -458,7 +461,9 @@ double PerEvent(std::uint64_t events, const std::function<void()>& run) {
 int Bench() {
     constexpr std::uint64_t Events = 2000000;
     const bool enabled = History::Enabled();
+    const bool summarized = History::SummaryEnabled();
     volatile std::uint64_t sink = 0;
+    History::Note(Path::GpuWriteNote, 0, 0x10000, 0x10010, 0x1c0000u, 0);
     const auto inside = PerEvent(Events, [&] {
         for (std::uint64_t index = 0; index < Events; ++index) History::Note(Path::GpuWriteNote, 0, 0x10000 + (index & 0xff0), 0x10010 + (index & 0xff0), 0x1c0000u, index);
     });
@@ -488,8 +493,21 @@ int Bench() {
     const std::vector<std::pair<std::uint64_t, std::uint64_t>> elements(History::TripElements, {0x10000, 0x11000});
     std::size_t tripBytes = 0;
     const auto tripMs = PerEvent(1, [&] { tripBytes = History::TripText(elements, 0x1c0000u, Events, History::Now()).size(); }) / 1e6;
-    std::printf("store history bench (%s): note inside a range %.1f ns, note outside the ranges %.1f ns, WriteWatch::Report inside %.1f ns, WriteWatch::ReportStore inside %.1f ns, wait or label %.1f ns, note from %u threads %.1f ns per event; %llu stores recorded; the trip text of %zu elements over the full ring took %.1f ms for %zu bytes\n", enabled ? "APS5_STORE_HISTORY set" : "switch unset", inside, outside, report, store, wait, Threads, contended, static_cast<unsigned long long>(sink), elements.size(), tripMs, tripBytes);
+    std::printf("store history bench (%s): note inside a range %.1f ns, note outside the ranges %.1f ns, WriteWatch::Report inside %.1f ns, WriteWatch::ReportStore inside %.1f ns, wait or label %.1f ns, note from %u threads %.1f ns per event; %llu stores recorded; the trip text of %zu elements over the full ring took %.1f ms for %zu bytes\n", enabled ? (summarized ? "APS5_STORE_HISTORY and APS5_STORE_HISTORY_SUMMARY set" : "APS5_STORE_HISTORY set") : "switch unset", inside, outside, report, store, wait, Threads, contended, static_cast<unsigned long long>(sink), elements.size(), tripMs, tripBytes);
     Require(enabled == (History::StoresRecorded() != 0), "store history bench: the switch and the recorded stores disagree");
+    if (summarized) {
+        constexpr std::uint64_t Distinct = 1000000;
+        const auto fresh = PerEvent(Distinct, [&] {
+            for (std::uint64_t index = 0; index < Distinct; ++index) History::Note(Path::GpuWriteNote, 0, 0x10000 + (index & 0xfff), 0x10001 + (index & 0xfff) + (index >> 12u), 0x1d0000u, index);
+        });
+        const auto again = PerEvent(Distinct, [&] {
+            for (std::uint64_t index = 0; index < Distinct; ++index) History::Note(Path::GpuWriteNote, 0, 0x10000 + (index & 0xfff), 0x10001 + (index & 0xfff) + (index >> 12u), 0x1d0000u, index);
+        });
+        std::size_t summaryBytes = 0;
+        const auto summaryMs = PerEvent(1, [&] { summaryBytes = History::SummaryText(History::Summaries(), History::ReachSummaries(), elements, 0x1c0000u, Events, History::Now()).size(); }) / 1e6;
+        std::printf("store summary bench: a store of a new record %.1f ns, the same %llu stores again %.1f ns; %llu records kept, %llu evicted; the summary text of %zu elements over them took %.1f ms for %zu bytes\n", fresh, static_cast<unsigned long long>(Distinct), again, static_cast<unsigned long long>(History::Summaries().Kept()), static_cast<unsigned long long>(History::Summaries().Evicted()), elements.size(), summaryMs, summaryBytes);
+        Require(History::Summaries().Kept() >= Distinct, "store summary bench: the distinct stores were not kept as records");
+    }
     std::puts("store history bench passed");
     return 0;
 }
@@ -756,6 +774,18 @@ int Trip(AgcDriver::VulkanDevice& device) {
     Require(element.find(" GPU write note on the GPU " + HexText(words) + "+0x10 program " + HexText(GuardedAddress) + " element 0 batch " + std::to_string(batch) + " ") != std::string::npos, "store history trip: the tripping dispatch's own write note is not listed");
     Require(element.find(HexText(other.Address(0)) + "+0x100") == std::string::npos, "store history trip: a store that does not intersect the element is listed for it");
     Require(index.find("[store history] waits and labels of batches " + std::to_string(overwrite) + "..") != std::string::npos, "store history trip: the waits are not those of the batches the listed stores span");
+    if (!History::SummaryEnabled()) {
+        Require(index.find("[store summary]") == std::string::npos, "store history trip: the dump index has a summary without APS5_STORE_HISTORY_SUMMARY");
+    } else {
+        const auto tripText = " (trip-" + std::to_string(batch - overwrite) + ")";
+        Require(index.find("[store summary] loop guard trip of program " + HexText(GuardedAddress) + " batch " + std::to_string(batch) + ": ") != std::string::npos, "store history trip: the dump index has no store summary of the trip");
+        const auto summary = Section(index, "[store summary] element 0 " + HexText(words) + "+0x10: ", "[store summary]   address-store reach records");
+        Require(summary.find("[store summary]   other writer " + HexText(OverwriteAddress) + ": ") != std::string::npos && summary.find("[store summary]   tripping program " + HexText(GuardedAddress) + ": ") != std::string::npos, "store history trip: the summary does not sum the earlier writer apart from the tripping program");
+        Require(summary.find("[store summary]     other writer " + HexText(OverwriteAddress) + ": GPU write note on the GPU " + HexText(words) + "+0x10 element 0: 1 store, first ") != std::string::npos && summary.find(" batch " + std::to_string(overwrite) + tripText + " ") != std::string::npos, "store history trip: the earlier writer's write note is not summarized with its batch relative to the trip");
+        Require(summary.find("[store summary]     other writer " + HexText(OverwriteAddress) + ": CPU write-back, CPU copy by the CPU, changed bytes") != std::string::npos, "store history trip: the earlier writer's CPU write-back is not summarized");
+        Require(summary.find("[store summary]     tripping program " + HexText(GuardedAddress) + ": GPU write note on the GPU " + HexText(words) + "+0x10 element 0: 1 store, first ") != std::string::npos, "store history trip: the tripping dispatch's own write note is not summarized");
+        Require(summary.find(HexText(other.Address(0)) + "+0x100") == std::string::npos, "store history trip: a store that does not intersect the element is summarized for it");
+    }
     std::puts("store history trip tests passed");
     return 0;
 }
@@ -833,12 +863,320 @@ int Waits() {
     return 0;
 }
 
+constexpr std::int64_t SummaryNow = 1000000000000ll;
+constexpr std::int64_t Millisecond = 1000000ll;
+
+History::Store StoreAt(std::int64_t ns, std::uint64_t begin, std::uint64_t end, std::uint64_t program, std::uint64_t batch, Path path = Path::GpuWriteNote, std::uint8_t flags = 0, std::uint32_t aux = 0) {
+    History::Store store;
+    store.ns = ns;
+    store.begin = begin;
+    store.end = end;
+    store.program = program;
+    store.batch = batch;
+    store.submission = batch + 1000;
+    store.submitted = batch - 1;
+    store.completed = batch - 2;
+    store.queue = static_cast<std::uint32_t>(batch & 0xffu);
+    store.path = path;
+    store.flags = flags;
+    store.aux = aux;
+    return store;
+}
+
+std::vector<History::Summary> All(const History::SummaryTable& table) {
+    std::vector<History::Summary> all;
+    table.Visit([&](const History::Summary& summary) { all.push_back(summary); });
+    std::sort(all.begin(), all.end(), [](const History::Summary& a, const History::Summary& b) { return std::tie(a.begin, a.end, a.program, a.path, a.flags, a.aux) < std::tie(b.begin, b.end, b.program, b.path, b.flags, b.aux); });
+    return all;
+}
+
+const History::Summary* FindSummary(const std::vector<History::Summary>& all, std::uint64_t begin, std::uint64_t end, std::uint64_t program, Path path = Path::GpuWriteNote, std::uint8_t flags = 0, std::uint32_t aux = 0) {
+    const auto found = std::find_if(all.begin(), all.end(), [&](const History::Summary& summary) { return summary.begin == begin && summary.end == end && summary.program == program && summary.path == path && summary.flags == flags && summary.aux == aux; });
+    return found == all.end() ? nullptr : &*found;
+}
+
+std::uint64_t Stores(const std::vector<History::Summary>& all) {
+    std::uint64_t stores = 0;
+    for (const auto& summary : all) stores += summary.count;
+    return stores;
+}
+
+std::vector<std::string> Lines(const std::string& text, std::string_view prefix) {
+    std::vector<std::string> lines;
+    std::size_t at = 0;
+    while (at < text.size()) {
+        const auto end = text.find('\n', at);
+        const auto line = text.substr(at, end == std::string::npos ? std::string::npos : end - at);
+        if (line.starts_with(prefix)) lines.push_back(line);
+        if (end == std::string::npos) break;
+        at = end + 1;
+    }
+    return lines;
+}
+
+double LastMs(const std::string& line) {
+    const auto at = line.find("; last ");
+    Require(at != std::string::npos, "store summary: a record line has no last store: " + line);
+    return std::strtod(line.c_str() + at + 7, nullptr);
+}
+
+void Coalescing(Failures& failures) {
+    failures.Check(History::Summaries().Capacity() == History::SummaryRecords && History::SummaryRecords == 4194304u && History::ReachSummaries().Capacity() == 4096u, "store summary: the tables do not hold 4194304 records and 4096 reach records");
+    failures.Check(History::Summaries().Kept() == 0 && History::ReachSummaries().Kept() == 0, "store summary: records before any store");
+    AgcDriver::GuestMemory::SetCurrentPacket(0x37, 2);
+    History::SetSubmission(70);
+    History::Note(Path::GpuWriteNote, 0, 0x10800, 0x10900, 0x1c0000u, 5, 4);
+    AgcDriver::GuestMemory::SetCurrentPacket(AgcDriver::GuestMemory::NoPacket, 0);
+    History::SetSubmission(0);
+    History::Note(Path::GpuWriteNote, 0, 0x10800, 0x10900, 0x1c0000u, 6, 4);
+    AgcDriver::GuestMemory::SetCurrentPacket(0x37, 3);
+    History::SetSubmission(71);
+    History::Note(Path::GpuWriteNote, 0, 0x10800, 0x10900, 0x1c0000u, 7, 4);
+    AgcDriver::GuestMemory::SetCurrentPacket(AgcDriver::GuestMemory::NoPacket, 0);
+    History::SetSubmission(0);
+    History::Note(Path::GpuWriteNote, 0, 0x10800, 0x10900, 0x1d0000u, 8, 4);
+    History::Note(Path::GpuWriteNote, 0, 0x10800, 0x10900, 0x1c0000u, 9, 5);
+    History::Note(Path::StagedCopyBackChanged, History::Changed, 0x10800, 0x10900, 0x1c0000u, 9);
+    History::Note(Path::GpuWriteNote, History::Cpu, 0x10800, 0x10900, 0x1c0000u, 9, 4);
+    History::Note(Path::GpuWriteNote, 0, 0x10800, 0x10a00, 0x1c0000u, 9, 4);
+    History::Note(Path::GpuWriteNote, 0, 0x10700, 0x10900, 0x1c0000u, 9, 4);
+    History::Note(Path::GpuWriteNote, History::Reach, 0x0, 0x100000, 0x2b0000u, 9);
+    History::Note(Path::GpuWriteNote, History::Reach, 0x0, 0x100000, 0x2b0000u, 10);
+    History::Note(Path::GpuWriteNote, 0, 0x90000, 0x90010, 0x1c0000u, 9, 4);
+    WriteWatch::Report({"label store", "on the GPU", nullptr, 0, -1, 0x10ffc, 0x11000, 8, Path::LabelStore, 0, 0});
+    WriteWatch::Report({"label store", "on the GPU", nullptr, 0, -1, 0x10ffc, 0x11000, 11, Path::LabelStore, 0, 0});
+    const auto all = All(History::Summaries());
+    const auto reach = All(History::ReachSummaries());
+    const auto now = History::Now();
+    for (const auto& summary : all) std::printf("record: %s\n", History::SummaryLine(summary, 0x2a0000u, 10, now).c_str());
+    for (const auto& summary : reach) std::printf("reach record: %s\n", History::SummaryLine(summary, 0x2a0000u, 10, now).c_str());
+    failures.Check(History::StoresRecorded() == 11 && History::ReachRecorded() == 2, "store summary: the ring did not record the 11 stores and 2 reach entries");
+    failures.Check(History::Summaries().Kept() == 8 && all.size() == 8 && Stores(all) == 11 && History::Summaries().Evicted() == 0, "store summary: 11 stores over the ranges made " + std::to_string(all.size()) + " records of " + std::to_string(Stores(all)) + " stores, expected 8 of 11");
+    failures.Check(History::ReachSummaries().Kept() == 1 && reach.size() == 1 && reach[0].count == 2 && reach[0].first.batch == 9 && reach[0].last.batch == 10 && reach[0].flags == History::Reach && !FindSummary(all, 0x0, 0x100000, 0x2b0000u, Path::GpuWriteNote, History::Reach), "store summary: the reach entries were not coalesced into their own table");
+    const auto* coalesced = FindSummary(all, 0x10800, 0x10900, 0x1c0000u, Path::GpuWriteNote, 0, 4);
+    failures.Check(coalesced != nullptr && coalesced->count == 3 && coalesced->first.batch == 5 && coalesced->last.batch == 7, "store summary: three stores of one range, path, program and element were not coalesced with their first and last batches");
+    if (coalesced != nullptr) {
+        failures.Check(coalesced->first.queue == 2 && coalesced->first.submission == 70 && coalesced->last.queue == 3 && coalesced->last.submission == 71 && coalesced->first.ns != 0 && coalesced->first.ns <= coalesced->last.ns && coalesced->first.submitted == History::UnknownSerial && coalesced->last.completed == History::UnknownSerial, "store summary: the first and last stores do not keep their own queue, submission, time and serials");
+        const auto self = History::SummaryLine(*coalesced, 0x1c0000u, 10, coalesced->last.ns);
+        failures.Check(self.starts_with("tripping program 0x1c0000: GPU write note on the GPU 0x10800+0x100 element 3: 3 stores, first ") && self.find(" ms batch 5 (trip-5) queue 0x2 submission 70, no recorder; last +0.000 ms batch 7 (trip-3) queue 0x3 submission 71, no recorder") != std::string::npos, "store summary: the coalesced record prints as " + self);
+        const auto other = History::SummaryLine(*coalesced, 0x2a0000u, 10, coalesced->last.ns);
+        failures.Check(other.starts_with("other writer 0x1c0000: GPU write note on the GPU 0x10800+0x100 element 3: 3 stores, first "), "store summary: a record of another program prints as " + other);
+    }
+    failures.Check(FindSummary(all, 0x10800, 0x10900, 0x1d0000u, Path::GpuWriteNote, 0, 4) != nullptr, "store summary: another writer program shares a record");
+    failures.Check(FindSummary(all, 0x10800, 0x10900, 0x1c0000u, Path::GpuWriteNote, 0, 5) != nullptr, "store summary: another element shares a record");
+    failures.Check(FindSummary(all, 0x10800, 0x10900, 0x1c0000u, Path::StagedCopyBackChanged, History::Changed, 0) != nullptr, "store summary: another path shares a record");
+    failures.Check(FindSummary(all, 0x10800, 0x10900, 0x1c0000u, Path::GpuWriteNote, History::Cpu, 4) != nullptr, "store summary: a CPU store shares a GPU store's record");
+    failures.Check(FindSummary(all, 0x10800, 0x10a00, 0x1c0000u, Path::GpuWriteNote, 0, 4) != nullptr && FindSummary(all, 0x10700, 0x10900, 0x1c0000u, Path::GpuWriteNote, 0, 4) != nullptr, "store summary: another range shares a record");
+    const auto* label = FindSummary(all, 0x10ffc, 0x11000, 0, Path::LabelStore, 0, 0);
+    failures.Check(label != nullptr && label->count == 2 && label->first.batch == 8 && label->last.batch == 11, "store summary: the reported label stores were not coalesced");
+    failures.Check(std::ranges::none_of(all, [](const History::Summary& summary) { return summary.begin >= 0x90000; }), "store summary: a store outside the ranges has a record");
+}
+
+void Eviction(Failures& failures) {
+    History::SummaryTable one(1);
+    failures.Check(one.Capacity() == History::SummaryWays && one.Kept() == 0 && one.Evicted() == 0 && one.NewestEvicted() == 0, "store summary: a table of one set does not hold 8 records");
+    for (std::uint64_t index = 0; index < 8; ++index) one.Add(StoreAt(100 + static_cast<std::int64_t>(index), 0x1000 * index, 0x1000 * index + 0x10, 0x1, index + 1));
+    one.Add(StoreAt(200, 0x0, 0x10, 0x1, 50));
+    one.Add(StoreAt(300, 0x9000, 0x9010, 0x1, 60));
+    auto all = All(one);
+    const auto* refreshed = FindSummary(all, 0x0, 0x10, 0x1);
+    failures.Check(one.Kept() == 8 && one.Evicted() == 1 && one.EvictedStores() == 1 && one.NewestEvicted() == 101, "store summary: a ninth record did not evict exactly the least recently updated one (" + std::to_string(one.Evicted()) + " evicted, the newest at " + std::to_string(one.NewestEvicted()) + ")");
+    failures.Check(refreshed != nullptr && refreshed->count == 2 && refreshed->first.batch == 1 && refreshed->last.batch == 50 && !FindSummary(all, 0x1000, 0x1010, 0x1) && FindSummary(all, 0x9000, 0x9010, 0x1) != nullptr, "store summary: the evicted record is not the least recently updated one");
+    for (std::uint64_t index = 0; index < 100; ++index) {
+        one.Add(StoreAt(1000 + 2 * static_cast<std::int64_t>(index), 0x9000, 0x9010, 0x1, 100 + index));
+        one.Add(StoreAt(1001 + 2 * static_cast<std::int64_t>(index), 0x100000 + index * 0x10, 0x100010 + index * 0x10, 0x2, 100 + index));
+    }
+    all = All(one);
+    const auto* hot = FindSummary(all, 0x9000, 0x9010, 0x1);
+    failures.Check(one.Kept() == 8 && all.size() == 8 && one.Evicted() == 101 && Stores(all) + one.EvictedStores() == 210 && one.NewestEvicted() == 1001 + 2 * 92, "store summary: the bounded table miscounts its records or evictions (" + std::to_string(all.size()) + " kept, " + std::to_string(one.Evicted()) + " evicted, " + std::to_string(Stores(all) + one.EvictedStores()) + " stores)");
+    failures.Check(hot != nullptr && hot->count == 101 && hot->last.batch == 199, "store summary: a record updated before every insertion was evicted");
+    for (std::uint64_t index = 93; index < 100; ++index) failures.Check(FindSummary(all, 0x100000 + index * 0x10, 0x100010 + index * 0x10, 0x2) != nullptr, "store summary: the newest record " + std::to_string(index) + " was evicted");
+    History::SummaryTable four(4);
+    for (std::uint64_t index = 0; index < 1000; ++index) four.Add(StoreAt(static_cast<std::int64_t>(index) + 1, index * 0x10, index * 0x10 + 4, 0x3, index));
+    failures.Check(four.Capacity() == 32 && four.Kept() == 32 && four.Kept() + four.Evicted() == 1000 && Stores(All(four)) + four.EvictedStores() == 1000, "store summary: a table of 4 sets does not keep 32 records and count the rest as evicted");
+    History::SummaryTable shared(4096);
+    constexpr unsigned Threads = 4;
+    constexpr std::uint64_t PerThread = 100000;
+    std::vector<std::thread> threads;
+    for (unsigned thread = 0; thread < Threads; ++thread) {
+        threads.emplace_back([&shared, thread] {
+            for (std::uint64_t index = 0; index < PerThread; ++index) shared.Add(StoreAt(static_cast<std::int64_t>(index) + 1, (index % 1000) * 0x10, (index % 1000) * 0x10 + 4, 0x4, thread + 1));
+        });
+    }
+    for (auto& thread : threads) thread.join();
+    const auto counted = All(shared);
+    failures.Check(shared.Kept() == 1000 && counted.size() == 1000 && Stores(counted) == Threads * PerThread && shared.Evicted() == 0, "store summary: 4 threads adding 400000 stores of 1000 ranges made " + std::to_string(counted.size()) + " records of " + std::to_string(Stores(counted)) + " stores");
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> element{{{0x0, 0x10}}};
+    History::SummaryTable none(1);
+    const auto text = History::SummaryText(one, none, element, 0x1, 300, SummaryNow);
+    failures.Check(text.find("coalesced into 8 records (at most 8 in 1 set of 8, 101 records of 102 stores evicted, the newest of them last stored ") != std::string::npos, "store summary: the trip head does not name the evictions: " + text.substr(0, 400));
+}
+
+void Printing(Failures& failures) {
+    constexpr std::uint64_t Tripping = 0x2a0000u;
+    constexpr std::uint64_t TripBatch = 100;
+    const auto at = [](std::int64_t ms) { return SummaryNow - ms * Millisecond; };
+    History::SummaryTable table(64);
+    History::SummaryTable reach(8);
+    table.Add(StoreAt(at(20), 0x10400, 0x10500, Tripping, 98, Path::GpuWriteNote, 0, 1));
+    table.Add(StoreAt(at(90), 0x10600, 0x10700, 0x1b0000u, 50, Path::BufferFill));
+    table.Add(StoreAt(at(70), 0x10600, 0x10700, 0x1b0000u, 70, Path::BufferFill));
+    table.Add(StoreAt(at(5), 0x10600, 0x10700, 0x1b0000u, 90, Path::BufferFill));
+    table.Add(StoreAt(at(60), 0x10000, 0x11000, 0x1c0000u, 60, Path::CpuWriteBackCopy, History::Cpu | History::Changed));
+    table.Add(StoreAt(at(40), 0x107f0, 0x10900, 0x1d0000u, 80, Path::DmaCopy));
+    table.Add(StoreAt(at(35), 0x10800, 0x10900, 0x1e0000u, 85, Path::CopyHle));
+    table.Add(StoreAt(at(36), 0x10300, 0x10400, 0x1f0000u, 86, Path::CopyHle));
+    table.Add(StoreAt(at(10), 0x10400, 0x10800, Tripping, 99, Path::GpuWriteNote, 0, 2));
+    table.Add(StoreAt(at(50), 0x20000, 0x20040, 0x1b0000u, 75, Path::DmaCopy));
+    reach.Add(StoreAt(at(16), 0x0, 0x100000, 0x3d0000u, 94, Path::GpuWriteNote, History::Reach));
+    reach.Add(StoreAt(at(15), 0x0, 0x100000, 0x3d0000u, 95, Path::GpuWriteNote, History::Reach));
+    reach.Add(StoreAt(at(14), 0x200000, 0x300000, 0x3e0000u, 96, Path::GpuWriteNote, History::Reach));
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 4> elements{{{0x10400, 0x10800}, {0x10400, 0x10800}, {0x20000, 0x20100}, {0x30000, 0x30010}}};
+    const auto text = History::SummaryText(table, reach, elements, Tripping, TripBatch, SummaryNow);
+    std::printf("%s", text.c_str());
+    const auto expect = [&](const std::string& wanted, const std::string& what) { failures.Check(text.find(wanted) != std::string::npos, "store summary: " + what + " is missing: " + wanted); };
+    failures.Check(text.starts_with("[store summary] loop guard trip of program 0x2a0000 batch 100: 10 stores AnyPS5 made over 0x10000+0x1000,0x20000+0x100 coalesced into 8 records (at most 512 in 64 sets of 8, none evicted) and 3 address-store reach entries into 2 records (at most 64 in 8 sets of 8, none evicted); per element, every record whose range intersects it\n"), "store summary: the trip head is wrong");
+    const auto zero = Section(text, "[store summary] element 0 ", "[store summary] element 1 ");
+    failures.Check(zero.starts_with("[store summary] element 0 0x10400+0x400: 5 records of 7 stores intersect it, 3 inside it and 2 extending outside it, by 4 writers, 3 of them other than the tripping program 0x2a0000 (the newest 3 by last store, oldest first)\n"), "store summary: the element head is wrong: " + zero.substr(0, 300));
+    const auto writers = Lines(zero, "[store summary]   other writer ");
+    failures.Check(writers.size() == 3 && writers[0].starts_with("[store summary]   other writer 0x1c0000: ") && writers[1].starts_with("[store summary]   other writer 0x1d0000: ") && writers[2] == "[store summary]   other writer 0x1b0000: 1 record, 3 stores, first -90.000 ms batch 50 (trip-50), last -5.000 ms batch 90 (trip-10)", "store summary: the other writers are not listed oldest first with their first and last batches relative to the trip");
+    failures.Check(zero.find("[store summary]   tripping program 0x2a0000: 2 records, 2 stores, first -20.000 ms batch 98 (trip-2), last -10.000 ms batch 99 (trip-1)\n") != std::string::npos, "store summary: the tripping program's own writes are not summed apart");
+    const auto inside = Section(zero, "[store summary]   inside the element: ", "[store summary]   extending outside the element: ");
+    const auto outside = Section(zero, "[store summary]   extending outside the element: ", "");
+    const auto insideLines = Lines(inside, "[store summary]     ");
+    failures.Check(inside.starts_with("[store summary]   inside the element: 3 records of 5 stores, the newest 3 by last store, oldest first\n") && insideLines.size() == 3, "store summary: the records inside the element are miscounted");
+    failures.Check(insideLines.size() == 3 && insideLines[0].starts_with("[store summary]     tripping program 0x2a0000: GPU write note on the GPU 0x10400+0x100 element 0: 1 store, first -20.000 ms") && insideLines[1].starts_with("[store summary]     tripping program 0x2a0000: GPU write note on the GPU 0x10400+0x400 element 1: 1 store, first -10.000 ms") && insideLines[2] == "[store summary]     other writer 0x1b0000: buffer fill on the GPU 0x10600+0x100: 3 stores, first -90.000 ms batch 50 (trip-50) queue 0x32 submission 1050, batches through 49 submitted and 48 completed; last -5.000 ms batch 90 (trip-10) queue 0x5a submission 1090, batches through 89 submitted and 88 completed", "store summary: the records inside the element are not printed oldest first by last store");
+    const auto outsideLines = Lines(outside, "[store summary]     ");
+    failures.Check(outside.starts_with("[store summary]   extending outside the element: 2 records of 2 stores, the newest 2 by last store, oldest first\n") && outsideLines.size() == 2, "store summary: the records extending outside the element are miscounted");
+    failures.Check(outsideLines.size() == 2 && outsideLines[0].starts_with("[store summary]     other writer 0x1c0000: CPU write-back, CPU copy by the CPU, changed bytes 0x10000+0x1000: 1 store, first -60.000 ms batch 60 (trip-40) ") && outsideLines[0].ends_with(", extends 0x400 before and 0x800 after the element") && outsideLines[1].starts_with("[store summary]     other writer 0x1d0000: DMA_DATA copy on the GPU 0x107f0+0x110: 1 store, first -40.000 ms") && outsideLines[1].ends_with(", extends 0x0 before and 0x100 after the element"), "store summary: a larger or neighbouring range is not listed as extending outside the element");
+    failures.Check(text.find("0x1e0000") == std::string::npos && text.find("0x1f0000") == std::string::npos, "store summary: a range that only touches the element's ends is listed");
+    expect("[store summary] element 1 0x10400+0x400: the range of element 0, as above\n", "the repeated element");
+    const auto two = Section(text, "[store summary] element 2 ", "[store summary] element 3 ");
+    failures.Check(two.starts_with("[store summary] element 2 0x20000+0x100: 1 record of 1 store intersect it, 1 inside it and 0 extending outside it, by 1 writer, 1 of them other than the tripping program 0x2a0000 (the newest 1 by last store, oldest first)\n") && Lines(two, "[store summary]     ").size() == 1 && two.find("0x10600") == std::string::npos, "store summary: the second element lists records of the first: " + two);
+    expect("[store summary] element 3 0x30000+0x10: outside the APS5_STORE_HISTORY ranges\n", "the element outside the ranges");
+    const auto reached = Section(text, "[store summary]   address-store reach records intersecting the elements: ", "");
+    failures.Check(reached.starts_with("[store summary]   address-store reach records intersecting the elements: 1 record of 2 stores, the newest 1 by last store, oldest first\n[store summary]     other writer 0x3d0000: GPU write note on the GPU, reach 0x0+0x100000: 2 stores, first -16.000 ms batch 94 (trip-6) ") && reached.find("0x3e0000") == std::string::npos, "store summary: the reach records are not listed apart: " + reached);
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> many(40, {0x30000, 0x30010});
+    const auto capped = History::SummaryText(table, reach, many, Tripping, TripBatch, SummaryNow);
+    failures.Check(Count(capped, ": outside the APS5_STORE_HISTORY ranges") == History::TripElements && capped.find("[store summary] 8 more elements not shown\n") != std::string::npos, "store summary: the elements of one trip are not bounded");
+}
+
+void Ordering(Failures& failures) {
+    constexpr std::uint64_t Records = 2100;
+    History::SummaryTable table(32768);
+    History::SummaryTable reach(1);
+    for (std::uint64_t index = 0; index < Records; ++index) {
+        const auto age = static_cast<std::int64_t>((index * 7919u) % Records);
+        const auto begin = 0x10000 + (index % 0x800);
+        table.Add(StoreAt(SummaryNow - (age + 1) * Millisecond, begin, begin + 1 + index / 0x800, 0x1b0000u, static_cast<std::uint64_t>(age) + 1, Path::BufferFill));
+    }
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> element{{{0x10000, 0x11000}}};
+    const auto text = History::SummaryText(table, reach, element, 0x2a0000u, 5000, SummaryNow);
+    const auto lines = Lines(text, "[store summary]     ");
+    failures.Check(text.find("[store summary]   inside the element: 2100 records of 2100 stores, the newest 2048 by last store, oldest first; not printed: 52 records of 52 stores, the newest of them last stored -2049.000 ms batch 2049 (trip-2951)\n") != std::string::npos, "store summary: the bound on one element's records and the count of the rest are wrong: " + Lines(text, "[store summary]   inside").front());
+    failures.Check(lines.size() == History::TripSummaryRecords, "store summary: " + std::to_string(lines.size()) + " records printed for one element, expected the bound of 2048");
+    bool ascending = !lines.empty() && LastMs(lines.front()) == -2048.0 && LastMs(lines.back()) == -1.0;
+    for (std::size_t index = 1; ascending && index < lines.size(); ++index) ascending = LastMs(lines[index - 1]) < LastMs(lines[index]);
+    failures.Check(ascending, "store summary: the printed records are not the newest by last store, oldest first");
+    const auto busyText = [&reach](const std::vector<std::uint64_t>& counts, std::uint64_t outside) {
+        History::SummaryTable busy(32768);
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> elements;
+        for (std::uint64_t element = 0; element < counts.size(); ++element) {
+            const auto base = 0x10000 + element * (outside != 0 ? 0x400 : 0x200);
+            elements.emplace_back(base, base + 0x200);
+            for (std::uint64_t index = 0; index < counts[element]; ++index) busy.Add(StoreAt(SummaryNow - static_cast<std::int64_t>(index + 1) * Millisecond, base + (index % 0x100), base + 1 + (index % 0x100) + index / 0x100, 0x1b0000u, index + 1, Path::BufferFill));
+            for (std::uint64_t index = 0; index < outside; ++index) busy.Add(StoreAt(SummaryNow - static_cast<std::int64_t>(index + 1) * Millisecond, base + 0x100 + (index % 0x100), base + 0x201 + index / 0x100, 0x1b0000u, index + 1, Path::BufferFill));
+        }
+        return History::SummaryText(busy, reach, elements, 0x2a0000u, 5000, SummaryNow);
+    };
+    const auto printedBy = [](const std::string& text, std::size_t elements) {
+        std::vector<std::size_t> printed;
+        for (std::size_t element = 0; element < elements; ++element) {
+            const auto from = "[store summary] element " + std::to_string(element) + " ";
+            const auto to = element + 1 < elements ? "[store summary] element " + std::to_string(element + 1) + " " : std::string("[store summary]   address-store reach records");
+            printed.push_back(Lines(Section(text, from, to), "[store summary]     ").size());
+        }
+        return printed;
+    };
+    const auto even = busyText({Records, Records, Records, Records, Records}, 0);
+    const auto evenPrinted = printedBy(even, 5);
+    failures.Check(Lines(even, "[store summary]     ").size() == History::TripSummaryLines, "store summary: one trip printed " + std::to_string(Lines(even, "[store summary]     ").size()) + " record lines, expected the bound of 8192");
+    failures.Check(evenPrinted == std::vector<std::size_t>{1638, 1638, 1638, 1639, 1639}, "store summary: five elements of 2100 records did not share the trip's 8192 record lines evenly: " + std::to_string(evenPrinted[0]) + ", " + std::to_string(evenPrinted[1]) + ", " + std::to_string(evenPrinted[2]) + ", " + std::to_string(evenPrinted[3]) + ", " + std::to_string(evenPrinted[4]));
+    failures.Check(Count(even, "this element's share of the trip's 8192 record lines is 1638\n") == 3 && even.find("[store summary]   inside the element: 2100 records of 2100 stores, the newest 1639 by last store, oldest first; not printed: 461 records of 461 stores, the newest of them last stored -1640.000 ms batch 1640 (trip-3360), this element's share of the trip's 8192 record lines is 1639\n") != std::string::npos, "store summary: the record lines past an element's share are not counted");
+    const auto uneven = busyText({Records, Records, 100, Records, Records}, 0);
+    const auto unevenPrinted = printedBy(uneven, 5);
+    failures.Check(unevenPrinted == std::vector<std::size_t>{2023, 2023, 100, 2023, 2023} && Lines(uneven, "[store summary]     ").size() == History::TripSummaryLines, "store summary: the lines a small element leaves are not shared by the others: " + std::to_string(unevenPrinted[0]) + ", " + std::to_string(unevenPrinted[1]) + ", " + std::to_string(unevenPrinted[2]) + ", " + std::to_string(unevenPrinted[3]) + ", " + std::to_string(unevenPrinted[4]));
+    failures.Check(uneven.find("[store summary]   inside the element: 100 records of 100 stores, the newest 100 by last store, oldest first\n") != std::string::npos && Count(uneven, "the newest 2023 by last store, oldest first; not printed: 77 records of 77 stores, the newest of them last stored -2024.000 ms batch 2024 (trip-2976), this element's share of the trip's 8192 record lines is 2023\n") == 4, "store summary: the shares of an uneven trip are not printed");
+    const auto mixed = busyText({Records, Records, Records}, Records);
+    const auto mixedPrinted = printedBy(mixed, 3);
+    failures.Check(mixedPrinted == std::vector<std::size_t>{2730, 2731, 2731} && Lines(mixed, "[store summary]     ").size() == History::TripSummaryLines, "store summary: the records inside and extending outside an element do not share its lines: " + std::to_string(mixedPrinted[0]) + ", " + std::to_string(mixedPrinted[1]) + ", " + std::to_string(mixedPrinted[2]));
+    failures.Check(Count(mixed, "[store summary]   extending outside the element: 2100 records of 2100 stores, the newest 682 by last store, oldest first; not printed: 1418 records of 1418 stores, the newest of them last stored -683.000 ms batch 683 (trip-4317), this element's share of the trip's 8192 record lines is 2730\n") == 1 && Count(mixed, "this element's share of the trip's 8192 record lines is 2731\n") == 2, "store summary: the records extending outside an element past its share are not counted");
+}
+
+void OutOfOrder(Failures& failures) {
+    History::SummaryTable table(1);
+    table.Add(StoreAt(200, 0x10000, 0x10010, 0x1, 2));
+    table.Add(StoreAt(100, 0x10000, 0x10010, 0x1, 1));
+    table.Add(StoreAt(150, 0x10000, 0x10010, 0x1, 3));
+    auto all = All(table);
+    failures.Check(all.size() == 1 && all[0].count == 3 && all[0].first.ns == 100 && all[0].first.batch == 1 && all[0].first.queue == 1 && all[0].first.submission == 1001 && all[0].first.submitted == 0 && all[0].last.ns == 200 && all[0].last.batch == 2 && all[0].last.queue == 2 && all[0].last.submission == 1002, "store summary: stores that took the set's lock out of time order did not keep the earliest as first and the latest as last");
+    table.Add(StoreAt(200, 0x10000, 0x10010, 0x1, 4));
+    table.Add(StoreAt(300, 0x10000, 0x10010, 0x1, 5));
+    table.Add(StoreAt(250, 0x10000, 0x10010, 0x1, 6));
+    all = All(table);
+    failures.Check(all.size() == 1 && all[0].count == 6 && all[0].first.batch == 1 && all[0].first.queue == 1 && all[0].last.ns == 300 && all[0].last.batch == 5 && all[0].last.queue == 5, "store summary: a later store did not replace the last one, or an older one did");
+}
+
+void Chunks(Failures& failures) {
+    constexpr std::uint64_t Keys = 80000;
+    History::SummaryTable table(16384);
+    std::int64_t ns = 0;
+    std::uint64_t total = 0;
+    for (std::uint64_t key = 0; key < Keys; ++key) {
+        for (std::uint64_t store = 0; store <= key % 5; ++store) {
+            table.Add(StoreAt(++ns, key * 0x100, key * 0x100 + 0x10 + key % 16, 0x5 + key % 3, key + 1, Path::BufferFill));
+            ++total;
+        }
+    }
+    std::vector<bool> seen(Keys, false);
+    std::uint64_t visited = 0;
+    std::uint64_t stores = 0;
+    std::uint64_t wrong = 0;
+    table.Visit([&](const History::Summary& summary) {
+        ++visited;
+        stores += summary.count;
+        const auto key = summary.begin / 0x100;
+        if (key >= Keys || summary.begin != key * 0x100 || seen[key]) {
+            ++wrong;
+            return;
+        }
+        seen[key] = true;
+        if (summary.end != key * 0x100 + 0x10 + key % 16 || summary.program != 0x5 + key % 3 || summary.path != Path::BufferFill || summary.count != key % 5 + 1 || summary.first.batch != key + 1 || summary.last.batch != key + 1 || summary.last.ns - summary.first.ns != static_cast<std::int64_t>(key % 5)) ++wrong;
+    });
+    failures.Check(table.Capacity() == 131072 && table.Kept() > 65536 && visited == table.Kept() && table.Kept() + table.Evicted() == Keys && stores + table.EvictedStores() == total && wrong == 0, "store summary: a table past its first chunk of 65536 records kept " + std::to_string(table.Kept()) + " records, visited " + std::to_string(visited) + " of " + std::to_string(stores) + " stores with " + std::to_string(wrong) + " wrong, " + std::to_string(table.Evicted()) + " evicted of " + std::to_string(table.EvictedStores()) + " stores, of " + std::to_string(total));
+}
+
+int Summarize() {
+    Require(History::Enabled() && History::SummaryEnabled(), "store summary: the test needs APS5_STORE_HISTORY and APS5_STORE_HISTORY_SUMMARY");
+    Failures failures;
+    Coalescing(failures);
+    Eviction(failures);
+    Printing(failures);
+    Ordering(failures);
+    OutOfOrder(failures);
+    Chunks(failures);
+    failures.Finish("store summary");
+    std::puts("store summary tests passed");
+    return 0;
+}
+
 }
 
 int main(int argc, char** argv) {
     try {
         const std::string_view mode = argc > 1 ? argv[1] : "";
         if (mode == "--table") return Table();
+        if (mode == "--summary") return Summarize();
         if (mode == "--parse") return Parse();
         if (mode == "--bench") return Bench();
         if (mode == "--waits") return Waits();

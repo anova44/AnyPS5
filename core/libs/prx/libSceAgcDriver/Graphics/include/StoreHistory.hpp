@@ -4,6 +4,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <span>
 #include <string>
 #include <utility>
@@ -23,6 +25,15 @@ constexpr std::size_t TripNotableWaits = 256;
 constexpr std::size_t TripElements = 32;
 constexpr std::size_t TripAmprEntries = 512;
 constexpr unsigned MaxTrips = 8;
+constexpr std::size_t SummaryWays = 8;
+constexpr std::size_t SummarySets = std::size_t{1} << 19u;
+constexpr std::size_t SummaryRecords = SummarySets * SummaryWays;
+constexpr std::size_t ReachSummarySets = 512;
+constexpr std::size_t TripSummaryRecords = 2048;
+constexpr std::size_t TripSummaryWriters = 64;
+constexpr std::size_t TripSummaryReach = 64;
+constexpr std::size_t TripSummaryLines = 8192;
+constexpr unsigned SummarySpins = 64;
 
 enum class Path : std::uint8_t {
     None,
@@ -171,6 +182,52 @@ std::string WaitLine(const Wait& wait, std::int64_t now);
 std::string TripText(std::span<const std::pair<std::uint64_t, std::uint64_t>> elements, std::uint64_t program, std::uint64_t batch, std::int64_t now);
 std::string PrintTrip(std::span<const std::pair<std::uint64_t, std::uint64_t>> elements, std::uint64_t program, std::uint64_t batch);
 std::int64_t Now();
+
+struct Moment {
+    std::int64_t ns = 0;
+    std::uint64_t batch = 0;
+    std::uint64_t submission = 0;
+    std::uint64_t submitted = UnknownSerial;
+    std::uint64_t completed = UnknownSerial;
+    std::uint32_t queue = 0xffffu;
+};
+
+struct Summary {
+    std::uint64_t begin = 0;
+    std::uint64_t end = 0;
+    std::uint64_t program = 0;
+    Path path = Path::None;
+    std::uint8_t flags = 0;
+    std::uint32_t aux = 0;
+    std::uint64_t count = 0;
+    Moment first;
+    Moment last;
+};
+
+class SummaryTable {
+public:
+    explicit SummaryTable(std::size_t sets);
+    ~SummaryTable();
+    SummaryTable(const SummaryTable&) = delete;
+    SummaryTable& operator=(const SummaryTable&) = delete;
+    void Add(const Store& store);
+    void Visit(const std::function<void(const Summary&)>& visit) const;
+    std::size_t Capacity() const;
+    std::uint64_t Kept() const;
+    std::uint64_t Evicted() const;
+    std::uint64_t EvictedStores() const;
+    std::int64_t NewestEvicted() const;
+
+private:
+    struct State;
+    std::unique_ptr<State> state;
+};
+
+bool SummaryEnabled();
+SummaryTable& Summaries();
+SummaryTable& ReachSummaries();
+std::string SummaryLine(const Summary& summary, std::uint64_t program, std::uint64_t batch, std::int64_t now);
+std::string SummaryText(const SummaryTable& table, const SummaryTable& reach, std::span<const std::pair<std::uint64_t, std::uint64_t>> elements, std::uint64_t program, std::uint64_t batch, std::int64_t now);
 
 }
 
