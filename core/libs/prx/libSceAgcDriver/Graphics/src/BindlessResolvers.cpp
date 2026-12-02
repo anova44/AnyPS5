@@ -216,6 +216,7 @@ BindlessResolution DriverBindlessResolver::Commit(const BindlessPrepared& prepar
         descriptor.compareEnable = state->depthCompare;
         if (table) {
             Sampler::Validate(context, descriptor);
+            Require(!Sampler::ShaderAppliesLodBias(descriptor), "a sampler table entry with a LOD bias beyond the sampler limit needs a per-entry shader bias, which is not implemented");
             Require(!state->opaqueWhite || FourComponentFormat(texture->ViewFormat()), OpaqueWhiteRefusal);
             Require(!descriptor.nonSeamlessCube || context.nonSeamlessCubeMap, "a sampler table entry that disables seamless cube filtering needs VK_EXT_non_seamless_cube_map because dynamic texture/sampler pairing is not implemented");
         }
