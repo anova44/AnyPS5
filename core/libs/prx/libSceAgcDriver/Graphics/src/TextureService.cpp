@@ -597,6 +597,7 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
         kept.perUse = fresh.perUse;
         kept.dcc = fresh.dcc;
         if (!kept.perUse && perUseKeys.erase(key) != 0u) ++perUseEpoch;
+        else if (kept.perUse && perUseKeys.insert(key).second) ++perUseEpoch;
         return;
     }
     const auto lastUsed = found->second.lastUsed;
