@@ -14,6 +14,7 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include <array>
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -91,6 +92,9 @@ public:
     // replay's hook, on its threads): false when the device already holds a pipeline for the module.
     bool ReplayComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants);
     bool HasComputePipeline(const ShaderRecompiler::RecompileResult& shader) const;
+    bool HasReadyComputePipeline(const ShaderRecompiler::RecompileResult& shader) const;
+    enum class ColdIndirectResult : std::uint8_t { Empty, NonEmpty, Unreadable };
+    ColdIndirectResult CheckColdIndirectArguments(std::uint64_t arguments, std::array<std::uint32_t, 3>& counts);
     void PrebuildComputePipeline(const ShaderRecompiler::RecompileResult& shader, std::uint64_t programAddress = 0);
     enum class PrewarmOutcome { Built, Present, Unavailable };
     PrewarmOutcome PrewarmComputePipeline(const ShaderRecompiler::RecompileResult& shader, std::uint64_t programAddress, std::function<void()> boost = {});
@@ -269,6 +273,11 @@ public:
         std::uint64_t created, underGpuMutex, ahead;
     };
     static ComputePipelineCreation ComputePipelineCounts();
+    struct ColdIndirectCheck {
+        std::uint64_t checked, emptySkipped, nonEmpty, unreadable;
+        double checkMs;
+    };
+    static ColdIndirectCheck ColdIndirectCounts();
     struct DispatchMoveCount {
         std::uint64_t checked, exact, moved, refused, filtered, rebuilt, kept, served, inPlace;
     };
