@@ -2,7 +2,6 @@
 #include "Recompiler.hpp"
 #include "RdnaDecoder/DiagnosticSink.hpp"
 #include "StencilReplay.hpp"
-#include <deque>
 #include <limits>
 #include <algorithm>
 #include <array>
@@ -29,6 +28,7 @@
 #include <shared_mutex>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include "ControlFlow/include/ControlFlow/GraphBuilder.hpp"
 #include "ControlFlow/include/ControlFlow/Structurizer.hpp"
 #include "RdnaDecoder/include/RdnaDecoder/RdnaInstructionDecoder.hpp"
@@ -472,6 +472,14 @@ struct MaterializeTimes {
     bool shared = false;
 };
 
+struct MemoCharge {
+    explicit MemoCharge(std::uint64_t bytes);
+    MemoCharge(const MemoCharge&) = delete;
+    MemoCharge& operator=(const MemoCharge&) = delete;
+    ~MemoCharge();
+    std::uint64_t bytes = 0;
+};
+
 struct ResultMemoEntry {
     std::uint64_t variantId = 0;
     std::uint64_t hash = 0;
@@ -479,6 +487,7 @@ struct ResultMemoEntry {
     std::uint64_t used = 0;
     std::shared_ptr<const MemoPatch> patch;
     std::uint64_t bytes = 0;
+    std::shared_ptr<const MemoCharge> charge;
 };
 
 struct EmissionFailure {
@@ -1085,7 +1094,58 @@ struct SpecializedSpirv {
     SharedSpirv spirv;
 };
 
+constexpr std::size_t GiantSpirvWords = 500000;
+constexpr std::size_t PlanStageKinds = 8;
+constexpr std::size_t ReloadFallbackKinds = 4;
+
+struct PlanCounters {
+    std::atomic<std::uint64_t> live{0};
+    std::atomic<std::uint64_t> kept{0};
+    std::atomic<std::uint64_t> reloads{0};
+    std::atomic<std::uint64_t> reloadWords{0};
+    std::atomic<std::uint64_t> reloadNanoseconds{0};
+    std::atomic<std::uint64_t> rebuilds{0};
+    std::atomic<std::uint64_t> rebuildWords{0};
+    std::atomic<std::uint64_t> rebuildNanoseconds{0};
+    std::array<std::atomic<std::uint64_t>, ReloadFallbackKinds> fallbacks{};
+    std::atomic<std::uint64_t> prepares{0};
+    std::atomic<std::uint64_t> prepareNanoseconds{0};
+    std::atomic<std::uint64_t> selects{0};
+    std::atomic<std::uint64_t> selectNanoseconds{0};
+    std::atomic<std::uint64_t> modules{0};
+    std::atomic<std::uint64_t> moduleNanoseconds{0};
+    std::atomic<std::uint64_t> mutexWaitNanoseconds{0};
+    std::atomic<std::uint64_t> onceWaitNanoseconds{0};
+};
+
+std::array<PlanCounters, PlanStageKinds * 2u>& planCounters() {
+    static std::array<PlanCounters, PlanStageKinds * 2u> counters;
+    return counters;
+}
+
+PlanCounters& planCountersFor(ShaderStage stage, std::size_t words) {
+    return planCounters()[static_cast<std::size_t>(stage) % PlanStageKinds * 2u + (words >= GiantSpirvWords ? 1u : 0u)];
+}
+
+struct SpecializedTotals {
+    std::atomic<std::uint64_t> specializations{0};
+    std::atomic<std::uint64_t> kept{0};
+    std::atomic<std::uint64_t> reloads{0};
+    std::atomic<std::uint64_t> rebuilds{0};
+    std::array<std::atomic<std::uint64_t>, ReloadFallbackKinds> fallbacks{};
+};
+
+SpecializedTotals& specializedTotals() {
+    static SpecializedTotals totals;
+    return totals;
+}
+
+std::uint64_t sinceNanoseconds(std::chrono::steady_clock::time_point started) {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
+}
+
 std::vector<std::uint32_t> specializeWords(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
+    specializedTotals().specializations.fetch_add(1, std::memory_order_relaxed);
     auto source = SpecializeVertexInputTypes(artifact, classes);
     std::map<std::uint32_t, std::uint32_t> supplied;
     for (const auto& constant : constants) {
@@ -1243,9 +1303,18 @@ std::vector<std::byte> specializedCacheKey(const CompiledShaderArtifact& artifac
     return key;
 }
 
-std::vector<std::uint32_t> cachedSpecializeWords(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
+bool specializedCache() {
     static const bool enabled = std::getenv("APS5_NO_SPECIALIZED_CACHE") == nullptr && ShaderDiskCache::Enabled();
-    if (!enabled) return specializeWords(artifact, classes, constants, target);
+    return enabled;
+}
+
+bool specializedReload() {
+    static const bool enabled = std::getenv("APS5_NO_SPECIALIZED_RELOAD") == nullptr;
+    return enabled && specializedCache();
+}
+
+std::vector<std::uint32_t> cachedSpecializeWords(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
+    if (!specializedCache()) return specializeWords(artifact, classes, constants, target);
     auto key = specializedCacheKey(artifact, classes, constants, target);
     std::vector<std::uint32_t> words;
     if (ShaderDiskCache::LoadSpecialized(key, words)) return words;
@@ -1254,26 +1323,97 @@ std::vector<std::uint32_t> cachedSpecializeWords(const CompiledShaderArtifact& a
     return words;
 }
 
-void keepSpecializedWords(const SharedSpirv& spirv) {
-    static const std::uint64_t budget = [] {
-        const char* text = std::getenv("APS5_KEEP_SPECIALIZED_MIB");
-        if (text == nullptr) return std::uint64_t{0};
-        char* end = nullptr;
-        const auto mib = std::strtoull(text, &end, 0);
-        if (end == text || *end != '\0') throw std::runtime_error("ShaderRecompiler: APS5_KEEP_SPECIALIZED_MIB must be a whole number of MiB");
-        return std::min<std::uint64_t>(mib, std::numeric_limits<std::uint64_t>::max() >> 20u) << 20u;
-    }();
-    if (budget == 0u || spirv.empty()) return;
-    static std::mutex mutex;
-    static std::deque<SharedSpirv> kept;
-    static std::uint64_t bytes = 0;
-    std::lock_guard lock(mutex);
-    kept.push_back(spirv);
-    bytes += spirv.size() * sizeof(std::uint32_t);
-    while (bytes > budget && !kept.empty()) {
-        bytes -= kept.front().size() * sizeof(std::uint32_t);
-        kept.pop_front();
+constexpr std::uint64_t DefaultSpecializedKeepMib = 256;
+
+std::uint64_t specializedKeepSetting() {
+    const char* text = std::getenv("APS5_KEEP_SPECIALIZED_MIB");
+    if (text == nullptr) return DefaultSpecializedKeepMib << 20u;
+    char* end = nullptr;
+    const auto mib = std::strtoull(text, &end, 0);
+    if (end == text || *end != '\0') throw std::runtime_error("ShaderRecompiler: APS5_KEEP_SPECIALIZED_MIB must be a whole number of MiB");
+    return std::min<std::uint64_t>(mib, std::numeric_limits<std::uint64_t>::max() >> 20u) << 20u;
+}
+
+struct SpirvContentHashKey {
+    std::size_t operator()(const SpirvContentHash& hash) const {
+        return static_cast<std::size_t>(hash.low ^ (hash.high * 0x9e3779b97f4a7c15ull));
     }
+};
+
+struct SpecializedKeep {
+    SpecializedKeep() : budget(specializedKeepSetting()) {}
+    std::mutex mutex;
+    std::list<SharedSpirv> order;
+    std::unordered_map<SpirvContentHash, std::list<SharedSpirv>::iterator, SpirvContentHashKey> index;
+    std::uint64_t bytes = 0;
+    std::atomic<std::uint64_t> budget;
+    std::atomic<std::uint64_t> inserted{0};
+    std::atomic<std::uint64_t> refreshed{0};
+    std::atomic<std::uint64_t> dropped{0};
+};
+
+SpecializedKeep& specializedKeep() {
+    static SpecializedKeep keep;
+    return keep;
+}
+
+std::uint64_t spirvBytes(const SharedSpirv& spirv) {
+    return static_cast<std::uint64_t>(spirv.size()) * sizeof(std::uint32_t);
+}
+
+std::uint64_t keptAloneBytes(const SpecializedKeep& keep) {
+    std::uint64_t bytes = 0;
+    for (const auto& spirv : keep.order) {
+        if (spirv.Holders() == 1) bytes += spirvBytes(spirv);
+    }
+    return bytes;
+}
+
+std::vector<SharedSpirv> trimSpecializedKeep(SpecializedKeep& keep, std::uint64_t budget, const SharedSpirv* entering = nullptr) {
+    const auto counted = [&](const SharedSpirv& spirv) { return spirv.Holders() == 1 || (entering != nullptr && spirv.SameHolder(*entering)); };
+    std::vector<SharedSpirv> released;
+    std::uint64_t alone = 0;
+    if (budget != 0u) {
+        for (const auto& spirv : keep.order) {
+            if (counted(spirv)) alone += spirvBytes(spirv);
+        }
+    }
+    for (auto entry = keep.order.end(); entry != keep.order.begin() && (budget == 0u || alone > budget);) {
+        --entry;
+        const bool sole = counted(*entry);
+        if (budget != 0u && !sole) continue;
+        const auto bytes = spirvBytes(*entry);
+        if (sole) alone -= std::min(alone, bytes);
+        keep.bytes -= bytes;
+        keep.index.erase(entry->ContentHash());
+        released.push_back(std::move(*entry));
+        entry = keep.order.erase(entry);
+        keep.dropped.fetch_add(1, std::memory_order_relaxed);
+    }
+    return released;
+}
+
+bool keepSpecializedWords(const SharedSpirv& spirv) {
+    auto& keep = specializedKeep();
+    const auto budget = keep.budget.load(std::memory_order_relaxed);
+    if (budget == 0u || spirv.empty()) return false;
+    const auto hash = spirv.ContentHash();
+    std::vector<SharedSpirv> released;
+    std::lock_guard lock(keep.mutex);
+    if (const auto found = keep.index.find(hash); found != keep.index.end()) {
+        keep.order.splice(keep.order.begin(), keep.order, found->second);
+        keep.refreshed.fetch_add(1, std::memory_order_relaxed);
+        if (found->second->SameHolder(spirv)) return spirv.Holders() == 2;
+        released.push_back(std::exchange(*found->second, spirv));
+        return false;
+    }
+    if (spirvBytes(spirv) > budget) return false;
+    keep.order.push_front(spirv);
+    keep.index.emplace(hash, keep.order.begin());
+    keep.bytes += spirvBytes(spirv);
+    keep.inserted.fetch_add(1, std::memory_order_relaxed);
+    released = trimSpecializedKeep(keep, budget, &spirv);
+    return false;
 }
 
 SpecializedSpirv buildSpecializedModule(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
@@ -1308,23 +1448,94 @@ SpecializedSpirv buildSpecializedModule(const CompiledShaderArtifact& artifact, 
     return {std::move(module), std::move(spirv)};
 }
 
-SharedSpirv specializedWords(const SpecializedModule& module, const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
-    std::lock_guard lock(module.mutex);
-    if (auto spirv = module.spirv.Lock(); !spirv.empty()) return spirv;
+std::unique_lock<std::mutex> lockModule(const SpecializedModule& module, PlanCounters* counters) {
+    std::unique_lock lock(module.mutex, std::try_to_lock);
+    if (lock.owns_lock()) return lock;
+    const auto started = std::chrono::steady_clock::now();
+    lock.lock();
+    if (counters != nullptr) counters->mutexWaitNanoseconds.fetch_add(sinceNanoseconds(started), std::memory_order_relaxed);
+    return lock;
+}
+
+void countFallback(SpecializedTotals& totals, PlanCounters* counters, SpecializedReloadFallback fallback) {
+    const auto index = static_cast<std::size_t>(fallback);
+    totals.fallbacks[index].fetch_add(1, std::memory_order_relaxed);
+    if (counters != nullptr) counters->fallbacks[index].fetch_add(1, std::memory_order_relaxed);
+}
+
+void countHeldWords(PlanCounters* counters, bool kept) {
+    if (kept) specializedTotals().kept.fetch_add(1, std::memory_order_relaxed);
+    if (counters != nullptr) (kept ? counters->kept : counters->live).fetch_add(1, std::memory_order_relaxed);
+}
+
+SharedSpirv specializedWords(const SpecializedModule& module, const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target, PlanCounters* counters) {
+    auto lock = lockModule(module, counters);
+    if (auto spirv = module.spirv.Lock(); !spirv.empty()) {
+        lock.unlock();
+        countHeldWords(counters, keepSpecializedWords(spirv));
+        return spirv;
+    }
+    auto& totals = specializedTotals();
+    const auto started = std::chrono::steady_clock::now();
+    auto fallback = SpecializedReloadFallback::Off;
+    std::vector<std::byte> key;
+    if (specializedReload()) {
+        key = specializedCacheKey(artifact, classes, constants, target);
+        std::vector<std::uint32_t> words;
+        auto status = ShaderDiskCache::LoadStatus::Absent;
+        if (ShaderDiskCache::LoadSpecialized(key, words, &status)) {
+            auto spirv = InternSpirv(std::move(words));
+            if (spirv.ContentHash() == module.hash) {
+                module.spirv = spirv.Weaken();
+                lock.unlock();
+                totals.reloads.fetch_add(1, std::memory_order_relaxed);
+                if (counters != nullptr) {
+                    counters->reloads.fetch_add(1, std::memory_order_relaxed);
+                    counters->reloadWords.fetch_add(spirv.size(), std::memory_order_relaxed);
+                    counters->reloadNanoseconds.fetch_add(sinceNanoseconds(started), std::memory_order_relaxed);
+                }
+                keepSpecializedWords(spirv);
+                return spirv;
+            }
+            fallback = SpecializedReloadFallback::Mismatch;
+        } else {
+            fallback = status == ShaderDiskCache::LoadStatus::Rejected ? SpecializedReloadFallback::Rejected : SpecializedReloadFallback::Absent;
+        }
+    }
+    countFallback(totals, counters, fallback);
     auto spirv = InternSpirv(specializeWords(artifact, classes, constants, target));
     if (spirv.ContentHash() != module.hash) throw std::runtime_error("ShaderRecompiler: a specialized module built again from its key differs from its first build");
     module.spirv = spirv.Weaken();
+    lock.unlock();
+    if (!key.empty()) ShaderDiskCache::StoreSpecialized(std::move(key), spirv.Copy());
+    totals.rebuilds.fetch_add(1, std::memory_order_relaxed);
+    if (counters != nullptr) {
+        counters->rebuilds.fetch_add(1, std::memory_order_relaxed);
+        counters->rebuildWords.fetch_add(spirv.size(), std::memory_order_relaxed);
+        counters->rebuildNanoseconds.fetch_add(sinceNanoseconds(started), std::memory_order_relaxed);
+    }
     keepSpecializedWords(spirv);
     return spirv;
 }
 
 template <typename Entry, typename Function>
-void runOnce(Entry& entry, Function&& function) {
+void runOnce(Entry& entry, Function&& function, PlanCounters* counters = nullptr, std::atomic<std::uint64_t> PlanCounters::* count = nullptr, std::atomic<std::uint64_t> PlanCounters::* nanoseconds = nullptr) {
     if (entry.done.load(std::memory_order_acquire)) return;
+    const auto started = std::chrono::steady_clock::now();
+    bool ran = false;
     std::call_once(entry.ready, [&] {
         function();
         entry.done.store(true, std::memory_order_release);
+        ran = true;
     });
+    if (counters == nullptr) return;
+    const auto elapsed = sinceNanoseconds(started);
+    if (!ran) {
+        counters->onceWaitNanoseconds.fetch_add(elapsed, std::memory_order_relaxed);
+    } else if (count != nullptr && nanoseconds != nullptr) {
+        (counters->*count).fetch_add(1, std::memory_order_relaxed);
+        (counters->*nanoseconds).fetch_add(elapsed, std::memory_order_relaxed);
+    }
 }
 
 struct SpecializedModuleEntry {
@@ -1358,12 +1569,18 @@ struct RegistrationModuleEntry {
     std::shared_ptr<const SpecializedModule> module;
 };
 
-SharedSpirv lockedWords(const SpecializedModule& module) {
-    std::lock_guard lock(module.mutex);
-    return module.spirv.Lock();
+SharedSpirv lockedWords(const SpecializedModule& module, PlanCounters* counters) {
+    SharedSpirv spirv;
+    {
+        const auto lock = lockModule(module, counters);
+        spirv = module.spirv.Lock();
+    }
+    if (spirv.empty()) return spirv;
+    countHeldWords(counters, keepSpecializedWords(spirv));
+    return spirv;
 }
 
-SpecializedSpirv registrationModule(std::uint64_t variantId, std::span<const std::uint32_t> moduleKey, const std::function<SpecializedSpirv()>& specialize) {
+SpecializedSpirv registrationModule(std::uint64_t variantId, std::span<const std::uint32_t> moduleKey, const std::function<SpecializedSpirv()>& specialize, PlanCounters* counters) {
     std::vector<std::uint64_t> key{variantId};
     key.insert(key.end(), moduleKey.begin(), moduleKey.end());
     static PrimedSharedMutex mutex;
@@ -1387,14 +1604,14 @@ SpecializedSpirv registrationModule(std::uint64_t variantId, std::span<const std
         } catch (...) {
             entry->failure = std::current_exception();
         }
-    });
+    }, counters);
     if (entry->failure) std::rethrow_exception(entry->failure);
-    if (built.empty()) built = lockedWords(*entry->module);
+    if (built.empty()) built = lockedWords(*entry->module, counters);
     if (built.empty()) built = specialize().spirv;
     return {entry->module, std::move(built)};
 }
 
-std::shared_ptr<PreparedBindingPlan> preparedBindingPlan(const CompiledVariant& variant, const ResourceSnapshot& snapshot, std::span<const std::uint8_t> exports, bool fragmentDescriptorSet, bool shaderImageMinLod, std::span<const std::uint64_t> storageReadFormats) {
+std::shared_ptr<PreparedBindingPlan> preparedBindingPlan(const CompiledVariant& variant, const ResourceSnapshot& snapshot, std::span<const std::uint8_t> exports, bool fragmentDescriptorSet, bool shaderImageMinLod, std::span<const std::uint64_t> storageReadFormats, PlanCounters* counters) {
     struct BindingPlanKeyStorage {};
     auto& key = HostThreadLocal<std::vector<std::uint64_t>, BindingPlanKeyStorage>();
     key.clear();
@@ -1413,6 +1630,13 @@ std::shared_ptr<PreparedBindingPlan> preparedBindingPlan(const CompiledVariant& 
         key.push_back(descriptor.dwords[0] != 0u || (descriptor.dwords[1] & 0xffu) != 0u);
         key.push_back(descriptor.dwords[1] & ~0xffu);
         for (std::size_t word = 2; word < 8; ++word) key.push_back(descriptor.dwords[word]);
+    }
+    const auto& images = variant.info.info.images;
+    if (!variant.artifact.registrationModule && std::ranges::any_of(images, [](const ImageResource& image) { return image.resourceClass == ImageResourceClass::Storage && image.written; })) {
+        for (std::uint32_t index = 0; index < images.size(); ++index) {
+            const auto storage = ResourceMaterializer::StorageReadImage(variant.info.info, index);
+            if (storage != NoTable) key.push_back(snapshot.images.at(index) == snapshot.images.at(storage) ? 1u : 0u);
+        }
     }
     for (std::size_t index = 0; index < variant.info.info.samplers.size(); ++index) {
         const auto& descriptor = snapshot.samplers.at(index);
@@ -1439,7 +1663,7 @@ std::shared_ptr<PreparedBindingPlan> preparedBindingPlan(const CompiledVariant& 
         } catch (...) {
             plan->failure = std::current_exception();
         }
-    });
+    }, counters, &PlanCounters::prepares, &PlanCounters::prepareNanoseconds);
     if (plan->failure) std::rethrow_exception(plan->failure);
     return plan;
 }
@@ -1505,7 +1729,7 @@ void traceSpecializationVariant(std::span<const std::uint64_t> key, std::span<co
     std::fprintf(stderr, "[specialization-variant] variant %016llx: a new module (%s SPIR-V as its nearest variant) differs in %zu of %zu values:%s\n", static_cast<unsigned long long>(key[0]), sameSpirv, count, values.size(), changes.c_str());
 }
 
-SpecializedSpirv specializeModule(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
+SpecializedSpirv specializeModule(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target, PlanCounters* counters) {
     static const bool trace = std::getenv("APS5_TRACE_SPECIALIZATION_VARIANTS") != nullptr;
     struct ModuleKeyStorage {};
     auto& key = HostThreadLocal<std::vector<std::uint64_t>, ModuleKeyStorage>();
@@ -1547,10 +1771,10 @@ SpecializedSpirv specializeModule(const CompiledShaderArtifact& artifact, std::s
         } catch (...) {
             entry->failure = std::current_exception();
         }
-    });
+    }, counters, &PlanCounters::modules, &PlanCounters::moduleNanoseconds);
     if (neighbour != nullptr) traceSpecializationVariant(key, neighbourKey, entry->module.get(), neighbour->done.load(std::memory_order_acquire) ? neighbour->module.get() : nullptr);
     if (entry->failure) std::rethrow_exception(entry->failure);
-    if (built.empty()) built = specializedWords(*entry->module, artifact, classes, constants, target);
+    if (built.empty()) built = specializedWords(*entry->module, artifact, classes, constants, target, counters);
     return {entry->module, std::move(built)};
 }
 
@@ -1689,7 +1913,8 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
         const auto index = reg - request.context.userDataBaseRegister;
         result.userDataRegisterReads |= reg >= request.context.userDataBaseRegister && index < 64u ? std::uint64_t{1} << index : ~std::uint64_t{0};
     }
-    const auto plan = preparedBindingPlan(variant, snapshot, request.context.pixel ? std::span<const std::uint8_t>(request.context.pixel->targetExportMapping) : std::span<const std::uint8_t>{}, request.target.registrationModules, request.target.shaderImageMinLod, request.target.storageReadFormats);
+    auto* planCounter = &planCountersFor(request.shader.stage, artifact.spirv.size());
+    const auto plan = preparedBindingPlan(variant, snapshot, request.context.pixel ? std::span<const std::uint8_t>(request.context.pixel->targetExportMapping) : std::span<const std::uint8_t>{}, request.target.registrationModules, request.target.shaderImageMinLod, request.target.storageReadFormats, planCounter);
     const DescriptorBindingPlan* bindingPlan = &plan->bindings;
     std::shared_ptr<PreparedModuleEntry> entry;
     struct LocalModuleKeyStorage {};
@@ -1782,7 +2007,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
                     constants.push_back({first + 5u, kind});
                 }
             }
-            return artifact.registrationModule && plan->bindings.specialization.empty() ? registrationModule(artifact.variantId, moduleKey, [&] { return specializeModule(variant.artifact, vertexClasses, constants, request.target); }) : specializeModule(variant.artifact, vertexClasses, constants, request.target);
+            return artifact.registrationModule && plan->bindings.specialization.empty() ? registrationModule(artifact.variantId, moduleKey, [&] { return specializeModule(variant.artifact, vertexClasses, constants, request.target, planCounter); }, planCounter) : specializeModule(variant.artifact, vertexClasses, constants, request.target, planCounter);
         };
         SharedSpirv built;
         const auto prepare = [&] {
@@ -1800,10 +2025,10 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
             } catch (...) {
                 entry->failure = std::current_exception();
             }
-        });
+        }, planCounter, &PlanCounters::selects, &PlanCounters::selectNanoseconds);
         if (entry->failure) std::rethrow_exception(entry->failure);
         const auto& module = entry->module;
-        if (built.empty()) built = lockedWords(*module);
+        if (built.empty()) built = lockedWords(*module, planCounter);
         if (built.empty()) built = specialize().spirv;
         result.specializationId = module->specializationId;
         result.spirv = std::move(built);
@@ -2129,6 +2354,7 @@ struct ResultMemoCounters {
     std::atomic<std::uint64_t> planNanoseconds{0}, tableNanoseconds{0}, builderNanoseconds{0}, bindlessNanoseconds{0}, fullResolutions{0}, sharedResolutions{0};
     std::atomic<std::int64_t> lastReport{0};
     std::atomic<std::uint64_t> clock{0}, heldBytes{0}, heldEntries{0};
+    std::atomic<std::uint64_t> deferred{0}, secondSightings{0};
 };
 
 void patchImageAddress(std::span<std::uint32_t, 8> words, const DescriptorValue& descriptor) {
@@ -2216,8 +2442,8 @@ const char* bindingDifference(const DescriptorBinding& left, const DescriptorBin
 }
 
 ResultMemoCounters& resultMemoCounters() {
-    static ResultMemoCounters counters;
-    return counters;
+    static auto* counters = new ResultMemoCounters();
+    return *counters;
 }
 
 std::uint64_t nextMemoUse() {
@@ -2289,6 +2515,33 @@ std::function<void()>& resultMemoTrimHook() {
     return hook;
 }
 
+constexpr std::size_t ResultMemoSightingSets = 8192;
+
+std::atomic<std::uint64_t>& resultMemoAdmissionBytes() {
+    static std::atomic<std::uint64_t> threshold{[] {
+        const char* value = std::getenv("APS5_RESULT_MEMO_ADMIT_KIB");
+        const std::uint64_t kibibytes = value == nullptr || *value == '\0' ? 256u : std::strtoull(value, nullptr, 10);
+        return kibibytes << 10u;
+    }()};
+    return threshold;
+}
+
+bool admitResult(std::uint64_t variantId, std::uint64_t key, std::uint64_t bytes) {
+    const auto threshold = resultMemoAdmissionBytes().load(std::memory_order_relaxed);
+    if (threshold == 0u || bytes < threshold) return true;
+    static std::array<std::array<std::atomic<std::uint64_t>, 2>, ResultMemoSightingSets> sightings{};
+    const auto tag = ((variantId * 0x9e3779b97f4a7c15ull) ^ key) | 1u;
+    auto& set = sightings[static_cast<std::size_t>((tag ^ (tag >> 32u)) % ResultMemoSightingSets)];
+    auto& counters = resultMemoCounters();
+    if (set[0].load(std::memory_order_relaxed) == tag || set[1].load(std::memory_order_relaxed) == tag) {
+        counters.secondSightings.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    set[1].store(set[0].exchange(tag, std::memory_order_relaxed), std::memory_order_relaxed);
+    counters.deferred.fetch_add(1, std::memory_order_relaxed);
+    return false;
+}
+
 void trimResultMemo(std::uint64_t budget) {
     std::lock_guard trim(resultMemoTrimMutex());
     auto& counters = resultMemoCounters();
@@ -2303,41 +2556,59 @@ void trimResultMemo(std::uint64_t budget) {
                 if (auto source = weak.lock()) sources.push_back(std::move(source));
             }
         }
-        std::vector<std::pair<std::uint64_t, std::uint64_t>> stamps;
+        struct Candidate {
+            std::shared_ptr<const MemoCharge> charge;
+            std::uint64_t used = 0;
+            std::uint64_t bytes = 0;
+            bool donor = false;
+        };
+        std::vector<Candidate> candidates;
+        std::unordered_map<const MemoCharge*, std::size_t> candidateOf;
         for (const auto& source : sources) {
             std::lock_guard lock(source->mutex);
             for (const auto* table : {source->memo.get(), source->maskedMemo.get()}) {
                 if (table == nullptr) continue;
+                const bool donors = table == source->maskedMemo.get();
                 for (const auto& entry : *table) {
-                    if (entry.result != nullptr) stamps.emplace_back(entry.used, entry.bytes);
+                    if (entry.result == nullptr) continue;
+                    const auto [found, inserted] = candidateOf.try_emplace(entry.charge.get(), candidates.size());
+                    if (inserted) candidates.push_back({entry.charge, 0u, entry.charge != nullptr ? entry.charge->bytes : 0u, false});
+                    auto& candidate = candidates[found->second];
+                    candidate.used = std::max(candidate.used, entry.used);
+                    candidate.bytes += entry.bytes;
+                    candidate.donor = candidate.donor || donors;
                 }
             }
         }
-        if (stamps.empty()) return;
-        std::sort(stamps.begin(), stamps.end());
+        if (candidates.empty()) return;
+        static const bool lru = std::getenv("APS5_RESULT_MEMO_LRU_TRIM") != nullptr;
+        std::sort(candidates.begin(), candidates.end(), [](const Candidate& left, const Candidate& right) { return !lru && left.donor != right.donor ? right.donor : left.used < right.used; });
         const auto excess = held - budget / 4u * 3u;
         std::uint64_t freed = 0;
-        std::uint64_t threshold = 0;
-        for (const auto& [used, bytes] : stamps) {
-            threshold = used;
-            freed += bytes;
+        std::unordered_map<const MemoCharge*, std::uint64_t> selected;
+        for (const auto& candidate : candidates) {
             if (freed >= excess) break;
+            selected.emplace(candidate.charge.get(), candidate.used);
+            freed += candidate.bytes;
         }
         std::uint64_t dropped = 0;
+        std::unordered_set<const MemoCharge*> released;
         for (const auto& source : sources) {
             std::lock_guard lock(source->mutex);
             for (auto* table : {source->memo.get(), source->maskedMemo.get()}) {
                 if (table == nullptr) continue;
                 for (auto& entry : *table) {
-                    if (entry.result == nullptr || entry.used > threshold) continue;
+                    if (entry.result == nullptr) continue;
+                    const auto found = selected.find(entry.charge.get());
+                    if (found == selected.end() || entry.used > found->second) continue;
                     counters.heldBytes.fetch_sub(entry.bytes, std::memory_order_relaxed);
-                    counters.heldEntries.fetch_sub(1, std::memory_order_relaxed);
-                    counters.trimmed.fetch_add(1, std::memory_order_relaxed);
+                    released.insert(entry.charge.get());
                     entry = {};
                     ++dropped;
                 }
             }
         }
+        counters.trimmed.fetch_add(released.size(), std::memory_order_relaxed);
         if (dropped == 0) return;
     }
 }
@@ -2348,6 +2619,59 @@ void verifyPatchedResult(const RecompileResult& patched, const RecompileResult& 
     resultMemoCounters().mismatches.fetch_add(1, std::memory_order_relaxed);
     static std::atomic<std::uint32_t> printed{0};
     if (const auto index = printed.fetch_add(1, std::memory_order_relaxed); index < 20u) std::fprintf(stderr, "[recompile] masked result memo mismatch %u: variant %016llx differs in its %s\n", index + 1u, static_cast<unsigned long long>(variantId), difference.c_str());
+}
+
+std::string specializedWordsLine() {
+    static constexpr std::array<const char*, PlanStageKinds> stages{"compute", "vertex", "tessellation control", "tessellation evaluation", "geometry", "fragment", "local", "mesh"};
+    const auto milliseconds = [](std::uint64_t nanoseconds) { return static_cast<double>(nanoseconds) / 1e6; };
+    std::string classes;
+    for (std::size_t index = 0; index < planCounters().size(); ++index) {
+        auto& counters = planCounters()[index];
+        const auto take = [](std::atomic<std::uint64_t>& value) { return static_cast<unsigned long long>(value.exchange(0, std::memory_order_relaxed)); };
+        const unsigned long long values[] = {
+            take(counters.live), take(counters.kept), take(counters.reloads), take(counters.reloadWords), take(counters.reloadNanoseconds),
+            take(counters.rebuilds), take(counters.rebuildWords), take(counters.rebuildNanoseconds),
+            take(counters.fallbacks[0]), take(counters.fallbacks[1]), take(counters.fallbacks[2]), take(counters.fallbacks[3]),
+            take(counters.prepares), take(counters.prepareNanoseconds), take(counters.selects), take(counters.selectNanoseconds),
+            take(counters.modules), take(counters.moduleNanoseconds), take(counters.mutexWaitNanoseconds), take(counters.onceWaitNanoseconds)};
+        if (std::ranges::all_of(values, [](unsigned long long value) { return value == 0u; })) continue;
+        char text[640];
+        std::snprintf(text, sizeof(text), "; %s%s: %llu live, %llu kept, %llu reloaded (%llu words, %.1f ms), %llu rebuilt (%llu words, %.1f ms), fallbacks %llu off / %llu absent / %llu rejected / %llu mismatched, %llu prepares (%.1f ms), %llu selects (%.1f ms), %llu new modules (%.1f ms), waits %.1f ms for module words / %.1f ms for first builds",
+            stages[index / 2u], index % 2u != 0u ? " giant" : "", values[0], values[1], values[2], values[3], milliseconds(values[4]), values[5], values[6], milliseconds(values[7]), values[8], values[9], values[10], values[11],
+            values[12], milliseconds(values[13]), values[14], milliseconds(values[15]), values[16], milliseconds(values[17]), milliseconds(values[18]), milliseconds(values[19]));
+        classes += text;
+    }
+    auto& keep = specializedKeep();
+    std::uint64_t modules = 0;
+    std::uint64_t bytes = 0;
+    std::uint64_t alone = 0;
+    {
+        std::lock_guard lock(keep.mutex);
+        modules = keep.order.size();
+        bytes = keep.bytes;
+        alone = keptAloneBytes(keep);
+    }
+    static std::atomic<std::uint64_t> reportedInserted{0};
+    static std::atomic<std::uint64_t> reportedRefreshed{0};
+    static std::atomic<std::uint64_t> reportedDropped{0};
+    const auto inserted = keep.inserted.load(std::memory_order_relaxed);
+    const auto refreshed = keep.refreshed.load(std::memory_order_relaxed);
+    const auto dropped = keep.dropped.load(std::memory_order_relaxed);
+    const auto mebibytes = [](std::uint64_t value) { return static_cast<double>(value) / 1048576.0; };
+    const auto budget = mebibytes(keep.budget.load(std::memory_order_relaxed));
+    const auto newlyInserted = static_cast<unsigned long long>(inserted - reportedInserted.exchange(inserted, std::memory_order_relaxed));
+    const auto newlyRefreshed = static_cast<unsigned long long>(refreshed - reportedRefreshed.exchange(refreshed, std::memory_order_relaxed));
+    const auto newlyDropped = static_cast<unsigned long long>(dropped - reportedDropped.exchange(dropped, std::memory_order_relaxed));
+    const auto print = [&](char* out, std::size_t size) {
+        return std::snprintf(out, size, "[recompile] specialized words (10 s): keep %llu modules, %.1f MiB held by the keep alone of a %.1f MiB budget, %.1f MiB in all, %llu inserted, %llu refreshed, %llu dropped%s\n", static_cast<unsigned long long>(modules), mebibytes(alone), budget, mebibytes(bytes), newlyInserted, newlyRefreshed, newlyDropped, classes.c_str());
+    };
+    std::string text(static_cast<std::size_t>(print(nullptr, 0)), '\0');
+    print(text.data(), text.size() + 1u);
+    return text;
+}
+
+void reportSpecializedWords() {
+    ProfileLine("%s", specializedWordsLine().c_str());
 }
 
 void reportResultMemo() {
@@ -2375,15 +2699,18 @@ void reportResultMemo() {
     const auto bindless = counters.bindlessNanoseconds.exchange(0, std::memory_order_relaxed);
     const auto fullResolutions = counters.fullResolutions.exchange(0, std::memory_order_relaxed);
     const auto sharedResolutions = counters.sharedResolutions.exchange(0, std::memory_order_relaxed);
+    const auto deferred = counters.deferred.exchange(0, std::memory_order_relaxed);
+    const auto secondSightings = counters.secondSightings.exchange(0, std::memory_order_relaxed);
     const auto split = plan + tables + builder + bindless;
     const auto other = populate > split ? populate - split : 0u;
     const auto total = static_cast<double>(hits + patched + misses);
     const auto perMiss = [&](std::uint64_t nanoseconds) { return misses != 0 ? static_cast<double>(nanoseconds) / 1000.0 / static_cast<double>(misses) : 0.0; };
     const auto milliseconds = [](std::uint64_t nanoseconds) { return static_cast<double>(nanoseconds) / 1e6; };
-    ProfileLine("[recompile] result memo (10 s): %llu hits, %llu patched, %llu misses (%.1f%% hits, %.1f%% patched), Populate %.1f us per miss / %.1f ms in total, patch %.1f us each / %.1f ms in total, %llu evictions, %llu patch mismatches, %llu trimmed; %llu results held, %.1f MiB; split per miss / in total: plan %.1f us / %.1f ms, tables %.1f us / %.1f ms, builder %.1f us / %.1f ms, bindless %.1f us / %.1f ms, other %.1f us / %.1f ms; table resolutions %llu in full, %llu shared\n", static_cast<unsigned long long>(hits), static_cast<unsigned long long>(patched), static_cast<unsigned long long>(misses), total != 0.0 ? 100.0 * static_cast<double>(hits) / total : 0.0, total != 0.0 ? 100.0 * static_cast<double>(patched) / total : 0.0, perMiss(populate), milliseconds(populate), patched != 0 ? static_cast<double>(patching) / 1000.0 / static_cast<double>(patched) : 0.0, milliseconds(patching), static_cast<unsigned long long>(evictions), static_cast<unsigned long long>(mismatches), static_cast<unsigned long long>(trimmed), static_cast<unsigned long long>(counters.heldEntries.load(std::memory_order_relaxed)), static_cast<double>(counters.heldBytes.load(std::memory_order_relaxed)) / 1048576.0, perMiss(plan), milliseconds(plan), perMiss(tables), milliseconds(tables), perMiss(builder), milliseconds(builder), perMiss(bindless), milliseconds(bindless), perMiss(other), milliseconds(other), static_cast<unsigned long long>(fullResolutions), static_cast<unsigned long long>(sharedResolutions));
+    ProfileLine("[recompile] result memo (10 s): %llu hits, %llu patched, %llu misses (%.1f%% hits, %.1f%% patched), Populate %.1f us per miss / %.1f ms in total, patch %.1f us each / %.1f ms in total, %llu evictions, %llu patch mismatches, %llu trimmed; %llu results held, %.1f MiB; split per miss / in total: plan %.1f us / %.1f ms, tables %.1f us / %.1f ms, builder %.1f us / %.1f ms, bindless %.1f us / %.1f ms, other %.1f us / %.1f ms; table resolutions %llu in full, %llu shared; %llu results of %.0f KiB or more deferred to a second sighting, %llu admitted at it\n", static_cast<unsigned long long>(hits), static_cast<unsigned long long>(patched), static_cast<unsigned long long>(misses), total != 0.0 ? 100.0 * static_cast<double>(hits) / total : 0.0, total != 0.0 ? 100.0 * static_cast<double>(patched) / total : 0.0, perMiss(populate), milliseconds(populate), patched != 0 ? static_cast<double>(patching) / 1000.0 / static_cast<double>(patched) : 0.0, milliseconds(patching), static_cast<unsigned long long>(evictions), static_cast<unsigned long long>(mismatches), static_cast<unsigned long long>(trimmed), static_cast<unsigned long long>(counters.heldEntries.load(std::memory_order_relaxed)), static_cast<double>(counters.heldBytes.load(std::memory_order_relaxed)) / 1048576.0, perMiss(plan), milliseconds(plan), perMiss(tables), milliseconds(tables), perMiss(builder), milliseconds(builder), perMiss(bindless), milliseconds(bindless), perMiss(other), milliseconds(other), static_cast<unsigned long long>(fullResolutions), static_cast<unsigned long long>(sharedResolutions), static_cast<unsigned long long>(deferred), static_cast<double>(resultMemoAdmissionBytes().load(std::memory_order_relaxed)) / 1024.0, static_cast<unsigned long long>(secondSightings));
     auto& plans = resourcePlans();
     const auto interval = TakeResourcePlanInterval();
     ProfileLine("[recompile] resource plans (10 s): %llu reloaded, %llu evicted; %llu plans held, %.1f MiB of a %.1f MiB budget\n", static_cast<unsigned long long>(interval.reloads), static_cast<unsigned long long>(interval.evictions), static_cast<unsigned long long>(plans.heldPlans.load(std::memory_order_relaxed)), static_cast<double>(plans.heldBytes.load(std::memory_order_relaxed)) / 1048576.0, static_cast<double>(resourcePlanBudgetBytes().load(std::memory_order_relaxed)) / 1048576.0);
+    reportSpecializedWords();
 }
 
 // Everything materializeResult reads besides the variant: the snapshot (the descriptor words, the
@@ -2634,7 +2961,12 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
         return shared;
     }
     const auto bytes = resultBytes(*shared);
-    const auto insert = [&](std::unique_ptr<ResultMemoTable>& table, std::uint64_t at, std::uint64_t key, std::shared_ptr<const MemoPatch> recipe, bool count) {
+    const bool validPatch = patch != nullptr && patch->valid;
+    if (!admitResult(variantId, validPatch ? maskedHash : hash, bytes)) {
+        reportResultMemo();
+        return shared;
+    }
+    const auto insert = [&](std::unique_ptr<ResultMemoTable>& table, std::uint64_t at, std::uint64_t key, std::shared_ptr<const MemoPatch> recipe, bool count, std::shared_ptr<const MemoCharge>& charge) {
         if (table == nullptr) {
             table = std::make_unique<ResultMemoTable>();
             if (source.memo == nullptr || source.maskedMemo == nullptr) {
@@ -2649,6 +2981,7 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
             auto& entry = set[way];
             if (entry.result != nullptr && entry.variantId == variantId && entry.hash == key) {
                 entry.used = nextMemoUse();
+                charge = entry.charge;
                 return entry.result;
             }
             if (entry.used < victim->used) victim = &entry;
@@ -2656,18 +2989,17 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
         if (victim->result != nullptr) {
             if (count) counters.evictions.fetch_add(1, std::memory_order_relaxed);
             counters.heldBytes.fetch_sub(victim->bytes, std::memory_order_relaxed);
-            counters.heldEntries.fetch_sub(1, std::memory_order_relaxed);
         }
-        const auto held = bytes + (recipe != nullptr ? patchBytes(*recipe) : 0u);
-        *victim = {variantId, key, shared, nextMemoUse(), std::move(recipe), held};
-        counters.heldBytes.fetch_add(held, std::memory_order_relaxed);
-        counters.heldEntries.fetch_add(1, std::memory_order_relaxed);
+        const auto own = recipe != nullptr ? patchBytes(*recipe) : 0u;
+        *victim = {variantId, key, shared, nextMemoUse(), std::move(recipe), own, charge};
+        counters.heldBytes.fetch_add(own, std::memory_order_relaxed);
         return shared;
     };
     {
         std::lock_guard lock(source.mutex);
-        shared = insert(source.memo, index, hash, nullptr, true);
-        if (patch != nullptr && patch->valid) static_cast<void>(insert(source.maskedMemo, maskedIndex, maskedHash, patch, false));
+        auto charge = std::make_shared<const MemoCharge>(bytes);
+        shared = insert(source.memo, index, hash, nullptr, true, charge);
+        if (validPatch) static_cast<void>(insert(source.maskedMemo, maskedIndex, maskedHash, patch, false, charge));
     }
     if (const auto budget = resultMemoBudget(); budget != 0 && counters.heldBytes.load(std::memory_order_relaxed) > budget) trimResultMemo(budget);
     reportResultMemo();
@@ -2762,6 +3094,18 @@ auto recompileReporting(const RecompileRequest& request, Impl&& impl) -> decltyp
     }
 }
 
+}
+
+MemoCharge::MemoCharge(std::uint64_t bytes) : bytes(bytes) {
+    auto& counters = resultMemoCounters();
+    counters.heldBytes.fetch_add(bytes, std::memory_order_relaxed);
+    counters.heldEntries.fetch_add(1, std::memory_order_relaxed);
+}
+
+MemoCharge::~MemoCharge() {
+    auto& counters = resultMemoCounters();
+    counters.heldBytes.fetch_sub(bytes, std::memory_order_relaxed);
+    counters.heldEntries.fetch_sub(1, std::memory_order_relaxed);
 }
 
 std::string PatchedResultDifference(const RecompileResult& patched, const RecompileResult& full) {
@@ -3097,6 +3441,52 @@ void SetResultMemoTrimHook(std::function<void()> hook) {
 
 std::uint64_t ResultMemoBytes() {
     return resultMemoCounters().heldBytes.load(std::memory_order_relaxed);
+}
+
+std::uint64_t ResultMemoResults() {
+    return resultMemoCounters().heldEntries.load(std::memory_order_relaxed);
+}
+
+void SetResultMemoAdmission(std::uint64_t bytes) {
+    resultMemoAdmissionBytes().store(bytes, std::memory_order_relaxed);
+}
+
+bool ResultMemoAdmits(std::uint64_t variantId, std::uint64_t key, std::uint64_t bytes) {
+    return admitResult(variantId, key, bytes);
+}
+
+std::string SpecializedWordsLine() {
+    return specializedWordsLine();
+}
+
+SpecializedWordsCounters SpecializedWordsTotals() {
+    auto& totals = specializedTotals();
+    auto& keep = specializedKeep();
+    SpecializedWordsCounters counters;
+    counters.specializations = totals.specializations.load(std::memory_order_relaxed);
+    counters.kept = totals.kept.load(std::memory_order_relaxed);
+    counters.reloads = totals.reloads.load(std::memory_order_relaxed);
+    counters.rebuilds = totals.rebuilds.load(std::memory_order_relaxed);
+    for (std::size_t index = 0; index < counters.fallbacks.size(); ++index) counters.fallbacks[index] = totals.fallbacks[index].load(std::memory_order_relaxed);
+    {
+        std::lock_guard lock(keep.mutex);
+        counters.keptModules = keep.order.size();
+        counters.keptBytes = keep.bytes;
+        counters.keptAloneBytes = keptAloneBytes(keep);
+    }
+    counters.keepBudget = keep.budget.load(std::memory_order_relaxed);
+    counters.keepInserted = keep.inserted.load(std::memory_order_relaxed);
+    counters.keepRefreshed = keep.refreshed.load(std::memory_order_relaxed);
+    counters.keepDropped = keep.dropped.load(std::memory_order_relaxed);
+    return counters;
+}
+
+void SetSpecializedKeepBudget(std::uint64_t bytes) {
+    auto& keep = specializedKeep();
+    std::vector<SharedSpirv> released;
+    std::lock_guard lock(keep.mutex);
+    keep.budget.store(bytes, std::memory_order_relaxed);
+    released = trimSpecializedKeep(keep, bytes);
 }
 
 void SetResourcePlanBudget(std::uint64_t bytes) {

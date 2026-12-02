@@ -1526,9 +1526,12 @@ constexpr std::string_view NeutralSwitches[] = {
     "APS5_NO_PERF_LAYOUT_PAIR",
     "APS5_NO_RESULT_MEMO",
     "APS5_NO_SPECIALIZED_CACHE",
+    "APS5_NO_SPECIALIZED_RELOAD",
     "APS5_NO_TABLE_RESOLUTION_REUSE",
     "APS5_NO_TABLE_SNAPSHOT_REUSE",
     "APS5_RESOURCE_PLAN_MB",
+    "APS5_RESULT_MEMO_ADMIT_KIB",
+    "APS5_RESULT_MEMO_LRU_TRIM",
     "APS5_RESULT_MEMO_MB",
     "APS5_TRACE_SPECIALIZATION_VARIANTS",
     "APS5_VERIFY_MASKED_RESULT_MEMO",
@@ -1633,16 +1636,19 @@ public:
         enqueue({std::move(key), nullptr, std::move(plan)});
     }
 
-    bool LoadSpecialized(std::span<const std::byte> key, std::vector<std::uint32_t>& words) {
-        return load(key, [&](std::span<const std::byte> file, std::shared_ptr<const void>) {
+    bool LoadSpecialized(std::span<const std::byte> key, std::vector<std::uint32_t>& words, LoadStatus* outcome) {
+        auto decoded = LoadStatus::Absent;
+        const bool loaded = load(key, [&](std::span<const std::byte> file, std::shared_ptr<const void>) {
             std::span<const std::byte> payload;
-            const auto status = unwrapEntry(file, key, payload);
-            if (status != LoadStatus::Loaded) return status;
-            if (payload.size() < 5u * sizeof(std::uint32_t) || payload.size() % sizeof(std::uint32_t) != 0) return LoadStatus::Rejected;
+            decoded = unwrapEntry(file, key, payload);
+            if (decoded != LoadStatus::Loaded) return decoded;
+            if (payload.size() < 5u * sizeof(std::uint32_t) || payload.size() % sizeof(std::uint32_t) != 0) return decoded = LoadStatus::Rejected;
             words.resize(payload.size() / sizeof(std::uint32_t));
             std::memcpy(words.data(), payload.data(), payload.size());
-            return LoadStatus::Loaded;
+            return decoded;
         }, specializedHits, specializedMisses, specializedLoadFailures);
+        if (outcome != nullptr) *outcome = decoded;
+        return loaded;
     }
 
     void StoreSpecialized(std::vector<std::byte> key, std::vector<std::uint32_t> words) {
@@ -2212,13 +2218,14 @@ void StorePlan(std::vector<std::byte> key, std::shared_ptr<const IrResourcePlan>
     if (instance.Enabled() && plan != nullptr) instance.StorePlan(std::move(key), std::move(plan));
 }
 
-bool LoadSpecialized(std::span<const std::byte> key, std::vector<std::uint32_t>& words) {
+bool LoadSpecialized(std::span<const std::byte> key, std::vector<std::uint32_t>& words, LoadStatus* outcome) {
     auto& instance = store();
+    if (outcome != nullptr) *outcome = LoadStatus::Absent;
     if (!instance.Enabled()) return false;
     const auto& switches = switchKey();
     std::vector<std::byte> full(key.begin(), key.end());
     full.insert(full.end(), switches.begin(), switches.end());
-    return instance.LoadSpecialized(full, words);
+    return instance.LoadSpecialized(full, words, outcome);
 }
 
 void StoreSpecialized(std::vector<std::byte> key, std::vector<std::uint32_t> words) {

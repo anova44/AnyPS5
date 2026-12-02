@@ -878,6 +878,8 @@ public:
         return hash;
     }
     [[nodiscard]] std::vector<std::uint32_t> Copy() const { return {Words().begin(), Words().end()}; }
+    [[nodiscard]] long Holders() const { return holder.use_count(); }
+    [[nodiscard]] bool SameHolder(const SharedSpirv& other) const { return holder == other.holder; }
     [[nodiscard]] std::size_t size() const { return Words().size(); }
     [[nodiscard]] bool empty() const { return Words().empty(); }
     [[nodiscard]] const std::uint32_t* data() const { return Words().data(); }
@@ -1094,6 +1096,32 @@ struct ResourceCapture;
 void SetResultMemoBudget(std::uint64_t bytes);
 [[nodiscard]] std::uint64_t ResultMemoBytes();
 void SetResultMemoTrimHook(std::function<void()> hook);
+[[nodiscard]] std::uint64_t ResultMemoResults();
+void SetResultMemoAdmission(std::uint64_t bytes);
+[[nodiscard]] bool ResultMemoAdmits(std::uint64_t variantId, std::uint64_t key, std::uint64_t bytes);
+enum class SpecializedReloadFallback : std::uint8_t {
+    Off,
+    Absent,
+    Rejected,
+    Mismatch
+};
+struct SpecializedWordsCounters {
+    std::uint64_t specializations = 0;
+    std::uint64_t kept = 0;
+    std::uint64_t reloads = 0;
+    std::uint64_t rebuilds = 0;
+    std::array<std::uint64_t, 4> fallbacks{};
+    std::uint64_t keptModules = 0;
+    std::uint64_t keptBytes = 0;
+    std::uint64_t keptAloneBytes = 0;
+    std::uint64_t keepBudget = 0;
+    std::uint64_t keepInserted = 0;
+    std::uint64_t keepRefreshed = 0;
+    std::uint64_t keepDropped = 0;
+};
+[[nodiscard]] SpecializedWordsCounters SpecializedWordsTotals();
+[[nodiscard]] std::string SpecializedWordsLine();
+void SetSpecializedKeepBudget(std::uint64_t bytes);
 struct ResourcePlanCounters {
     std::uint64_t heldBytes = 0;
     std::uint64_t heldPlans = 0;

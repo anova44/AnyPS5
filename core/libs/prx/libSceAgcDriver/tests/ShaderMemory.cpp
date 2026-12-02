@@ -126,6 +126,10 @@ void require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
 
+void require(bool condition, const std::string& message) {
+    require(condition, message.c_str());
+}
+
 template<typename TAction>
 void expectFailure(TAction action, const char* expected, const char* message) {
     try {
@@ -423,6 +427,13 @@ void verifyFrontendPair() {
     }
 }
 
+bool SpecializedKeepOn() {
+    const char* text = std::getenv("APS5_KEEP_SPECIALIZED_MIB");
+    const auto mib = text == nullptr ? std::uint64_t{256} : std::strtoull(text, nullptr, 0);
+    require(ShaderRecompiler::SpecializedWordsTotals().keepBudget == mib << 20u, "specialized keep: the budget is not APS5_KEEP_SPECIALIZED_MIB, or 256 MiB when it is unset");
+    return mib != 0u;
+}
+
 void verifySpecializedModuleRelease() {
     using namespace ShaderRecompiler;
     const std::array<std::uint32_t, 1> color{0x3f800000u};
@@ -438,6 +449,7 @@ void verifySpecializedModuleRelease() {
     SharedSpirv::Weak released;
     std::uint64_t specializationId = 0;
     std::vector<std::uint32_t> words;
+    const auto before = SpecializedWordsTotals();
     {
         const auto first = Recompile(pixel);
         require(first.specializationId != 0u, "specialized module release: the pixel fixture was not specialized");
@@ -445,12 +457,105 @@ void verifySpecializedModuleRelease() {
         specializationId = first.specializationId;
         words = first.spirv.Copy();
     }
-    require(released.Expired() != (std::getenv("APS5_KEEP_SPECIALIZED_MIB") != nullptr), "specialized module release: the module caches kept the words of a module no result uses, or APS5_KEEP_SPECIALIZED_MIB released a kept module");
+    const bool keeping = SpecializedKeepOn();
+    require(released.Expired() != keeping, "specialized module release: the module caches kept the words of a module no result uses with APS5_KEEP_SPECIALIZED_MIB=0, or the keep released a module it holds");
     const auto again = Recompile(pixel);
     require(again.specializationId == specializationId, "specialized module release: a module built again from its key got another specialization ID");
     require(std::ranges::equal(again.spirv.Words(), words), "specialized module release: a module built again from its key has other words");
     const auto shared = Recompile(pixel);
     require(shared.spirv.data() == again.spirv.data(), "specialized module release: a second result of a live module copied its words");
+    const auto after = SpecializedWordsTotals();
+    const auto off = static_cast<std::size_t>(SpecializedReloadFallback::Off);
+    if (keeping) {
+        require(after.rebuilds == before.rebuilds && after.reloads == before.reloads && after.specializations <= before.specializations + 1u, "specialized module release: a kept module was specialized again");
+        require(after.kept == before.kept + 1u, "specialized module release: the miss served by words only the keep referenced was not counted as kept");
+    } else {
+        require(after.rebuilds == before.rebuilds + 1u && after.fallbacks[off] == before.fallbacks[off] + 1u && after.reloads == before.reloads && after.specializations == before.specializations + 2u, "specialized module release: without the shader cache a released module was not specialized again through the fallback");
+        require(after.kept == before.kept, "specialized module release: a miss was counted as kept with the keep off");
+    }
+}
+
+ShaderRecompiler::RecompileResult KeepFixtureResult(std::uint32_t literal) {
+    using namespace ShaderRecompiler;
+    const std::array<std::uint32_t, 1> color{0x3f800000u};
+    const std::vector<std::uint32_t> code{0xbf800000u, 0x7e0002ffu, literal, 0xf800180fu, 0u, 0xbf810000u};
+    auto pixel = FrontendRequest(code, color);
+    pixel.shader.stage = ShaderStage::Fragment;
+    pixel.context.compute.reset();
+    pixel.context.pixel = ShaderPixelStageInfo{};
+    pixel.context.pixel->wave32 = true;
+    pixel.context.pixel->targetOutputMode[0] = 9u;
+    pixel.context.waveSize = 32u;
+    pixel.useCache = true;
+    auto result = Recompile(pixel);
+    require(result.specializationId != 0u, "specialized keep: the pixel fixture was not specialized");
+    return result;
+}
+
+ShaderRecompiler::SharedSpirv::Weak KeepFixture(std::uint32_t literal) {
+    return KeepFixtureResult(literal).spirv.Weaken();
+}
+
+void verifySpecializedKeep() {
+    using namespace ShaderRecompiler;
+    SetSpecializedKeepBudget(std::uint64_t{64} << 20u);
+    const std::array<std::uint32_t, 7> literals{0x12345671u, 0x12345672u, 0x12345673u, 0x12345674u, 0x12345675u, 0x12345676u, 0x12345677u};
+    std::vector<std::vector<std::uint32_t>> words;
+    for (const auto literal : literals) words.push_back(KeepFixtureResult(literal).spirv.Copy());
+    for (std::size_t index = 1; index < words.size(); ++index) require(words[index].size() == words.front().size() && words[index] != words.front(), "specialized keep: the fixture modules differ in size or share their words");
+    SetSpecializedKeepBudget(0u);
+    require(SpecializedWordsTotals().keptModules == 0u && SpecializedWordsTotals().keptBytes == 0u, "specialized keep: a budget of zero kept modules");
+    const auto bytes = std::uint64_t{words.front().size()} * sizeof(std::uint32_t);
+    const auto budget = 3u * bytes;
+    SetSpecializedKeepBudget(budget);
+    const auto inBudget = [&](const char* message) {
+        const auto totals = SpecializedWordsTotals();
+        require(totals.keptAloneBytes <= budget && totals.keepBudget == budget, message);
+    };
+    const auto a = KeepFixture(literals[0]);
+    const auto b = KeepFixture(literals[1]);
+    const auto c = KeepFixture(literals[2]);
+    inBudget("specialized keep: three modules overran a budget of three");
+    require(!a.Expired() && !b.Expired() && !c.Expired(), "specialized keep: a module within the budget was released with its last result");
+    const auto refreshed = SpecializedWordsTotals().keepRefreshed;
+    const auto keptHits = SpecializedWordsTotals().kept;
+    {
+        const auto again = KeepFixtureResult(literals[0]);
+        require(std::ranges::equal(again.spirv.Words(), words[0]), "specialized keep: a kept module came back with another module's words");
+    }
+    require(!a.Expired(), "specialized keep: the oldest module was released before it was used again");
+    require(SpecializedWordsTotals().keepRefreshed > refreshed, "specialized keep: using a kept module did not refresh it");
+    require(SpecializedWordsTotals().kept == keptHits + 1u, "specialized keep: a miss served by words only the keep referenced was not counted as kept");
+    const auto dropped = SpecializedWordsTotals().keepDropped;
+    const auto d = KeepFixture(literals[3]);
+    inBudget("specialized keep: a fourth module overran a budget of three");
+    require(SpecializedWordsTotals().keepDropped == dropped + 1u, "specialized keep: a fourth module did not drop exactly one module");
+    require(b.Expired(), "specialized keep: the least recently used module outlived a fourth module");
+    require(!a.Expired() && !c.Expired() && !d.Expired(), "specialized keep: a fourth module dropped a module used more recently than the least recently used one");
+    const auto e = KeepFixture(literals[4]);
+    inBudget("specialized keep: a fifth module overran a budget of three");
+    require(c.Expired() && !a.Expired() && !d.Expired() && !e.Expired(), "specialized keep: the second eviction did not drop the next least recently used module");
+    SharedSpirv::Weak f;
+    {
+        const auto held = KeepFixtureResult(literals[4]);
+        const auto shared = SpecializedWordsTotals();
+        require(shared.keptModules == 3u && shared.keptBytes == 3u * bytes && shared.keptAloneBytes == 2u * bytes, "specialized keep: the keep counted words a result still references as words only it references");
+        const auto beforeF = SpecializedWordsTotals().keepDropped;
+        f = KeepFixture(literals[5]);
+        require(SpecializedWordsTotals().keepDropped == beforeF && !a.Expired() && !d.Expired() && !f.Expired(), "specialized keep: a module a result still references counted against the budget");
+    }
+    const auto beforeG = SpecializedWordsTotals().keepDropped;
+    const auto g = KeepFixture(literals[6]);
+    inBudget("specialized keep: a module whose last result was released did not count against the budget at the next insert");
+    require(SpecializedWordsTotals().keepDropped == beforeG + 2u && a.Expired() && d.Expired() && !e.Expired() && !f.Expired() && !g.Expired(), "specialized keep: the insert after a result released its module did not drop the two least recently used modules");
+    SetSpecializedKeepBudget(bytes - 4u);
+    require(SpecializedWordsTotals().keptModules == 0u && e.Expired() && f.Expired() && g.Expired(), "specialized keep: a budget under one module kept a module");
+    const auto inserted = SpecializedWordsTotals().keepInserted;
+    const auto large = KeepFixture(literals[0]);
+    require(SpecializedWordsTotals().keepInserted == inserted && SpecializedWordsTotals().keptModules == 0u && large.Expired(), "specialized keep: a module larger than the whole budget was kept");
+    SetSpecializedKeepBudget(budget);
+    SetSpecializedKeepBudget(0u);
+    require(SpecializedWordsTotals().keptBytes == 0u && SpecializedWordsTotals().keptModules == 0u, "specialized keep: clearing the budget kept modules");
 }
 
 void verifyLayerSpecializationRelease() {
@@ -493,7 +598,7 @@ void verifyLayerSpecializationRelease() {
         specializationId = first.specializationId;
         words = first.spirv.Copy();
     }
-    require(released.Expired() != (std::getenv("APS5_KEEP_SPECIALIZED_MIB") != nullptr), "layer module release: the metadata retained unused SPIR-V words, or APS5_KEEP_SPECIALIZED_MIB released a kept module");
+    require(released.Expired() != SpecializedKeepOn(), "layer module release: the metadata retained unused SPIR-V words with APS5_KEEP_SPECIALIZED_MIB=0, or the keep released a module it holds");
     const auto again = Recompile(request);
     require(again.specialization == expected, "layer module release: rebuilding the words lost the layer constants");
     require(again.specializationId == specializationId && std::ranges::equal(again.spirv.Words(), words), "layer module release: rebuilding changed the module identity or words");
@@ -585,7 +690,7 @@ void verifyResultMemoBudget() {
     require(ResultMemoBytes() > budget, "result memo budget: clearing the budget kept bounding the memo");
 }
 
-bool compileResultMemoBuffer(std::uint32_t address, std::uint32_t stride) {
+std::shared_ptr<const ShaderRecompiler::RecompileResult> compileResultMemoBufferResult(std::uint32_t address, std::uint32_t stride, bool& hit) {
     using namespace ShaderRecompiler;
     static const std::vector<std::uint32_t> code{0xe0700000u, 0x80000000u, 0xbf810000u};
     const std::array<std::uint32_t, 4> buffer{address, stride << 16u, 0x40u, 0x00027facu};
@@ -595,8 +700,13 @@ bool compileResultMemoBuffer(std::uint32_t address, std::uint32_t stride) {
     const auto capture = memory.Capture(request);
     const auto regions = memory.Regions();
     request.context.memory = regions;
+    hit = false;
+    return Recompile(request, *capture, &hit);
+}
+
+bool compileResultMemoBuffer(std::uint32_t address, std::uint32_t stride) {
     bool hit = false;
-    static_cast<void>(Recompile(request, *capture, &hit));
+    static_cast<void>(compileResultMemoBufferResult(address, stride, hit));
     return hit;
 }
 
@@ -644,6 +754,172 @@ void verifyResultMemoMaskedWays() {
         expectPatched(0x10000200u, colliding[i], true, "result memo masked ways: inserting a 17th masked donor evicted a newer entry than the LRU one");
     }
     expectPatched(0x10000200u, colliding[0], false, "result memo masked ways: the 17th masked donor in one set did not evict the least recently used entry");
+}
+
+void verifyResultMemoHeld() {
+    using namespace ShaderRecompiler;
+    const bool masking = std::getenv("APS5_NO_MASKED_RESULT_MEMO") == nullptr;
+    require(ResultMemoBytes() == 0u && ResultMemoResults() == 0u, "result memo held: the memo held results before the first compile");
+    std::uint64_t distinct = 0;
+    std::uint64_t results = 0;
+    const auto expectHeld = [&](const std::string& what) {
+        const auto held = ResultMemoBytes();
+        require(ResultMemoResults() == results, "result memo held: " + what + ": " + std::to_string(ResultMemoResults()) + " results counted for " + std::to_string(results) + " distinct ones");
+        if (masking) require(held >= distinct && held < 2u * distinct, "result memo held: " + what + ": " + std::to_string(held) + " bytes held for " + std::to_string(distinct) + " bytes of distinct results and their patches; a result held by both tables was counted twice");
+        else require(held == distinct, "result memo held: " + what + ": " + std::to_string(held) + " bytes held for " + std::to_string(distinct) + " bytes of distinct results");
+    };
+    bool hit = false;
+    const auto first = compileResultMemoBufferResult(0x10000000u, 4u, hit);
+    require(!hit, "result memo held: the first compile hit the memo");
+    distinct += MetadataBytes(*first);
+    ++results;
+    expectHeld("one result");
+    static_cast<void>(compileResultMemoBufferResult(0x10000000u, 4u, hit));
+    require(hit, "result memo held: an unchanged dispatch missed the memo");
+    expectHeld("a repeated result");
+    const auto moved = compileResultMemoBufferResult(0x10000100u, 4u, hit);
+    require(!hit, "result memo held: a moved buffer hit the full memo");
+    if (!masking) {
+        distinct += MetadataBytes(*moved);
+        ++results;
+    }
+    expectHeld(masking ? "a patched result" : "a second result");
+    const auto wider = compileResultMemoBufferResult(0x10000000u, 8u, hit);
+    require(!hit, "result memo held: a buffer with another stride hit the memo");
+    distinct += MetadataBytes(*wider);
+    ++results;
+    expectHeld("another result");
+    SetResultMemoBudget(1u);
+    require(ResultMemoBytes() == 0u && ResultMemoResults() == 0u, "result memo held: a trim to one byte left results in the memo");
+    SetResultMemoBudget(0u);
+}
+
+void verifyResultMemoTrimOrder() {
+    using namespace ShaderRecompiler;
+    static constexpr std::array<std::uint32_t, 17> colliding{
+        21u, 96u, 134u, 184u, 405u, 411u, 499u, 568u, 590u, 617u, 656u, 678u, 796u, 883u, 884u, 949u, 971u
+    };
+    for (const auto stride : colliding) require(!compileResultMemoBuffer(0x10000000u, stride), "result memo trim order: an unseen snapshot hit the memo");
+    require(ResultMemoResults() == colliding.size(), "result memo trim order: the memo does not hold one result per snapshot");
+    require(compileResultMemoBuffer(0x10000000u, colliding[0]), "result memo trim order: the result whose donor a 17th donor displaced left the full memo");
+    SetResultMemoBudget(ResultMemoBytes() - 1u);
+    require(ResultMemoResults() > colliding.size() / 2u, "result memo trim order: a trim to just under the held bytes dropped half the results or more");
+    require(compileResultMemoBuffer(0x10000000u, colliding[16]), "result memo trim order: the most recently used donor was trimmed");
+    if (std::getenv("APS5_RESULT_MEMO_LRU_TRIM") != nullptr) {
+        require(compileResultMemoBuffer(0x10000000u, colliding[0]), "result memo trim order: with APS5_RESULT_MEMO_LRU_TRIM the most recently used result, held by the full table alone, was trimmed before donors used before it");
+    } else {
+        require(!compileResultMemoBuffer(0x10000000u, colliding[0]), "result memo trim order: a result held by the full table alone outlived a trim that dropped donors used before it");
+    }
+    SetResultMemoBudget(0u);
+}
+
+void verifyResultMemoAdmission() {
+    using namespace ShaderRecompiler;
+    struct Step {
+        std::uint32_t address;
+        std::uint32_t stride;
+    };
+    static constexpr std::array<Step, 6> steps{{{0x10000000u, 4u}, {0x10000000u, 4u}, {0x10000100u, 4u}, {0x10000000u, 8u}, {0x10000000u, 4u}, {0x10000200u, 8u}}};
+    struct Run {
+        std::vector<std::shared_ptr<const RecompileResult>> results;
+        std::vector<bool> hits;
+        std::vector<std::uint64_t> held;
+    };
+    const auto run = [&](std::uint64_t admission) {
+        SetResultMemoBudget(1u);
+        SetResultMemoBudget(0u);
+        require(ResultMemoResults() == 0u, "result memo admission: the memo was not emptied between runs");
+        SetResultMemoAdmission(admission);
+        Run out;
+        for (const auto& step : steps) {
+            bool hit = false;
+            out.results.push_back(compileResultMemoBufferResult(step.address, step.stride, hit));
+            out.hits.push_back(hit);
+            out.held.push_back(ResultMemoResults());
+        }
+        return out;
+    };
+    const auto admitted = run(0u);
+    const auto gated = run(1u);
+    for (std::size_t index = 0; index < steps.size(); ++index) {
+        const auto difference = PatchedResultDifference(*gated.results[index], *admitted.results[index]);
+        require(difference.empty(), "result memo admission: dispatch " + std::to_string(index) + " differs with admission at a second sighting in its " + difference);
+    }
+    require(admitted.hits == std::vector<bool>{false, true, false, false, true, false} && admitted.held == std::vector<std::uint64_t>{1u, 1u, 1u, 2u, 2u, 2u}, "result memo admission: without a size threshold a result was not admitted at its first sighting");
+    require(gated.hits == std::vector<bool>{false, false, false, false, true, false} && gated.held == std::vector<std::uint64_t>{0u, 1u, 1u, 1u, 1u, 2u}, "result memo admission: a result over the size threshold was not held back to its second sighting, or was not admitted there");
+    const auto mixed = [](std::uint64_t value) {
+        value += 0x9e3779b97f4a7c15ull;
+        value = (value ^ (value >> 30u)) * 0xbf58476d1ce4e5b9ull;
+        value = (value ^ (value >> 27u)) * 0x94d049bb133111ebull;
+        return value ^ (value >> 31u);
+    };
+    for (std::uint64_t index = 0; index < 65536u; ++index) {
+        const auto first = mixed(2u * index);
+        const auto second = mixed(2u * index + 1u);
+        require(!ResultMemoAdmits(7u, first, 2u) && !ResultMemoAdmits(7u, second, 2u), "result memo admission: a first sighting was admitted");
+        require(ResultMemoAdmits(7u, first, 2u), "result memo admission: a result's first sighting was forgotten after one other sighting, at pair " + std::to_string(index));
+    }
+    SetResultMemoAdmission(std::uint64_t{256} << 10u);
+}
+
+std::vector<std::uint32_t> StorageReadAliasProgram() {
+    static constexpr std::array<std::uint32_t, 19> prologue{
+        0x34020084u, 0x34060086u, 0xe0381000u, 0x80000401u, 0xbf8c3f70u, 0xbe93030fu, 0xbe92030eu, 0xbe91030du,
+        0xbe90030cu, 0xbe8f030bu, 0xbe8e030au, 0xbe8d0309u, 0xbe8c0308u, 0xbe8b0307u, 0xbe8a0306u, 0xbe890305u,
+        0xbe880304u, 0x7e100300u, 0x7e120280u,
+    };
+    std::vector<std::uint32_t> code(prologue.begin(), prologue.end());
+    code.insert(code.end(), {0xf0200188u, 0x00020408u, 0xbbfd0000u});
+    code.insert(code.end(), {0xf0000188u, 0x00020a08u, 0x7e120281u});
+    code.insert(code.end(), {0xf0000188u, 0x00020b08u, 0xbf8c3f70u});
+    code.insert(code.end(), {0xe0701200u, 0x80000a03u, 0xe0701204u, 0x80000b03u});
+    code.push_back(0xbf810000u);
+    return code;
+}
+
+void verifyStorageReadAlias() {
+    using namespace ShaderRecompiler;
+    alignas(256) static std::array<std::uint32_t, 32 * 20> buffer{};
+    alignas(4096) static std::array<std::uint32_t, 4096> texels{};
+    constexpr std::uint32_t format32UInt = 20u;
+    const auto bufferAddress = reinterpret_cast<std::uintptr_t>(buffer.data());
+    const auto texelAddress = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(texels.data()));
+    std::array<std::uint32_t, 16> userData{};
+    userData[0] = static_cast<std::uint32_t>(bufferAddress);
+    userData[1] = static_cast<std::uint32_t>((bufferAddress >> 32u) & 0xffffu);
+    userData[2] = static_cast<std::uint32_t>(buffer.size() * sizeof(std::uint32_t));
+    userData[3] = 0x31016facu;
+    userData[4] = static_cast<std::uint32_t>(texelAddress >> 8u);
+    userData[5] = static_cast<std::uint32_t>((texelAddress >> 40u) & 0xffu) | (format32UInt << 20u) | (3u << 30u);
+    userData[6] = 7u | (7u << 14u);
+    userData[7] = 0xfacu | (9u << 28u);
+    const auto code = StorageReadAliasProgram();
+    static constexpr std::array<std::uint32_t, 8> capabilities{spv::CapabilityShader, spv::CapabilityImageGatherExtended, spv::CapabilityInt64, spv::CapabilityPhysicalStorageBufferAddresses, spv::CapabilityStorageBuffer8BitAccess, spv::CapabilityClipDistance, spv::CapabilityStorageImageReadWithoutFormat, spv::CapabilityStorageImageWriteWithoutFormat};
+    auto request = FrontendRequest(code, userData);
+    request.context.waveSize = 32u;
+    request.context.compute = ShaderComputeStageInfo{{32u, 1u, 1u}, 0u, {false, false, false}, false, 1u};
+    request.target.supportedCapabilities = capabilities;
+    request.target.storageReadFormats[format32UInt / 64u] |= std::uint64_t{1} << (format32UInt % 64u);
+    request.useCache = true;
+    AgcDriver::ShaderMemory memory({});
+    const auto capture = memory.Capture(request);
+    const auto regions = memory.Regions();
+    request.context.memory = regions;
+    const auto& images = capture->snapshot.images;
+    require(images.size() >= 2u && std::ranges::all_of(images, [&](const DescriptorValue& image) { return image == images.front(); }), "storage read alias: the fixture's images are not one T# bound twice");
+    auto moved = *capture;
+    moved.snapshot.images.front().dwords[0] += 0x100u;
+    auto uncached = request;
+    uncached.useCache = false;
+    const auto module = [](const RecompileResult& result) { return std::pair{result.spirv.Copy(), result.specialization}; };
+    const auto aliased = module(*Recompile(request, *capture));
+    const auto aliasedFresh = module(*Recompile(uncached, *capture));
+    const auto separate = module(*Recompile(request, moved));
+    const auto separateFresh = module(*Recompile(uncached, moved));
+    require(aliased == aliasedFresh, "storage read alias: the aliased dispatch differs from a fresh materialization");
+    require(aliasedFresh != separateFresh, "storage read alias: the fixture's module does not depend on whether its sampled image aliases its storage image");
+    require(separate == separateFresh, "storage read alias: a dispatch whose images differ from an aliased one only in a base address kept the aliased binding plan's storage read");
+    std::cout << "a binding plan keys on whether a sampled image aliases the storage image it may read\n";
 }
 
 ShaderRecompiler::RecompileRequest LayoutPairRequest(std::span<const std::uint32_t> code, std::span<const std::uint32_t> userData, bool registration, std::uint32_t wordLimit) {
@@ -6874,7 +7150,23 @@ void verifyResultMemoProfile() {
     require(full == 1u && shared == 1u, ("result memo profile: the first miss did not resolve its table in full and the second take the shared resolution: " + line).c_str());
     const auto split = perMiss[0] + perMiss[1] + perMiss[2] + perMiss[3] + perMiss[4];
     require(split <= populate + 0.3 && split >= populate - 0.3, ("result memo profile: the split does not add up to the Populate time per miss: " + line).c_str());
-    std::cout << "result memo profile: " << line;
+    std::string words;
+    {
+        std::lock_guard lock(linesMutex);
+        for (const auto& candidate : lines) {
+            if (candidate.starts_with("[recompile] specialized words (10 s): keep ")) words = candidate;
+        }
+    }
+    require(!words.empty(), "result memo profile: no specialized words line followed the result memo line");
+    const auto compute = words.find("; compute: ");
+    require(compute != std::string::npos, ("result memo profile: the specialized words line does not split the compute misses: " + words).c_str());
+    unsigned long long live = 0, kept = 0, reloaded = 0, reloadedWords = 0, rebuilt = 0, rebuiltWords = 0, off = 0, absent = 0, rejected = 0, mismatched = 0, prepares = 0, selects = 0, modules = 0;
+    double reloadMs = 0, rebuildMs = 0, prepareMs = 0, selectMs = 0, moduleMs = 0, mutexMs = 0, onceMs = 0;
+    const auto classFields = std::sscanf(words.c_str() + compute, "; compute: %llu live, %llu kept, %llu reloaded (%llu words, %lf ms), %llu rebuilt (%llu words, %lf ms), fallbacks %llu off / %llu absent / %llu rejected / %llu mismatched, %llu prepares (%lf ms), %llu selects (%lf ms), %llu new modules (%lf ms), waits %lf ms for module words / %lf ms for first builds",
+        &live, &kept, &reloaded, &reloadedWords, &reloadMs, &rebuilt, &rebuiltWords, &rebuildMs, &off, &absent, &rejected, &mismatched, &prepares, &prepareMs, &selects, &selectMs, &modules, &moduleMs, &mutexMs, &onceMs);
+    require(classFields == 20, ("result memo profile: the compute class of the specialized words line does not keep its fields (" + std::to_string(classFields) + " of 20 read): " + words).c_str());
+    require(prepares >= 1u && rebuilt == 0u && reloaded == 0u, ("result memo profile: the misses did not prepare a binding plan, or rebuilt words of a live module: " + words).c_str());
+    std::cout << "result memo profile: " << line << "result memo profile: " << words;
 }
 
 void verifyImageTableSrtKey() {
@@ -14793,6 +15085,15 @@ int main(int argc, char** argv) {
             std::cout << "A specialized module is released with its last result, or kept and served again, as APS5_KEEP_SPECIALIZED_MIB says\n";
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--specialized-keep") {
+            verifySpecializedKeep();
+            std::cout << "The specialized module keep holds its budget, refreshes a module on use and drops the least recently used first\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--storage-read-alias") {
+            verifyStorageReadAlias();
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--specialized-bda-abi") {
             verifySpecializedBufferAtomicBindings(true);
             std::cout << "Specialized programs retain the BDA ABI only while a fault buffer remains\n";
@@ -14843,6 +15144,21 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--result-memo-budget-masked") {
             verifyResultMemoBudgetMasked();
             std::cout << "The result memo budget counts and trims the masked table's entries\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--result-memo-held") {
+            verifyResultMemoHeld();
+            std::cout << "The result memo counts a result held by its full and masked tables once\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--result-memo-trim-order") {
+            verifyResultMemoTrimOrder();
+            std::cout << "A result memo trim drops results held by the full table alone before donors\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--result-memo-admission") {
+            verifyResultMemoAdmission();
+            std::cout << "Results over the admission size enter the result memo at their second sighting, with outputs equal to admitting them at the first\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--result-memo-ways") {

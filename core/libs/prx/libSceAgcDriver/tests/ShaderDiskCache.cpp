@@ -1474,10 +1474,127 @@ void verifyAcrossProcesses(const std::filesystem::path& self) {
 }
 
 void verifyKeepSpecializedSwitchNeutral(const std::filesystem::path& self) {
-    setEnvironment("APS5_KEEP_SPECIALIZED_MIB", "64");
-    const auto status = RunSelf(self, "--load");
-    clearEnvironment("APS5_KEEP_SPECIALIZED_MIB");
-    require(status == 0, "changing APS5_KEEP_SPECIALIZED_MIB invalidated the disk cache");
+    const std::pair<const char*, const char*> switches[] = {{"APS5_KEEP_SPECIALIZED_MIB", "64"}, {"APS5_NO_SPECIALIZED_RELOAD", "1"}, {"APS5_RESULT_MEMO_ADMIT_KIB", "0"}, {"APS5_RESULT_MEMO_LRU_TRIM", "1"}};
+    for (const auto& [name, value] : switches) {
+        setEnvironment(name, value);
+        const auto status = RunSelf(self, "--load");
+        clearEnvironment(name);
+        require(status == 0, std::string("changing ") + name + " invalidated the disk cache");
+    }
+}
+
+std::vector<std::filesystem::path> specializedEntries() {
+    constexpr std::string_view tag = "specialized-spirv";
+    constexpr std::size_t headerBytes = 48;
+    std::vector<std::filesystem::path> entries;
+    for (const auto& item : std::filesystem::directory_iterator(ShaderDiskCache::EntryDirectory())) {
+        if (!item.is_regular_file()) continue;
+        std::vector<std::byte> file;
+        if (!ReadWholeFile(item.path(), file) || file.size() < headerBytes + tag.size()) continue;
+        std::uint64_t keyBytes = 0;
+        std::memcpy(&keyBytes, file.data() + 16, sizeof(keyBytes));
+        if (keyBytes >= tag.size() && std::memcmp(file.data() + headerBytes, tag.data(), tag.size()) == 0) entries.push_back(item.path());
+    }
+    return entries;
+}
+
+void rewriteSpecializedEntry(const std::filesystem::path& path, bool keepHash) {
+    constexpr std::size_t headerBytes = 48;
+    std::vector<std::byte> file;
+    require(ReadWholeFile(path, file), "cannot read the specialized entry " + path.string());
+    std::uint64_t keyBytes = 0;
+    std::memcpy(&keyBytes, file.data() + 16, sizeof(keyBytes));
+    const auto payload = (headerBytes + keyBytes + 7u) / 8u * 8u;
+    require(file.size() >= payload + 5u * sizeof(std::uint32_t), "the specialized entry has no module");
+    file.back() ^= std::byte{0x40};
+    if (keepHash) {
+        const auto hash = HashBytes(std::span<const std::byte>(file).subspan(payload));
+        std::memcpy(file.data() + 40, &hash, sizeof(hash));
+    }
+    require(WriteFileAtomically(path, file), "cannot rewrite the specialized entry " + path.string());
+}
+
+int runSpecializedReload() {
+    const auto directory = std::filesystem::temp_directory_path() / ("aps5-specialized-reload-" + std::to_string(std::random_device{}()));
+    std::filesystem::remove_all(directory);
+    setEnvironment("ANYPS5_NO_SHADER_CACHE", "0");
+    setPathEnvironment("ANYPS5_SHADER_CACHE_DIR", directory);
+    require(ShaderDiskCache::Enabled(), "the disk cache is not enabled");
+    SetSpecializedKeepBudget(0u);
+    ComputeRequest request(true);
+    std::vector<std::uint32_t> words;
+    SpirvContentHash hash;
+    std::uint64_t specializationId = 0;
+    {
+        const auto first = Recompile(request.request);
+        require(first.specializationId != 0u && !first.spirv.empty(), "the reload fixture was not specialized");
+        words = first.spirv.Copy();
+        hash = first.spirv.ContentHash();
+        specializationId = first.specializationId;
+    }
+    ShaderDiskCache::Flush();
+    const auto entries = specializedEntries();
+    require(entries.size() == 1u, "the first build stored " + std::to_string(entries.size()) + " specialized modules instead of one");
+    struct Delta {
+        std::uint64_t specializations = 0;
+        std::uint64_t reloads = 0;
+        std::uint64_t rebuilds = 0;
+        std::array<std::uint64_t, 4> fallbacks{};
+        std::uint64_t loads = 0;
+    };
+    const auto again = [&](const std::string& what) {
+        static_cast<void>(SpecializedWordsLine());
+        const auto before = SpecializedWordsTotals();
+        const auto disk = ShaderDiskCache::Totals();
+        SharedSpirv::Weak released;
+        {
+            const auto result = Recompile(request.request);
+            require(result.spirv.ContentHash() == hash && std::ranges::equal(result.spirv.Words(), words) && result.specializationId == specializationId, what + ": the module came back with other words or another identity");
+            released = result.spirv.Weaken();
+        }
+        ShaderDiskCache::Flush();
+        require(released.Expired(), what + ": the words outlived their last result with the keep off");
+        const auto after = SpecializedWordsTotals();
+        Delta delta;
+        delta.specializations = after.specializations - before.specializations;
+        delta.reloads = after.reloads - before.reloads;
+        delta.rebuilds = after.rebuilds - before.rebuilds;
+        for (std::size_t index = 0; index < delta.fallbacks.size(); ++index) delta.fallbacks[index] = after.fallbacks[index] - before.fallbacks[index];
+        delta.loads = ShaderDiskCache::Totals().specializedHits - disk.specializedHits;
+        const auto line = SpecializedWordsLine();
+        const auto compute = line.find("; compute: ");
+        unsigned long long live = 0, kept = 0, reloaded = 0, reloadedWords = 0, rebuilt = 0, rebuiltWords = 0;
+        std::array<unsigned long long, 4> fallbacks{};
+        double reloadMs = 0, rebuildMs = 0;
+        const auto fields = compute == std::string::npos ? 0 : std::sscanf(line.c_str() + compute, "; compute: %llu live, %llu kept, %llu reloaded (%llu words, %lf ms), %llu rebuilt (%llu words, %lf ms), fallbacks %llu off / %llu absent / %llu rejected / %llu mismatched", &live, &kept, &reloaded, &reloadedWords, &reloadMs, &rebuilt, &rebuiltWords, &rebuildMs, &fallbacks[0], &fallbacks[1], &fallbacks[2], &fallbacks[3]);
+        require(fields == 12, what + ": the specialized words line does not split the compute misses: " + line);
+        const bool counted = reloaded == delta.reloads && reloadedWords == delta.reloads * words.size() && rebuilt == delta.rebuilds && rebuiltWords == delta.rebuilds * words.size() && std::ranges::equal(fallbacks, delta.fallbacks) && live == 0u && kept == 0u;
+        require(counted, what + ": the specialized words line does not count the reloads, rebuilds and fallbacks of the compute misses: " + line);
+        return delta;
+    };
+    const auto fallback = [](SpecializedReloadFallback reason) {
+        std::array<std::uint64_t, 4> fallbacks{};
+        fallbacks[static_cast<std::size_t>(reason)] = 1u;
+        return fallbacks;
+    };
+    const auto reloaded = again("a released module");
+    require(reloaded.reloads == 1u && reloaded.loads == 1u && reloaded.specializations == 0u && reloaded.rebuilds == 0u && reloaded.fallbacks == std::array<std::uint64_t, 4>{}, "a released module was not loaded back from the disk cache without being specialized again");
+    rewriteSpecializedEntry(entries.front(), false);
+    const auto rejected = again("a module whose entry is corrupt");
+    require(rejected.reloads == 0u && rejected.specializations == 1u && rejected.rebuilds == 1u && rejected.fallbacks == fallback(SpecializedReloadFallback::Rejected), "a corrupt specialized entry did not fall back to specializing the module again");
+    const auto repaired = again("a module whose corrupt entry was stored again");
+    require(repaired.reloads == 1u && repaired.specializations == 0u, "the fallback did not store the module it specialized again");
+    rewriteSpecializedEntry(entries.front(), true);
+    const auto mismatched = again("a module whose entry holds other words");
+    require(mismatched.reloads == 0u && mismatched.specializations == 1u && mismatched.rebuilds == 1u && mismatched.fallbacks == fallback(SpecializedReloadFallback::Mismatch), "a specialized entry with other words did not fall back to specializing the module again");
+    std::filesystem::remove(entries.front());
+    const auto absent = again("a module whose entry was removed");
+    require(absent.reloads == 0u && absent.specializations == 1u && absent.rebuilds == 1u && absent.fallbacks == fallback(SpecializedReloadFallback::Absent), "a removed specialized entry did not fall back to specializing the module again");
+    require(std::filesystem::exists(entries.front()), "the fallback did not store the module again");
+    ShaderDiskCache::Flush();
+    removeCacheDirectory(directory);
+    std::cout << "a released specialized module is loaded back from the disk cache, and a corrupt, changed or missing entry falls back to specializing it again\n";
+    return 0;
 }
 
 struct ClockRequest {
@@ -3308,6 +3425,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--load-prebuilt") return runPrebuiltLoadingProcess();
         if (argc == 2 && std::string_view(argv[1]) == "--no-failure-memo") return runWithoutFailureMemo();
         if (argc == 2 && std::string_view(argv[1]) == "--specialized-switch") return runSwitchedSpecialized();
+        if (argc == 2 && std::string_view(argv[1]) == "--specialized-reload") return runSpecializedReload();
         if (argc == 2 && std::string_view(argv[1]).starts_with("--load-plan")) return runPlanLoadingProcess(argv[1]);
         if (argc == 3 && std::string_view(argv[1]) == "--entry-name") return computeEntryName() == argv[2] ? 0 : 1;
         verifyTraceSwitchKeepsKey(argv[0]);
