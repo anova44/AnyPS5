@@ -1215,9 +1215,18 @@ std::vector<std::byte> specializedCacheKey(const CompiledShaderArtifact& artifac
     return key;
 }
 
-std::vector<std::uint32_t> cachedSpecializeWords(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
+bool specializedCache() {
     static const bool enabled = std::getenv("APS5_NO_SPECIALIZED_CACHE") == nullptr && ShaderDiskCache::Enabled();
-    if (!enabled) return specializeWords(artifact, classes, constants, target);
+    return enabled;
+}
+
+bool reloadSpecialized() {
+    static const bool reload = std::getenv("APS5_RELOAD_SPECIALIZED") != nullptr;
+    return reload;
+}
+
+std::vector<std::uint32_t> cachedSpecializeWords(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
+    if (!specializedCache()) return specializeWords(artifact, classes, constants, target);
     auto key = specializedCacheKey(artifact, classes, constants, target);
     std::vector<std::uint32_t> words;
     if (ShaderDiskCache::LoadSpecialized(key, words)) return words;
@@ -1283,7 +1292,16 @@ SpecializedSpirv buildSpecializedModule(const CompiledShaderArtifact& artifact, 
 SharedSpirv specializedWords(const SpecializedModule& module, const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
     std::lock_guard lock(module.mutex);
     if (auto spirv = module.spirv.Lock(); !spirv.empty()) return spirv;
-    auto spirv = InternSpirv(specializeWords(artifact, classes, constants, target));
+    SharedSpirv spirv;
+    bool reloaded = false;
+    if (reloadSpecialized() && specializedCache()) {
+        std::vector<std::uint32_t> words;
+        if (ShaderDiskCache::LoadSpecialized(specializedCacheKey(artifact, classes, constants, target), words)) {
+            spirv = InternSpirv(std::move(words));
+            reloaded = spirv.ContentHash() == module.hash;
+        }
+    }
+    if (!reloaded) spirv = InternSpirv(specializeWords(artifact, classes, constants, target));
     if (spirv.ContentHash() != module.hash) throw std::runtime_error("ShaderRecompiler: a specialized module built again from its key differs from its first build");
     module.spirv = spirv.Weaken();
     keepSpecializedWords(spirv);
