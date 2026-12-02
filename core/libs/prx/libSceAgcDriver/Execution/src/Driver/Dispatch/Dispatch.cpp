@@ -28,6 +28,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -365,6 +366,150 @@ void ReportDispatchItems(bool profile) {
     AgcDriver::ProfilePrint_nid_no_patch("[dispatch-item] %llu commit items (%llu recipes rebuilt on the committer, %llu queued after a cache miss, %llu queued without a recipe, %llu cached ones kept off the queue as not plain); drained instead, cumulative:%s\n", static_cast<unsigned long long>(itemCommits.load(std::memory_order_relaxed)), static_cast<unsigned long long>(itemRebuilds.load(std::memory_order_relaxed)), static_cast<unsigned long long>(itemMisses.load(std::memory_order_relaxed)), static_cast<unsigned long long>(itemRecipeLess.load(std::memory_order_relaxed)), static_cast<unsigned long long>(itemNotPlain.load(std::memory_order_relaxed)), drained.c_str());
 }
 
+template <typename... Arguments>
+void appendTraceText(std::string& text, const char* format, Arguments... arguments) {
+    char piece[192];
+    const int length = std::snprintf(piece, sizeof(piece), format, arguments...);
+    if (length > 0) text.append(piece, std::min(static_cast<std::size_t>(length), sizeof(piece) - 1));
+}
+
+void appendRawGuestWord(std::string& text, std::uint64_t address) {
+    if (address == 0 || !GuestMemory::Accessible(reinterpret_cast<const void*>(address), sizeof(std::uint32_t))) {
+        text += "--------";
+        return;
+    }
+    std::uint32_t value = 0;
+    std::memcpy(&value, reinterpret_cast<const void*>(address), sizeof(value));
+    appendTraceText(text, "%08x", value);
+}
+
+void appendTraceWords(std::string& text, std::span<const std::uint32_t> words) {
+    text += '[';
+    for (std::size_t i = 0; i < words.size(); ++i) appendTraceText(text, i == 0 ? "%08x" : " %08x", words[i]);
+    text += ']';
+}
+
+struct TracedSource {
+    std::uint32_t index;
+    std::uint64_t address;
+    std::uint32_t used;
+};
+
+struct TracedDispatch {
+    std::uint64_t seq;
+    std::uint64_t program;
+    std::uint32_t queue;
+    std::uint64_t submission;
+    std::size_t cursor;
+    std::vector<TracedSource> sources;
+};
+
+struct DispatchDataHistory {
+    static constexpr std::size_t Kept = 64;
+    std::mutex mutex;
+    std::uint64_t traced = 0;
+    std::deque<TracedDispatch> kept;
+};
+
+DispatchDataHistory& dispatchDataHistory() {
+    static DispatchDataHistory history;
+    return history;
+}
+
+std::uint64_t traceParsedDispatch(const QueueState& queue, const Submission& submission, std::size_t cursor, std::uint64_t program, std::span<const std::uint32_t> packet, std::uint64_t indirectArguments, std::span<const std::uint32_t> userData) {
+    auto& history = dispatchDataHistory();
+    std::lock_guard lock(history.mutex);
+    const auto seq = ++history.traced;
+    const auto* const trace = queue.userDataTrace.provenance.get();
+    std::string parsed;
+    appendTraceText(parsed, "[dispatch-data] parsed seq=%llu queue=0x%x submission=%llu cursor=%zu program=0x%llx groups=", static_cast<unsigned long long>(seq), submission.queue, static_cast<unsigned long long>(submission.serial), cursor, static_cast<unsigned long long>(program));
+    if (indirectArguments != 0) appendTraceText(parsed, "indirect@0x%llx", static_cast<unsigned long long>(indirectArguments));
+    else appendTraceText(parsed, "%ux%ux%u", packet[1], packet[2], packet[3]);
+    appendTraceText(parsed, " user=%zu", userData.size());
+    for (std::size_t i = 0; i < userData.size(); ++i) appendTraceText(parsed, " s%zu=%08x", i, userData[i]);
+    std::string provenance;
+    appendTraceText(provenance, "[dispatch-data] provenance seq=%llu program=0x%llx", static_cast<unsigned long long>(seq), static_cast<unsigned long long>(program));
+    TracedDispatch current{seq, program, submission.queue, submission.serial, cursor, {}};
+    for (std::size_t i = 0; i < userData.size(); ++i) {
+        appendTraceText(provenance, " s%zu=", i);
+        if (trace == nullptr || i >= UserDataProvenance::RegisterCount) {
+            provenance += "untracked";
+            continue;
+        }
+        const auto& writer = trace->writers[i];
+        if (!writer.written) {
+            provenance += "unwritten";
+            continue;
+        }
+        appendTraceText(provenance, "%02x@%llu:%llu", writer.opcode, static_cast<unsigned long long>(writer.submission), static_cast<unsigned long long>(writer.cursor));
+        if (writer.value != userData[i]) appendTraceText(provenance, ",value=%08x", writer.value);
+        if (writer.source != 0) {
+            appendTraceText(provenance, ",src=0x%llx,used=%08x,now=", static_cast<unsigned long long>(writer.source), writer.value);
+            appendRawGuestWord(provenance, writer.source);
+            current.sources.push_back({static_cast<std::uint32_t>(i), writer.source, writer.value});
+        }
+        if (Pm4::IndirectRegisterOpcode(writer.opcode)) provenance += writer.listed ? ",list=submission" : ",list=execution";
+    }
+    std::fprintf(stderr, "%s\n%s\n", parsed.c_str(), provenance.c_str());
+    if (userData.size() >= 2) {
+        const auto table = static_cast<std::uint64_t>(userData[0]) | (static_cast<std::uint64_t>(userData[1]) << 32u);
+        std::string words;
+        appendTraceText(words, "[dispatch-data] table seq=%llu program=0x%llx P=0x%llx", static_cast<unsigned long long>(seq), static_cast<unsigned long long>(program), static_cast<unsigned long long>(table));
+        for (std::uint64_t offset = 0; offset < 0x100u; offset += sizeof(std::uint32_t)) {
+            if (offset % 0x20u == 0) appendTraceText(words, " +%02llx:", static_cast<unsigned long long>(offset));
+            words += ' ';
+            appendRawGuestWord(words, table == 0 ? 0 : table + offset);
+        }
+        std::fprintf(stderr, "%s\n", words.c_str());
+    }
+    for (auto earlier = history.kept.begin(); earlier != history.kept.end();) {
+        if (earlier->queue == submission.queue && earlier->submission == submission.serial) {
+            ++earlier;
+            continue;
+        }
+        std::string reread;
+        appendTraceText(reread, "[dispatch-data] reread seq=%llu of=%llu program=0x%llx queue=0x%x submission=%llu cursor=%zu", static_cast<unsigned long long>(seq), static_cast<unsigned long long>(earlier->seq), static_cast<unsigned long long>(earlier->program), earlier->queue, static_cast<unsigned long long>(earlier->submission), earlier->cursor);
+        for (const auto& source : earlier->sources) {
+            appendTraceText(reread, " s%u=0x%llx:%08x->", source.index, static_cast<unsigned long long>(source.address), source.used);
+            appendRawGuestWord(reread, source.address);
+        }
+        std::fprintf(stderr, "%s\n", reread.c_str());
+        earlier = history.kept.erase(earlier);
+    }
+    if (!current.sources.empty()) {
+        history.kept.push_back(std::move(current));
+        if (history.kept.size() > DispatchDataHistory::Kept) history.kept.pop_front();
+    }
+    return seq;
+}
+
+void traceDispatchResult(std::uint64_t seq, std::uint64_t program, const char* path, const ShaderRecompiler::RecompileResult& result) {
+    std::string line;
+    appendTraceText(line, "[dispatch-data] result seq=%llu program=0x%llx path=%s variant=0x%llx push=", static_cast<unsigned long long>(seq), static_cast<unsigned long long>(program), path, static_cast<unsigned long long>(result.PipelineVariantId()));
+    std::array<std::uint32_t, 12> push{};
+    const auto pushWords = std::min(push.size(), result.pushConstants.size() / sizeof(std::uint32_t));
+    std::memcpy(push.data(), result.pushConstants.data(), pushWords * sizeof(std::uint32_t));
+    appendTraceWords(line, std::span(push).first(pushWords));
+    for (const auto& binding : result.bindings) {
+        const auto words = std::span<const std::uint32_t>(binding.guestDescriptor);
+        if (binding.role == ShaderRecompiler::DescriptorRole::ShaderData) {
+            appendTraceText(line, " data%u=", binding.binding);
+            appendTraceWords(line, words.first(std::min<std::size_t>(words.size(), 12)));
+        } else if (binding.role == ShaderRecompiler::DescriptorRole::FlattenedSrt) {
+            appendTraceText(line, " srt%u=", binding.binding);
+            appendTraceWords(line, words);
+        } else if (binding.role == ShaderRecompiler::DescriptorRole::GuestBuffers) {
+            appendTraceText(line, " buffers%u=[", binding.binding);
+            for (std::size_t element = 0; element * 4u < words.size(); ++element) {
+                appendTraceText(line, element == 0 ? "e%zu:" : " e%zu:", element);
+                for (std::size_t word = element * 4u; word < std::min(words.size(), element * 4u + 4u); ++word) appendTraceText(line, word == element * 4u ? "%08x" : ".%08x", words[word]);
+            }
+            line += ']';
+        }
+    }
+    std::fprintf(stderr, "%s\n", line.c_str());
+}
+
 }
 
 bool Driver::capturedCurrent(std::span<const ShaderRecompiler::MemoryRegion> captured, const ShaderSnapshot& code, const PreparedShaderState::UserDataLink* linking) {
@@ -627,6 +772,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     }
     auto compute = Graphics::DecodeComputeStageInfo(queue.shader, snapshot.header);
     const bool resolving = resolvingAhead();
+    const std::uint64_t dataSeq = !resolving && Pm4::DispatchDataTraced(address) ? traceParsedDispatch(queue, submission, currentPacketOffset(), address, packet, indirectArguments, userData) : 0;
     const std::array<ShaderRecompiler::MemoryRegion, 2> memoryRegions{{{snapshot.codeAddress, std::as_bytes(std::span(snapshot.code))}, {snapshot.headerAddress, snapshot.header}}};
     const auto memory = std::span(memoryRegions).first(snapshot.header.empty() ? 1u : 2u);
 
@@ -1058,6 +1204,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         }
         return;
     }
+    if (dataSeq != 0 && compiledResult != nullptr) traceDispatchResult(dataSeq, address, fromAhead ? "ahead" : !cached ? "capture" : dataHit ? "data-hit" : "cache-hit", *compiledResult);
     if (verifyDataHits() && dataHit) verifyDataHit(snapshot, codeOffset, request, memory, address, *keepVariant, liveWords, *compiledResult);
     if (AsyncDrawCompile() && compiledResult != nullptr && localDevice != nullptr && compiledResult->spirv.size() >= AsyncComputePipelineWords()) {
         const auto ahead = localDevice->ComputePipelineAhead(*compiledResult);

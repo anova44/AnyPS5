@@ -323,6 +323,14 @@ void Driver::execute(Submission& submission) {
         const auto count = Pm4::PacketWords(header);
         const auto packet = std::span(submission.commands).subspan(cursor, count);
         const auto opcode = (header >> 8u) & 0xffu;
+        if (Pm4::DispatchDataTracing()) {
+            std::uint64_t packetAddress = 0;
+            if (nextSegment != 0) {
+                const auto& segment = submission.indirectSegments[nextSegment - 1];
+                if (cursor >= segment.start && cursor - segment.start < segment.words) packetAddress = reinterpret_cast<std::uint64_t>(segment.target + (cursor - segment.start));
+            }
+            Pm4::TraceUserDataPacket(queue, submission.serial, cursor, opcode, packetAddress);
+        }
         if (executingPacket != nullptr) executingPacket->store((static_cast<std::uint64_t>(cursor + 1) << 8u) | opcode, std::memory_order_relaxed);
         auto nextCursor = cursor + count;
         const bool predicated = Pm4::Predicated(header) && queue.predication.operation != 0;
@@ -622,6 +630,7 @@ void Driver::execute(Submission& submission) {
                 if (Pm4::IndirectRegisterOpcode(opcode)) {
                     const auto& listed = submission.registerLists.at(cursor);
                     if (Pm4::IndirectRegistersValid(listed)) {
+                        if (auto* const trace = queue.userDataTrace.provenance.get()) trace->listed = true;
                         Pm4::ExecuteIndirectRegisters(packet, listed, queue);
                     } else {
                         landPendingWaits(submission.queue);

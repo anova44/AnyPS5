@@ -287,6 +287,39 @@ struct Predication {
     bool runWhenUnwritten = false;
 };
 
+struct UserDataWriter {
+    std::uint64_t submission = 0;
+    std::uint64_t cursor = 0;
+    std::uint64_t source = 0;
+    std::uint32_t opcode = 0;
+    std::uint32_t value = 0;
+    bool written = false;
+    bool listed = false;
+};
+
+struct UserDataProvenance {
+    static constexpr std::uint32_t FirstRegister = 0x240;
+    static constexpr std::uint32_t RegisterCount = 16;
+    std::array<UserDataWriter, RegisterCount> writers{};
+    std::uint64_t submission = 0;
+    std::uint64_t packetCursor = 0;
+    std::uint64_t packetAddress = 0;
+    std::uint32_t packetOpcode = 0;
+    bool listed = false;
+};
+
+struct UserDataTrace {
+    std::unique_ptr<UserDataProvenance> provenance;
+    UserDataTrace() = default;
+    UserDataTrace(const UserDataTrace&) {}
+    UserDataTrace& operator=(const UserDataTrace&) {
+        provenance.reset();
+        return *this;
+    }
+    UserDataTrace(UserDataTrace&&) noexcept = default;
+    UserDataTrace& operator=(UserDataTrace&&) noexcept = default;
+};
+
 struct QueueState {
     static constexpr std::size_t ConstantRamWords = 0x3000;
     Registers shader;
@@ -304,6 +337,7 @@ struct QueueState {
     std::vector<std::string> markers;
     Predication predication;
     std::uint32_t sampleDumpBlocks = AllSampleDumpBlocks;
+    UserDataTrace userDataTrace;
 
     void ClearContext() {
         context = ClearStateContextRegisters();

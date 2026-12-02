@@ -230,6 +230,9 @@ std::array<std::uint32_t, 5> ReadDispatchArguments(std::uint64_t arguments, std:
 std::array<std::uint32_t, 3> PartialGroupThreads(const std::array<std::uint32_t, 3>& groups, const std::array<std::uint32_t, 3>& numThreads);
 std::array<std::uint32_t, 5> ResolveDispatch(std::span<const std::uint32_t> packet, const QueueState& queue);
 DrawParameters ResolveDraw(std::span<const std::uint32_t> packet, const QueueState& queue);
+bool DispatchDataTracing();
+bool DispatchDataTraced(std::uint64_t program);
+void TraceUserDataPacket(QueueState& queue, std::uint64_t submission, std::size_t cursor, std::uint32_t opcode, std::uint64_t address);
 
 }
 

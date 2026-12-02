@@ -6060,7 +6060,29 @@ struct RecordedDispatch {
     int cpuReason = 0;
     std::array<std::uint32_t, 3> threadGroup{};
     std::array<std::uint32_t, 3> threadLimit{};
+    const char* route = "fresh";
 };
+
+namespace {
+
+void appendRecordedWords(std::string& text, std::span<const std::uint32_t> words) {
+    text += '[';
+    for (std::size_t i = 0; i < words.size(); ++i) {
+        char word[12];
+        std::snprintf(word, sizeof(word), i == 0 ? "%08x" : " %08x", words[i]);
+        text += word;
+    }
+    text += ']';
+}
+
+std::span<const std::uint32_t> shaderDataWords(const ShaderRecompiler::RecompileResult& program) {
+    for (const auto& binding : program.bindings) {
+        if (binding.role == ShaderRecompiler::DescriptorRole::ShaderData) return std::span<const std::uint32_t>(binding.guestDescriptor).first(std::min<std::size_t>(binding.guestDescriptor.size(), 12));
+    }
+    return {};
+}
+
+}
 
 struct DispatchCompletion {
     const Graphics::Context& context;
@@ -6569,12 +6591,24 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
         }
     }
     recordStep(PhaseRecordKeeps);
+    const bool dataTraced = Pm4::DispatchDataTraced(record.programAddress);
+    bool dataDiffers = false;
+    std::array<std::uint32_t, 12> heldWords{};
+    std::size_t heldCount = 0;
+    if (dataTraced) {
+        if (const auto allocation = resources.shaderDataAllocation(*record.shader); allocation.has_value()) {
+            const auto& held = resources.allocations[*allocation].dataWords;
+            heldCount = std::min(held.size(), heldWords.size());
+            std::copy_n(held.begin(), heldCount, heldWords.begin());
+        }
+    }
     if (record.dataRefresh != RecordedDispatch::DataRefresh::None) {
         // The template's data buffers take this dispatch's words: a transfer write the pre-dispatch
         // barrier makes visible (so it is recorded whatever the previous command covered), ordered
         // after an earlier dispatch's reads of the buffers by that dispatch's trailing barrier. A
         // recipe compares the two 64-bit hashes first: equal hashes mean the buffers hold the words.
         const bool differs = record.dataRefresh == RecordedDispatch::DataRefresh::Words || resources.DataWordsHash() != record.dataWordsHash;
+        dataDiffers = differs;
         if (timer.profile && record.shader->program != nullptr && record.shader->program->bindings.size() != resources.BindingCount()) ++d.templateByNumber;
         if (differs && (record.resourceKeyMatched ? resources.refreshData(commands, *record.shader, &recorder) : resources.RefreshData(commands, *record.shader, &recorder))) {
             covered = 0;
@@ -6696,6 +6730,25 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     if (pool != nullptr) {
         context.Resolved(&Graphics::DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(commands, VK_PIPELINE_BIND_POINT_COMPUTE, record.objects->layout, ShaderRecompiler::ScratchPoolDescriptorSet, 1, &pool->set, 0, nullptr);
         recorder.Keep(std::move(pool));
+    }
+    if (dataTraced) {
+        std::array<std::uint32_t, 18> push{};
+        std::memcpy(push.data(), record.pushBytes->data(), std::min(sizeof(push), record.pushBytes->size()));
+        std::string line;
+        char head[384];
+        const char* refresh = record.dataRefresh == RecordedDispatch::DataRefresh::Words ? "words" : record.dataRefresh == RecordedDispatch::DataRefresh::Hash ? "hash" : "none";
+        if (arguments != 0 || argumentImport != nullptr) std::snprintf(head, sizeof(head), "[dispatch-data] recorded program=0x%llx path=%s groups=indirect dataRefresh=%s differs=%d refreshed=%d resourceKeyMatched=%d pushes=%d push=", static_cast<unsigned long long>(record.programAddress), record.route, refresh, dataDiffers ? 1 : 0, record.refreshed ? 1 : 0, record.resourceKeyMatched ? 1 : 0, record.pushStages != 0 ? 1 : 0);
+        else std::snprintf(head, sizeof(head), "[dispatch-data] recorded program=0x%llx path=%s groups=%ux%ux%u dataRefresh=%s differs=%d refreshed=%d resourceKeyMatched=%d pushes=%d push=", static_cast<unsigned long long>(record.programAddress), record.route, record.x, record.y, record.z, refresh, dataDiffers ? 1 : 0, record.refreshed ? 1 : 0, record.resourceKeyMatched ? 1 : 0, record.pushStages != 0 ? 1 : 0);
+        line = head;
+        appendRecordedWords(line, push);
+        line += " held=";
+        if (heldCount == 0) line += "none";
+        else appendRecordedWords(line, std::span<const std::uint32_t>(heldWords).first(heldCount));
+        line += " data=";
+        const auto current = shaderDataWords(*record.shader->program);
+        if (current.empty()) line += "none";
+        else appendRecordedWords(line, current);
+        std::fprintf(stderr, "%s\n", line.c_str());
     }
     if (record.pushStages != 0) {
         context.Resolved(&Graphics::DeviceFunctions::cmdPushConstants, "vkCmdPushConstants")(commands, record.objects->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, Graphics::ComputePushConstantBytes, record.pushBytes->data());
@@ -7303,6 +7356,7 @@ VulkanDevice::IndirectOutcome VulkanDevice::recordCompletedDispatch(const Shader
     RecordedDispatch record{&context, &shaders[0], resources, objects, pushStages, &pushBytes, x, y, z, arguments, nullptr, programAddress, fromCache && TemplateDataRefresh() ? RecordedDispatch::DataRefresh::Words : RecordedDispatch::DataRefresh::None, 0, revalidateMs, &timer, htileClear};
     record.resourceKeyMatched = fromCache;
     record.bindings = overlay;
+    record.route = overlay != nullptr ? "moved" : fromCache ? "template" : "fresh";
     record.threadGroup = threadGroup;
     if (arguments != 0) decideIndirect(record, outcome, groupsText);
     // The indirect hold total below still covers the whole call of a CPU-resolved one.
@@ -7476,6 +7530,7 @@ RecipeOutcome VulkanDevice::DispatchRecipe(const ShaderRecompiler::RecompileResu
     RecordedDispatch record{&context, &shaders[0], hit->resources, hit->objects, recipe.pushes ? VkShaderStageFlags{VK_SHADER_STAGE_COMPUTE_BIT} : VkShaderStageFlags{0}, &recipe.pushBytes, x, y, z, arguments, nullptr, programAddress, dataRefresh, recipe.dataWordsHash, 0, &timer};
     record.resourceKeyMatched = verify != nullptr;
     record.threadGroup = threadGroup;
+    record.route = "recipe";
     if (arguments != 0) decideIndirect(record, outcome, groupsText);
     const bool indirect = record.arguments != 0 || outcome.cpuReason != 0;
     const auto recordStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};

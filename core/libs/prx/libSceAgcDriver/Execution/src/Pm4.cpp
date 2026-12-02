@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <thread>
 #include <chrono>
 #include <cstdio>
@@ -18,6 +19,9 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <system_error>
+#include <vector>
 
 namespace AgcDriver::Pm4 {
 
@@ -151,10 +155,17 @@ Registers& registersFor(QueueState& queue, std::uint32_t opcode) {
     return queue.userConfig;
 }
 
-void writeRegister(QueueState& queue, std::uint32_t opcode, std::uint32_t offset, std::uint32_t value) {
+void noteUserData(QueueState& queue, std::uint32_t opcode, std::uint32_t offset, std::uint32_t value, std::uint64_t source) {
+    auto* const trace = queue.userDataTrace.provenance.get();
+    if (trace == nullptr || offset - UserDataProvenance::FirstRegister >= UserDataProvenance::RegisterCount || &registersFor(queue, opcode) != &queue.shader) return;
+    trace->writers[offset - UserDataProvenance::FirstRegister] = {trace->submission, trace->packetCursor, source, trace->packetOpcode != 0 ? trace->packetOpcode : opcode, value, true, IndirectRegisterOpcode(opcode) && trace->listed};
+}
+
+void writeRegister(QueueState& queue, std::uint32_t opcode, std::uint32_t offset, std::uint32_t value, std::uint64_t source = 0) {
     if ((opcode == 0x69 || opcode == 0x9f) && (offset == 0x8e || offset == 0x8f || offset == 0x318 || offset == 0x31b || offset == 0x31c || offset == 0x31d || offset == 0x390 || offset == 0x3b0 || offset == 0x3b8))
         APS5_LOG_OUT_DEBUG("CONTEXT WRITE opcode=0x%x offset=0x%x value=0x%x", opcode, offset, value);
     registersFor(queue, opcode).insert_or_assign(offset, value);
+    noteUserData(queue, opcode, offset, value, source);
     if (TraceContextState() && (opcode == 0x69 || opcode == 0x9f) && ((offset >= 0x318 && offset < 0x318 + 8 * 0xf && (offset - 0x318) % 0xf == 0) || offset == 0x8e)) std::fprintf(stderr, "[context]   write %x = %08x (0x%x)\n", offset, value, opcode);
     if ((opcode == 0x64 || opcode == 0x79 || opcode == 0x7a) && offset == 0x243) queue.indexType = value & 3u;
 }
@@ -1096,6 +1107,64 @@ DrawParameters ResolveDraw(std::span<const std::uint32_t> packet, const QueueSta
     return draw;
 }
 
+namespace {
+
+const std::vector<std::uint64_t>& dispatchDataPrograms() {
+    static const std::vector<std::uint64_t> programs = [] {
+        std::vector<std::uint64_t> listed;
+        const char* const value = std::getenv("APS5_TRACE_DISPATCH_DATA");
+        if (value == nullptr) return listed;
+        const std::string_view text(value);
+        for (std::size_t begin = 0; begin <= text.size();) {
+            const auto comma = text.find(',', begin);
+            const auto end = comma == std::string_view::npos ? text.size() : comma;
+            auto entry = text.substr(begin, end - begin);
+            while (!entry.empty() && (entry.front() == ' ' || entry.front() == '\t')) entry.remove_prefix(1);
+            while (!entry.empty() && (entry.back() == ' ' || entry.back() == '\t')) entry.remove_suffix(1);
+            auto digits = entry;
+            if (digits.starts_with("0x") || digits.starts_with("0X")) digits.remove_prefix(2);
+            std::uint64_t program = 0;
+            const auto [last, error] = std::from_chars(digits.data(), digits.data() + digits.size(), program, 16);
+            if (!digits.empty() && error == std::errc{} && last == digits.data() + digits.size() && program != 0) {
+                if (std::find(listed.begin(), listed.end(), program) == listed.end()) listed.push_back(program);
+            } else if (!entry.empty()) {
+                std::fprintf(stderr, "[dispatch-data] ignoring '%.*s' in APS5_TRACE_DISPATCH_DATA: not a nonzero hexadecimal program address\n", static_cast<int>(entry.size()), entry.data());
+            }
+            begin = end + 1;
+        }
+        std::string names;
+        for (const auto program : listed) {
+            char name[24];
+            std::snprintf(name, sizeof(name), " 0x%llx", static_cast<unsigned long long>(program));
+            names += name;
+        }
+        std::fprintf(stderr, "[dispatch-data] tracing %zu programs:%s\n", listed.size(), names.c_str());
+        return listed;
+    }();
+    return programs;
+}
+
+}
+
+bool DispatchDataTracing() {
+    return !dispatchDataPrograms().empty();
+}
+
+bool DispatchDataTraced(std::uint64_t program) {
+    const auto& programs = dispatchDataPrograms();
+    return program != 0 && std::find(programs.begin(), programs.end(), program) != programs.end();
+}
+
+void TraceUserDataPacket(QueueState& queue, std::uint64_t submission, std::size_t cursor, std::uint32_t opcode, std::uint64_t address) {
+    auto& trace = queue.userDataTrace.provenance;
+    if (trace == nullptr) trace = std::make_unique<UserDataProvenance>();
+    trace->submission = submission;
+    trace->packetCursor = cursor;
+    trace->packetAddress = address;
+    trace->packetOpcode = opcode;
+    trace->listed = false;
+}
+
 std::vector<std::uint32_t> ReadIndirectRegisters(std::span<const std::uint32_t> packet) {
     require(packet.size() == 5 && IndirectRegisterOpcode((packet[0] >> 8u) & 0xffu), "expected indirect register packet");
     // Named for the [hooksync] attribution (the read goes through the flush hook).
@@ -1140,10 +1209,12 @@ void ExecuteIndirectRegisters(std::span<const std::uint32_t> packet, std::span<c
     for (std::size_t i = 0; i < pairs.size(); i += 2) {
         if (usable(pairs[i])) (void)registerOffset(pairs[i]);
     }
+    const auto base = address(packet[1], packet[2]);
+    const bool paired = packet[3] == 0x80000000u;
     for (std::size_t i = 0; i < pairs.size(); i += 2) {
         if (!usable(pairs[i])) continue;
         const auto offset = registerOffset(pairs[i]);
-        if (offset.has_value()) writeRegister(queue, opcode, *offset, pairs[i + 1]);
+        if (offset.has_value()) writeRegister(queue, opcode, *offset, pairs[i + 1], paired ? base + 4u * i + 4u : base + 2u * i);
     }
     if (queue.savedContext.has_value() && TraceContextState()) {
         std::fprintf(stderr, "[context]   indirect 0x%x:", opcode);
@@ -1329,7 +1400,9 @@ void Execute(std::span<const std::uint32_t> packet, QueueState& queue) {
         case 0x69: case 0x76: case 0x79: case 0x7a: {
             if (IsTagMarker(packet)) return;
             const auto offset = registerOffset(packet[1]);
-            if (offset.has_value()) for (std::size_t i = 2; i < packet.size(); ++i) writeRegister(queue, opcode, *offset + static_cast<std::uint32_t>(i - 2), packet[i]);
+            const auto* const trace = queue.userDataTrace.provenance.get();
+            const std::uint64_t payload = trace != nullptr ? trace->packetAddress : 0;
+            if (offset.has_value()) for (std::size_t i = 2; i < packet.size(); ++i) writeRegister(queue, opcode, *offset + static_cast<std::uint32_t>(i - 2), packet[i], payload != 0 ? payload + 4u * i : 0);
             return;
         }
         case 0x81:
