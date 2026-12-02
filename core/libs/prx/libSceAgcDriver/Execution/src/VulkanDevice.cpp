@@ -688,6 +688,7 @@ struct VulkanDevice::State {
     bool storageImageUpdateAfterBind = false;
     bool updateUnusedWhilePending = false;
     bool bindlessImages = false;
+    std::string bindlessUnsupported;
     std::unique_ptr<Graphics::BindlessTable> bindlessTable;
     std::unique_ptr<Graphics::TextureService> textureService;
     VkPhysicalDeviceDescriptorIndexingPropertiesEXT descriptorIndexingProperties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES_EXT};
@@ -2727,6 +2728,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
         const Graphics::BindlessFeatureSupport support{true, robustness2.nullDescriptor == VK_TRUE, state->runtimeDescriptorArray, state->descriptorBindingPartiallyBound, state->descriptorIndexing, state->descriptorIndexing, state->sampledImageUpdateAfterBind, state->storageImageUpdateAfterBind, state->updateUnusedWhilePending, state->properties.limits.maxBoundDescriptorSets};
         if (const auto missing = Graphics::BindlessUnsupported(support)) {
             std::fprintf(stderr, "[bindless] APS5_BINDLESS_IMAGES=1 is ignored: the device lacks %s\n", missing->c_str());
+            state->bindlessUnsupported = *missing;
         } else {
             descriptorIndexingFeatures.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
             descriptorIndexingFeatures.descriptorBindingStorageImageUpdateAfterBind = VK_TRUE;
@@ -5058,6 +5060,10 @@ ShaderRecompiler::SpirvTarget VulkanDevice::ComputeTarget(std::uint32_t waveSize
 
 bool VulkanDevice::BindlessImagesEnabled() const {
     return state->bindlessTable != nullptr;
+}
+
+const std::string& VulkanDevice::BindlessUnsupportedReason() const {
+    return state->bindlessUnsupported;
 }
 
 bool VulkanDevice::TextureServiceRunning() const {
