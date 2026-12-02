@@ -6330,9 +6330,36 @@ std::optional<std::size_t> ShaderResources::shaderDataAllocation(const CompiledS
     return std::nullopt;
 }
 
-VkBuffer ShaderResources::shaderDataBuffer(const CompiledShader& shader) const {
+std::optional<ShaderResources::BoundData> ShaderResources::boundShaderData(const CompiledShader& shader, const DrawBindings* overlay) const {
     const auto allocation = shaderDataAllocation(shader);
-    return allocation.has_value() ? allocations[*allocation].buffer->Handle() : VK_NULL_HANDLE;
+    if (!allocation.has_value()) return std::nullopt;
+    if (overlay != nullptr) {
+        const auto snapshot = std::ranges::find_if(overlay->snapshots, [&](const DrawBindings::Snapshot& entry) { return entry.allocation == *allocation; });
+        if (snapshot != overlay->snapshots.end()) {
+            Require(snapshot->buffer != nullptr, "an overlay binds the shader data outside a buffer of its own");
+            return BoundData{snapshot->buffer->Handle(), snapshot->offset, &*snapshot};
+        }
+    }
+    return BoundData{allocations[*allocation].buffer->Handle(), 0, nullptr};
+}
+
+std::vector<std::uint32_t> ShaderResources::boundShaderDataWords(const CompiledShader& shader, const DrawBindings* overlay) const {
+    const auto bound = boundShaderData(shader, overlay);
+    if (!bound.has_value()) return {};
+    const auto allocation = *shaderDataAllocation(shader);
+    const auto& item = allocations[allocation];
+    const auto bytes = bound->snapshot != nullptr ? std::span<const std::byte>(bound->snapshot->Bytes()) : std::span<const std::byte>(item.buffer->Bytes()).first(item.size);
+    std::vector<std::uint32_t> words(bytes.size() / sizeof(std::uint32_t));
+    if (bound->snapshot != nullptr || item.dataWords.empty()) {
+        std::memcpy(words.data(), bytes.data(), words.size() * sizeof(std::uint32_t));
+        return words;
+    }
+    std::copy_n(item.dataWords.begin(), std::min(words.size(), item.dataWords.size()), words.begin());
+    auto* patched = reinterpret_cast<std::byte*>(words.data());
+    for (const auto& patch : dataPatches) {
+        if (patch.allocation == allocation && patch.byte < words.size() * sizeof(std::uint32_t)) patched[patch.byte] = static_cast<std::byte>(patch.adjustment);
+    }
+    return words;
 }
 
 void ShaderResources::forgetShaderDataWords(const CompiledShader& shader) {
@@ -7903,6 +7930,19 @@ std::optional<std::vector<ShaderResources::MovedBuffer>> ShaderResources::MovedD
             else proof.bytes += bytes;
         }
     }
+    const auto told = [&](std::size_t data) {
+        return std::any_of(moved.begin(), moved.end(), [&](const MovedBuffer& entry) { return entry.inPlace != VK_NULL_HANDLE && allocations[entry.allocation].pushByte < 0 && allocations[entry.allocation].dataAllocation == static_cast<std::int64_t>(data); });
+    };
+    for (const auto& binding : shader.program->bindings) {
+        if (!DataRole(binding.role)) continue;
+        const auto kept = std::find_if(bindings.begin(), bindings.end(), [&](const Binding& item) { return item.layout.binding == binding.binding; });
+        if (kept == bindings.end() || kept->allocations.size() != 1) continue;
+        const auto index = kept->allocations.front();
+        if (!told(index)) continue;
+        const auto& item = allocations[index];
+        if (item.guest || item.buffer == nullptr || item.size != binding.guestDescriptor.size() * sizeof(std::uint32_t)) return refuse(MoveRefusal::Shape);
+        moved.push_back({index, 0, item.size, binding.guestDescriptor});
+    }
     return moved;
 }
 
@@ -7938,7 +7978,9 @@ std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindi
     selected.clear();
     std::array<std::uint64_t, 3> stamp{};
     bool stamped = false;
-    const auto keep = [&](DrawBindings::Snapshot snapshot) {
+    const auto keep = [&](std::size_t index, DrawBindings::Snapshot snapshot) {
+        snapshot.allocation = index;
+        selected.push_back(index);
         if (result == nullptr) {
             result = std::make_shared<DrawBindings>();
             result->snapshots.reserve(allocations.size());
@@ -7969,16 +8011,14 @@ std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindi
                     if (toldInData(entry, index) && allocations[entry.allocation].dataByte < size) slice.bytes[allocations[entry.allocation].dataByte] = static_cast<std::byte>(entry.adjustment);
                 }
             }
-            selected.push_back(index);
-            keep({0, std::move(slice.buffer), slice.offset, size});
+            keep(index, {0, std::move(slice.buffer), slice.offset, size});
             continue;
         }
         if (override != moved.end() && override->inPlace != VK_NULL_HANDLE) {
             const auto begin = override->address - override->adjustment;
             const auto bytes = static_cast<std::size_t>(GuestBufferMemory::ViewBytes(override->size, override->adjustment));
             recorder.NotePendingRead(begin, bytes, Recorder::ReadKind::DispatchElement);
-            selected.push_back(index);
-            keep({begin, nullptr, override->inPlaceOffset, bytes, override->inPlace});
+            keep(index, {begin, nullptr, override->inPlaceOffset, bytes, override->inPlace});
             continue;
         }
         std::uint64_t address = item.address;
@@ -8037,8 +8077,7 @@ std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindi
             if (GuestMemory::TrackerGeneration() != stamp[0]) stamped = false;
             else if (!uploaded || stamp[1] != 0) recorder.NoteUnwrittenDrawSnapshot(begin, bytes, stamp, buffer, offset);
         }
-        selected.push_back(index);
-        keep({begin, std::move(buffer), offset, bytes});
+        keep(index, {begin, std::move(buffer), offset, bytes});
         totalSnapshotBytes += bytes;
         CaptureTrace::Log("draw-snapshot batch=%llu address=%llx bytes=%zu", static_cast<unsigned long long>(recorder.Submissions() + 1), static_cast<unsigned long long>(begin), bytes);
     }
