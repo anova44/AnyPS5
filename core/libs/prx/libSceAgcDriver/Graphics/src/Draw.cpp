@@ -2026,7 +2026,14 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
     }
     if (SampleMaskAfterEarlyTests(context, state, shaders)) {
         const auto* recorder = Recorder::Active();
-        Require(recorder == nullptr || !recorder->CountingSamples(), "a sample mask applied in the pixel shader, from a pixel program with early depth or stencil tests that writes memory, is unsupported while occlusion queries count samples: the early tests would count the masked pixels");
+        // LOCAL EXPERIMENT (not for upstream): APS5_LOCAL_MASKED_SAMPLE_COUNT lets the draw run and over-count the masked pixels.
+        static const bool localAllow = std::getenv("APS5_LOCAL_MASKED_SAMPLE_COUNT") != nullptr;
+        if (localAllow && recorder != nullptr && recorder->CountingSamples()) {
+            static std::atomic<std::uint64_t> allowed{0};
+            const auto n = allowed.fetch_add(1) + 1;
+            if ((n & (n - 1)) == 0) std::fprintf(stderr, "[local] sample-masked early-test draw while samples are counted: let through (%llu so far)\n", static_cast<unsigned long long>(n));
+        } else
+            Require(recorder == nullptr || !recorder->CountingSamples(), "a sample mask applied in the pixel shader, from a pixel program with early depth or stencil tests that writes memory, is unsupported while occlusion queries count samples: the early tests would count the masked pixels");
     }
     timer.phase(PhaseValidate);
     timing.Mark("validate");
