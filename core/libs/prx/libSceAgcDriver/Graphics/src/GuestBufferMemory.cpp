@@ -6705,8 +6705,90 @@ std::atomic<std::uint64_t> allocateUs{0};
 std::atomic<std::uint64_t> readUs{0};
 std::atomic<std::uint64_t> uploadsProfiled{0};
 
+struct UploadSplit {
+    enum : std::size_t {
+        PrepareMirrorsNs,
+        PrepareImportsNs,
+        LockWaitNs,
+        FindNs,
+        CreateNs,
+        SparseHeapNs,
+        PlacementNs,
+        FlushDirectNs,
+        FlushCopiedNs,
+        OpenBatchNs,
+        LoopOtherNs,
+        SkippedNs,
+        DepthWritesNs,
+        HeapPublishNs,
+        RecordCopiesNs,
+        PublishNs,
+        HeapReferencesNs,
+        ResidentFlushNs,
+        LeaseNs,
+        CpuWritesNs,
+        PreFlushesNs,
+        RefreshJoinsNs,
+        SpaceCheckNs,
+        CreateCalls,
+        CreatedImports,
+        SparseHeapRegions,
+        SparseHeapImports,
+        DirectFlushes,
+        CopiedFlushes,
+        OpenBatches,
+        Leases,
+        PreRefreshes,
+        PreJoins,
+        PreJoinedImports,
+        Regions,
+        PendingRegions,
+        UploadsNoRegions,
+        UploadsUnder16,
+        UploadsUnder256,
+        UploadsUnder4096,
+        UploadsFrom4096,
+        Count
+    };
+};
+
+std::array<std::atomic<std::uint64_t>, UploadSplit::Count> uploadSplit{};
+std::atomic<std::uint64_t> uploadRegionsMax{0};
+
 std::uint64_t microsecondsSince(std::chrono::steady_clock::time_point start) {
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
+}
+
+std::uint64_t nanosecondsSince(std::chrono::steady_clock::time_point start) {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+}
+
+class PhaseClock {
+public:
+    PhaseClock(bool on, std::chrono::steady_clock::time_point start) : on(on), last(start) {}
+
+    void Charge(std::uint64_t& ns) {
+        if (!on) return;
+        const auto now = std::chrono::steady_clock::now();
+        ns += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - last).count());
+        last = now;
+    }
+
+    void Restart(std::chrono::steady_clock::time_point start) {
+        last = start;
+    }
+
+private:
+    bool on;
+    std::chrono::steady_clock::time_point last;
+};
+
+double splitMs(std::size_t index) {
+    return uploadSplit[index].load(std::memory_order_relaxed) / 1e6;
+}
+
+unsigned long long splitCount(std::size_t index) {
+    return static_cast<unsigned long long>(uploadSplit[index].load(std::memory_order_relaxed));
 }
 
 // GPU-side copies. A descriptor sub-range inside a host import whose offset is not a multiple of
@@ -7217,6 +7299,7 @@ void GuestBufferMemory::UploadPrepare(bool addressable) {
         region.mirror = std::move(mirror);
         region.subrangeMirror = true;
     }
+    const auto mirrorsLooked = profile ? std::chrono::steady_clock::now() : started;
     // Imports already serving regions, taken under one hold of the import lock so every pointer
     // belongs to the same registry epoch (UploadFinish trusts them while the epoch is unchanged). No
     // reconcile and no new import here: retiring one hands its buffer to the recorder, and a region
@@ -7285,7 +7368,11 @@ void GuestBufferMemory::UploadPrepare(bool addressable) {
         }
         importsEpoch = state.epoch;
     }
-    if (profile) importUs.fetch_add(microsecondsSince(started), std::memory_order_relaxed);
+    if (profile) {
+        importUs.fetch_add(microsecondsSince(started), std::memory_order_relaxed);
+        uploadSplit[UploadSplit::PrepareMirrorsNs].fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(mirrorsLooked - started).count()), std::memory_order_relaxed);
+        uploadSplit[UploadSplit::PrepareImportsNs].fetch_add(nanosecondsSince(mirrorsLooked), std::memory_order_relaxed);
+    }
     // Copies that need no device work: a range no descriptor writes needs no reference copy, and
     // GuestMemory::Read stores pending GPU results first (the flush hook locks for itself).
     for (auto& region : regions) {
@@ -7321,6 +7408,8 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
     Require(prepared && !uploaded, "guest memory upload was not prepared");
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     const auto started = std::chrono::steady_clock::now();
+    std::array<std::uint64_t, UploadSplit::Count> split{};
+    PhaseClock clock(profile, started);
     if (addressable) StoreDepthExpandWrites(context);
     for (const auto& region : regions) CompletePendingCpuWrites(context, region.begin, static_cast<std::size_t>(region.end - region.begin));
     if (space != nullptr) completeSpaceWrites();
@@ -7336,6 +7425,7 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
             for (auto* mirror : space->mirrors) mirror->lastDispatch = stamp;
         }
     }
+    clock.Charge(split[UploadSplit::CpuWritesNs]);
     for (const auto& region : regions) static_cast<void>(FlushDepthPlanes(region.begin, static_cast<std::size_t>(region.end - region.begin)));
     for (const auto& [begin, end] : writes) RequireNoResidentDepthRead_nid_no_patch(begin, static_cast<std::size_t>(end - begin), htileClear);
     for (const auto& [begin, end] : writes) StorageTexture::FlushPending(begin, static_cast<std::size_t>(end - begin), nullptr, "written buffer range");
@@ -7347,6 +7437,7 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
         std::lock_guard lock(state.mutex);
         state.buildFloor = importFloor != 0 ? importFloor : state.useCounter + 1;
     }
+    clock.Charge(split[UploadSplit::PreFlushesNs]);
     // Registered ranges to import from. Address-based shaders hold their lease until write-back;
     // descriptor-only uploads acquire one only when the registry changed or an import must be made
     // (a lease copies every registered range's shared_ptr under the registry lock), so the guest can
@@ -7355,7 +7446,14 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
     const auto importRanges = [&]() -> const GuestAllocations::Lease& {
         if (!lease.empty()) return lease;
         if (space != nullptr) return space->lease;
-        if (acquired.empty()) acquired = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
+        if (acquired.empty()) {
+            const auto leaseStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            acquired = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
+            if (profile) {
+                split[UploadSplit::LeaseNs] += nanosecondsSince(leaseStart);
+                ++split[UploadSplit::Leases];
+            }
+        }
         return acquired;
     };
     // Sub-range mirrors were found by UploadPrepare, possibly long before this lock was taken: one
@@ -7379,15 +7477,24 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
     if (context.hostImportAlignment != 0) {
         auto& state = Imports();
         std::lock_guard lock(state.mutex);
-        if (importsStale(context, state)) refreshImports(context, state, importRanges());
+        if (importsStale(context, state)) {
+            refreshImports(context, state, importRanges());
+            if (profile) ++split[UploadSplit::PreRefreshes];
+        }
         importsRefreshed = true;
         const bool straddleJoins = joinStraddleEnabled();
         for (const auto& region : regions) {
             if (!region.pending || region.mirror != nullptr || region.direct != nullptr || sparseHeapCandidate(region)) continue;
             if (findImport(state, region.begin, region.end) != nullptr || runCovers(importRanges(), region.begin, region.end)) continue;
+            const auto inserted = state.inserted;
             static_cast<void>(importJoined(context, state, region.begin, region.end, importRanges(), straddleJoins && !region.sparse && (region.hostBacked || region.writable)));
+            if (profile) {
+                ++split[UploadSplit::PreJoins];
+                split[UploadSplit::PreJoinedImports] += state.inserted - inserted;
+            }
         }
     }
+    clock.Charge(split[UploadSplit::RefreshJoinsNs]);
     if (space != nullptr && context.hostImportAlignment != 0) {
         // The space's regions were confirmed against the imports when it was built; one check that
         // none was retired since (a mirror refresh or a flush between the stages can reconcile
@@ -7395,13 +7502,17 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
         // pointer instead of trusting it.
         auto& state = Imports();
         std::lock_guard lock(state.mutex);
-        if (importsStale(context, state)) refreshImports(context, state, importRanges());
+        if (importsStale(context, state)) {
+            refreshImports(context, state, importRanges());
+            if (profile) ++split[UploadSplit::PreRefreshes];
+        }
         importsRefreshed = true;
         if (state.epoch != space->importsEpoch) {
             Spaces().dissolvedImports.fetch_add(1, std::memory_order_relaxed);
             dissolveSpace(true);
         }
     }
+    clock.Charge(split[UploadSplit::SpaceCheckNs]);
     // Regions the GPU copies out of their import (see Region::gpuCopy), recorded together below.
     // No recorder (tests) keeps them on the CPU path.
     auto* recorder = Recorder::Active();
@@ -7409,6 +7520,7 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
     // One clock pair around the loop (an address-based build has ~1200 regions): the [buffers]
     // 'import lookup' is the loop less the mirror refreshes and the CPU copies, timed apart.
     const auto loopStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    clock.Restart(loopStart);
     std::uint64_t refreshUs = 0;
     std::uint64_t copyUs = 0;
     std::uint64_t heapsBegin = std::numeric_limits<std::uint64_t>::max();
@@ -7421,20 +7533,25 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
     for (auto& region : regions) {
         if (!region.pending) continue;
         region.pending = false;
+        if (profile) ++split[UploadSplit::PendingRegions];
         const auto bytes = region.end - region.begin;
         if (region.mirror != nullptr) {
             // A writable sub-range mirror: refreshed here, where waiting for recorded work is allowed.
             // Read-only mirrors are never written back; a writable one is diffed for this sub-range
             // at write-back.
+            clock.Charge(split[UploadSplit::LoopOtherNs]);
             const auto refreshStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             refreshMirror(*region.mirror, region.begin, bytes);
             if (profile) refreshUs += microsecondsSince(refreshStart);
+            clock.Charge(split[UploadSplit::SkippedNs]);
             continue;
         }
         bool copyOnGpu = false;
+        clock.Charge(split[UploadSplit::LoopOtherNs]);
         if (context.hostImportAlignment != 0) {
             auto& state = Imports();
             std::lock_guard lock(state.mutex);
+            clock.Charge(split[UploadSplit::LockWaitNs]);
             // Imports are made on demand for the registered range around each region.
             if (!importsRefreshed) {
                 if (importsStale(context, state)) refreshImports(context, state, importRanges());
@@ -7445,13 +7562,21 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
             const HostImport* entry = region.direct != nullptr && state.epoch == importsEpoch ? region.direct : nullptr;
             region.direct = nullptr;
             if (entry == nullptr) entry = findImport(state, region.begin, region.end);
+            clock.Charge(split[UploadSplit::FindNs]);
             const bool sparseRun = region.sparseHeap && region.sparse;
             if (entry == nullptr && !sparseRun) {
+                const auto inserted = state.inserted;
                 entry = importAccess(context, state, region.begin, region.end, importRanges(), ImportRequester::Build);
+                clock.Charge(split[UploadSplit::CreateNs]);
+                if (profile) {
+                    ++split[UploadSplit::CreateCalls];
+                    split[UploadSplit::CreatedImports] += state.inserted - inserted;
+                }
             }
             bool runImport = false;
             static const bool sparseImport = std::getenv("APS5_NO_SPARSE_HEAP_IMPORT") == nullptr;
             if (sparseImport && entry == nullptr && sparseRun && !region.backed.empty() && region.backed.front().first == region.begin) {
+                const auto inserted = state.inserted;
                 const auto committedEnd = region.backed.back().second;
                 const auto neededEnd = std::min(region.end, std::max(committedEnd, std::max(region.lastView, region.begin) + 4u));
                 const auto covers = [&](const HostImport* candidate) { return candidate != nullptr && candidate->base <= region.begin && candidate->base + candidate->bytes >= neededEnd; };
@@ -7474,6 +7599,11 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
                 }
                 if (!covers(entry)) entry = nullptr;
                 runImport = entry != nullptr;
+                clock.Charge(split[UploadSplit::SparseHeapNs]);
+                if (profile) {
+                    ++split[UploadSplit::SparseHeapRegions];
+                    split[UploadSplit::SparseHeapImports] += state.inserted - inserted;
+                }
             }
             // A staged region (see stagingEligible) is copied out of the import even when aligned;
             // without a recorder to record the copies it binds in place like any other.
@@ -7503,6 +7633,7 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
                 region.copySourceAddress = start.device;
             }
         }
+        clock.Charge(split[UploadSplit::PlacementNs]);
         if (region.direct != nullptr) {
             // The GPU reads this range in place, so storage results pending in it must be stored first
             // (outside the import lock: the store may import memory itself). The whole registered heaps
@@ -7511,6 +7642,8 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
             static const bool bdaFlush = std::getenv("APS5_BDA_FLUSH") != nullptr;
             if (!(addressable && region.hostBacked) || bdaFlush) {
                 StorageTexture::FlushPending(region.begin, static_cast<std::size_t>(bytes), nullptr, "imported buffer region");
+                clock.Charge(split[UploadSplit::FlushDirectNs]);
+                if (profile) ++split[UploadSplit::DirectFlushes];
             } else {
                 heapsBegin = std::min(heapsBegin, region.begin);
                 heapsEnd = std::max(heapsEnd, region.end);
@@ -7524,15 +7657,23 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
             // reconcile retires is handed to it (retireImport keeps nothing while the recorder is
             // idle) and outlives the copy.
             recorder->OpenBatch();
+            clock.Charge(split[UploadSplit::OpenBatchNs]);
             StorageTexture::FlushPending(region.begin, static_cast<std::size_t>(bytes), nullptr, "copied buffer region");
+            clock.Charge(split[UploadSplit::FlushCopiedNs]);
+            if (profile) {
+                ++split[UploadSplit::OpenBatches];
+                ++split[UploadSplit::CopiedFlushes];
+            }
             region.gpuCopy = true;
             gpuCopies.push_back(&region);
             continue;
         }
         if (sparseHeapCandidate(region)) {
+            clock.Charge(split[UploadSplit::LoopOtherNs]);
             const auto refreshStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             const bool bound = bindSparseMirror(region, importRanges());
             if (profile) refreshUs += microsecondsSince(refreshStart);
+            clock.Charge(split[UploadSplit::SkippedNs]);
             if (bound) continue;
         }
         if (region.deviceLocal) {
@@ -7541,26 +7682,43 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
             region.buffer.reset();
             region.deviceLocal = false;
         }
+        clock.Charge(split[UploadSplit::LoopOtherNs]);
         const auto copyStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         copyRegion(region, addressable);
         if (profile) copyUs += microsecondsSince(copyStart);
+        clock.Charge(split[UploadSplit::SkippedNs]);
     }
+    clock.Charge(split[UploadSplit::LoopOtherNs]);
     if (addressable) StoreDepthExpandWrites(context);
+    clock.Charge(split[UploadSplit::DepthWritesNs]);
     if (heapsEnd > heapsBegin) StorageTexture::PublishShadowsOnly(heapsBegin, static_cast<std::size_t>(heapsEnd - heapsBegin), PublishScope::Whole, "address-based heaps");
+    clock.Charge(split[UploadSplit::HeapPublishNs]);
     if (!gpuCopies.empty()) recordGpuCopies(gpuCopies, addressable);
+    clock.Charge(split[UploadSplit::RecordCopiesNs]);
     addAddressStoreSpans();
     publishIntoMirrors();
+    clock.Charge(split[UploadSplit::PublishNs]);
     takeHeapReferences();
+    clock.Charge(split[UploadSplit::HeapReferencesNs]);
     ResidentBuffer::FlushChanged(context);
+    clock.Charge(split[UploadSplit::ResidentFlushNs]);
     recordHeapReferences();
+    clock.Charge(split[UploadSplit::HeapReferencesNs]);
     if (!profile) return;
     const auto loopUs = microsecondsSince(loopStart);
     readUs.fetch_add(refreshUs, std::memory_order_relaxed);
     importUs.fetch_add(loopUs > refreshUs + copyUs ? loopUs - refreshUs - copyUs : 0, std::memory_order_relaxed);
+    split[UploadSplit::Regions] = regions.size();
+    const auto regionBucket = regions.empty() ? UploadSplit::UploadsNoRegions : regions.size() < 16 ? UploadSplit::UploadsUnder16 : regions.size() < 256 ? UploadSplit::UploadsUnder256 : regions.size() < 4096 ? UploadSplit::UploadsUnder4096 : UploadSplit::UploadsFrom4096;
+    split[regionBucket] = 1;
+    for (std::size_t index = 0; index < split.size(); ++index) {
+        if (split[index] != 0) uploadSplit[index].fetch_add(split[index], std::memory_order_relaxed);
+    }
+    for (auto most = uploadRegionsMax.load(std::memory_order_relaxed); regions.size() > most && !uploadRegionsMax.compare_exchange_weak(most, regions.size(), std::memory_order_relaxed);) {}
     const auto uploads = uploadsProfiled.fetch_add(1, std::memory_order_relaxed) + 1;
     if (uploads % 2000 == 0) {
         const auto& copies = Copies();
-        AgcDriver::ProfilePrint_nid_no_patch("[buffers] %llu uploads: import lookup %.0f ms, buffer allocation %.0f ms, guest read %.0f ms; copies on the GPU: %llu regions (%.0f KiB) copied out of imports, %llu written sub-ranges (%.0f KiB) copied back, %llu staging stores by the CPU at write-back\n", static_cast<unsigned long long>(uploads), importUs.load(std::memory_order_relaxed) / 1000.0, allocateUs.load(std::memory_order_relaxed) / 1000.0, readUs.load(std::memory_order_relaxed) / 1000.0, static_cast<unsigned long long>(copies.gpuCopies.load(std::memory_order_relaxed)), copies.gpuCopyBytes.load(std::memory_order_relaxed) / 1024.0, static_cast<unsigned long long>(copies.gpuCopyBacks.load(std::memory_order_relaxed)), copies.gpuCopyBackBytes.load(std::memory_order_relaxed) / 1024.0, static_cast<unsigned long long>(copies.stagingStores.load(std::memory_order_relaxed)));
+        AgcDriver::ProfilePrint_nid_no_patch("[buffers] %llu uploads: import lookup %.0f ms, buffer allocation %.0f ms, guest read %.0f ms; copies on the GPU: %llu regions (%.0f KiB) copied out of imports, %llu written sub-ranges (%.0f KiB) copied back, %llu staging stores by the CPU at write-back; import lookup split: prepare mirrors %.1f ms, prepare imports %.1f ms, lock wait %.1f ms, find %.1f ms, create %.1f ms (%llu calls, %llu imports made), sparse heap %.1f ms (%llu regions, %llu imports made), placement %.1f ms, flush pending %.1f ms (%llu in place) + %.1f ms (%llu copied), open batch %.1f ms (%llu), loop rest %.1f ms, depth writes %.1f ms, heap publish %.1f ms, copy recording %.1f ms, store spans and mirrors %.1f ms, heap references %.1f ms, resident flush %.1f ms; lease acquisitions %llu (%.1f ms); before the loop: CPU writes %.1f ms, flushes %.1f ms, refresh and joins %.1f ms (%llu refreshes, %llu joins, %llu imports made), space check %.1f ms; regions %llu (%llu pending), at most %llu in one upload; uploads with 0/1-15/16-255/256-4095/4096+ regions: %llu/%llu/%llu/%llu/%llu\n", static_cast<unsigned long long>(uploads), importUs.load(std::memory_order_relaxed) / 1000.0, allocateUs.load(std::memory_order_relaxed) / 1000.0, readUs.load(std::memory_order_relaxed) / 1000.0, static_cast<unsigned long long>(copies.gpuCopies.load(std::memory_order_relaxed)), copies.gpuCopyBytes.load(std::memory_order_relaxed) / 1024.0, static_cast<unsigned long long>(copies.gpuCopyBacks.load(std::memory_order_relaxed)), copies.gpuCopyBackBytes.load(std::memory_order_relaxed) / 1024.0, static_cast<unsigned long long>(copies.stagingStores.load(std::memory_order_relaxed)), splitMs(UploadSplit::PrepareMirrorsNs), splitMs(UploadSplit::PrepareImportsNs), splitMs(UploadSplit::LockWaitNs), splitMs(UploadSplit::FindNs), splitMs(UploadSplit::CreateNs), splitCount(UploadSplit::CreateCalls), splitCount(UploadSplit::CreatedImports), splitMs(UploadSplit::SparseHeapNs), splitCount(UploadSplit::SparseHeapRegions), splitCount(UploadSplit::SparseHeapImports), splitMs(UploadSplit::PlacementNs), splitMs(UploadSplit::FlushDirectNs), splitCount(UploadSplit::DirectFlushes), splitMs(UploadSplit::FlushCopiedNs), splitCount(UploadSplit::CopiedFlushes), splitMs(UploadSplit::OpenBatchNs), splitCount(UploadSplit::OpenBatches), splitMs(UploadSplit::LoopOtherNs), splitMs(UploadSplit::DepthWritesNs), splitMs(UploadSplit::HeapPublishNs), splitMs(UploadSplit::RecordCopiesNs), splitMs(UploadSplit::PublishNs), splitMs(UploadSplit::HeapReferencesNs), splitMs(UploadSplit::ResidentFlushNs), splitCount(UploadSplit::Leases), splitMs(UploadSplit::LeaseNs), splitMs(UploadSplit::CpuWritesNs), splitMs(UploadSplit::PreFlushesNs), splitMs(UploadSplit::RefreshJoinsNs), splitCount(UploadSplit::PreRefreshes), splitCount(UploadSplit::PreJoins), splitCount(UploadSplit::PreJoinedImports), splitMs(UploadSplit::SpaceCheckNs), splitCount(UploadSplit::Regions), splitCount(UploadSplit::PendingRegions), static_cast<unsigned long long>(uploadRegionsMax.load(std::memory_order_relaxed)), splitCount(UploadSplit::UploadsNoRegions), splitCount(UploadSplit::UploadsUnder16), splitCount(UploadSplit::UploadsUnder256), splitCount(UploadSplit::UploadsUnder4096), splitCount(UploadSplit::UploadsFrom4096));
     }
     const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
     if (ms > 50) {
