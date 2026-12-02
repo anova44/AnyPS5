@@ -22,7 +22,6 @@
 #include <bit>
 #include <cstdint>
 #include <cstdlib>
-#include <cstdio>
 #include <optional>
 #include <stdexcept>
 #include <unordered_map>
