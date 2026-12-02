@@ -308,16 +308,24 @@ bool recordCopiesOnCpu(const UnitShadow& shadow, const std::vector<SlabCopies>& 
     if (WriteWatch::Enabled()) {
         for (const auto& [first, last] : ranges) WriteWatch::Report({"unit shadow publish", "through a host buffer, stored by the CPU at the reap of its batch", nullptr, 0, -1, first, last, recorder->OpenSerial()});
     }
-    recorder->OnComplete([host, pieces = std::move(pieces), checked] {
+    const auto historyBatch = StoreHistory::Enabled() ? recorder->OpenSerial() : 0;
+    recorder->OnComplete([host, pieces = std::move(pieces), checked, historyBatch] {
         host->Invalidate();
         for (const auto& piece : pieces) {
+            std::uint64_t storedFrom = piece.address;
             for (std::uint64_t at = piece.address; at < piece.address + piece.size;) {
                 const auto next = std::min(piece.address + piece.size, (at & ~(UnitBytes - 1)) + UnitBytes);
                 const auto bytes = static_cast<std::size_t>(next - at);
-                if (GuestMemory::UnchangedSinceCollected(at, bytes, checked)) GuestMemory::StoreOwnBytes(at, host->Bytes().subspan(static_cast<std::size_t>(piece.offset + (at - piece.address)), bytes));
-                else Stats().staleDroppedCpu.fetch_add(1, std::memory_order_relaxed);
+                if (GuestMemory::UnchangedSinceCollected(at, bytes, checked)) {
+                    GuestMemory::StoreOwnBytes(at, host->Bytes().subspan(static_cast<std::size_t>(piece.offset + (at - piece.address)), bytes));
+                } else {
+                    Stats().staleDroppedCpu.fetch_add(1, std::memory_order_relaxed);
+                    if (historyBatch != 0) StoreHistory::Note(StoreHistory::Path::UnitShadowPublish, StoreHistory::Cpu | StoreHistory::Whole, storedFrom, at, 0, historyBatch);
+                    storedFrom = next;
+                }
                 at = next;
             }
+            if (historyBatch != 0) StoreHistory::Note(StoreHistory::Path::UnitShadowPublish, StoreHistory::Cpu | StoreHistory::Whole, storedFrom, piece.address + piece.size, 0, historyBatch);
         }
     });
     return true;
@@ -365,8 +373,8 @@ void recordCopies(const UnitShadow& shadow, const std::vector<SlabCopies>& copie
     for (const auto& entry : copies) recorder->Keep(entry.slab);
     // CPU readers reach the import's bytes only after the hook's SyncThrough waits by this note.
     recorder->NoteStampedWrites(ranges);
-    if (WriteWatch::Enabled()) {
-        for (const auto& [first, last] : ranges) WriteWatch::Report({"unit shadow publish", "into the import on the GPU", nullptr, 0, -1, first, last, recorder->OpenSerial()});
+    if (WriteWatch::Tracking()) {
+        for (const auto& [first, last] : ranges) WriteWatch::Report({"unit shadow publish", "into the import on the GPU", nullptr, 0, -1, first, last, recorder->OpenSerial(), StoreHistory::Path::UnitShadowPublish});
     }
 }
 

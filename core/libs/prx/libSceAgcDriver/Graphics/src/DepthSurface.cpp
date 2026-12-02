@@ -3649,7 +3649,7 @@ bool DepthSurface::PublishToGuest(DepthReadCause cause) {
     for (std::size_t index = 0u; index < publication.size(); ++index) {
         for (const auto& part : live[index]) {
             const auto offset = static_cast<std::size_t>(part.address - publication[index].range.address);
-            WriteWatch::ReportStore("native multisample depth publication", "changed bytes by the CPU", part.address, part.bytes);
+            WriteWatch::ReportStore(StoreHistory::Path::DepthPublication, "native multisample depth publication", "changed bytes by the CPU", part.address, part.bytes);
             const auto lost = GuestMemory::WriteChangedIfHeld(part.address, std::span<const std::byte>(result[index]).subspan(offset, part.bytes), std::span<const std::byte>(current[index]).subspan(offset, part.bytes), (seen++)->generation);
             Require(lost == 0u, "guest writes raced native multisample depth publication");
         }
@@ -3840,7 +3840,7 @@ bool storeHtileOnGpu(const Context& context, Recorder& recorder, std::uint64_t a
     recorder.EndGpuTiming(timing, bytes);
     recorder.MarkCovered(filledAccess);
     recorder.NotePendingWordFill(address, bytes, word);
-    if (WriteWatch::Enabled()) WriteWatch::Report({"HTILE word fill", "on the GPU", nullptr, 0, -1, address, address + bytes, recorder.OpenSerial()});
+    if (WriteWatch::Tracking()) WriteWatch::Report({"HTILE word fill", "on the GPU", nullptr, 0, -1, address, address + bytes, recorder.OpenSerial(), StoreHistory::Path::HtileFill});
     GuestMemory::MarkWritten(address, bytes);
     return true;
 }
@@ -3913,7 +3913,7 @@ VkImageAspectFlags storeBackClearedHtile(const Context& context, const DepthTarg
     auto generation = collected;
     if (cleared != 0) {
         for (auto& word : words) word = expandedHtileWord(word, target.htileStencil, cleared);
-        WriteWatch::ReportStore("HTILE expansion", "by the CPU", target.htileAddress, bytes);
+        WriteWatch::ReportStore(StoreHistory::Path::HtileExpansion, "HTILE expansion", "by the CPU", target.htileAddress, bytes);
         GuestMemory::Write(target.htileAddress, std::as_bytes(std::span(words)), 4);
         generation = GuestMemory::CollectWrites(target.htileAddress, bytes);
     }

@@ -688,7 +688,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         }
         const bool filled = [&] {
             std::optional<Graphics::WriteWatch::OriginScope> fillOrigin;
-            if (Graphics::WriteWatch::Enabled()) fillOrigin.emplace(Graphics::WriteWatch::Origin{"fill HLE of dispatch", address, 0});
+            if (Graphics::WriteWatch::Tracking()) fillOrigin.emplace(Graphics::WriteWatch::Origin{"fill HLE of dispatch", address, 0});
             return !partialLastGroup && fillBuffer(queue, submission.queue, packet, std::span(snapshot.code).subspan(codeOffset), userData, compute, localDevice);
         }();
         if (filled) {

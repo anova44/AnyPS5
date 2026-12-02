@@ -411,7 +411,7 @@ void Driver::storeBufferFill(std::uint32_t queueId, std::uint64_t base, std::siz
     }
     phase(FillFlush);
     const bool stored = cleared || absorbed || localDevice->FillBuffer(base, bytes, pattern);
-    if (cleared || absorbed) Graphics::WriteWatch::ReportStore("buffer fill", cleared ? "as a clear of the storage image over the range" : "absorbed by a multisampled color target", base, bytes);
+    if (cleared || absorbed) Graphics::WriteWatch::ReportStore(Graphics::StoreHistory::Path::BufferFill, "buffer fill", cleared ? "as a clear of the storage image over the range" : "absorbed by a multisampled color target", base, bytes, {}, 0);
     phase(FillDevice);
     if (stored && !cleared && !absorbed) {
         if (const auto filled = KeysFillMemo(pattern, uniformKeysFill, memoryValueFill)) Graphics::NoteKeysFillOnGpu(base, bytes, *filled);
@@ -430,7 +430,7 @@ void Driver::storeBufferFill(std::uint32_t queueId, std::uint64_t base, std::siz
         const auto chunk = std::min<std::size_t>(bytes, 1u << 20u);
         block.resize(chunk);
         for (std::size_t at = 0; at < chunk; at += 16) std::memcpy(block.data() + at, pattern.data(), 16);
-        Graphics::WriteWatch::ReportStore("buffer fill", "by the CPU after a drain", base, bytes);
+        Graphics::WriteWatch::ReportStore(Graphics::StoreHistory::Path::BufferFill, "buffer fill", "by the CPU after a drain", base, bytes);
         for (std::size_t done = 0; done < bytes; done += chunk) GuestMemory::Write(base + done, std::span<const std::byte>(block).first(std::min(chunk, bytes - done)), 16);
         phase(FillCpu);
     }

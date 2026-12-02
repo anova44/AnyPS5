@@ -315,11 +315,16 @@ void summaryIfDue(Table& t) {
 void CheckSettings() {
     static_cast<void>(programs());
     static_cast<void>(stampWindow());
-    if (Enabled()) GuestMemory::SetGuestLabelStoreHook([](std::uint64_t address, std::size_t bytes) { ReportStore("guest label store", "by the CPU through AgcDriverStoreGuestLabel", address, bytes); });
+    StoreHistory::CheckSettings();
+    if (Tracking()) GuestMemory::SetGuestLabelStoreHook([](std::uint64_t address, std::size_t bytes) { ReportStore(StoreHistory::Path::GuestLabelStore, "guest label store", "by the CPU through AgcDriverStoreGuestLabel", address, bytes); });
 }
 
 bool Enabled() {
     return !programs().empty();
+}
+
+bool Tracking() {
+    return Enabled() || StoreHistory::Enabled();
 }
 
 bool Listed(std::uint64_t program) {
@@ -402,6 +407,7 @@ Origin CurrentOrigin() {
 }
 
 void Report(const Write& write, const More& more) {
+    StoreHistory::Note(write.history, write.flags, write.begin, write.end, write.program, write.batch, write.aux);
     if (!Enabled() || write.end <= write.begin || !mayOverlap(write.begin, write.end)) return;
     auto& t = table();
     std::lock_guard lock(t.mutex);
@@ -411,10 +417,20 @@ void Report(const Write& write, const More& more) {
     summaryIfDue(t);
 }
 
-void ReportStore(const char* path, const char* detail, std::uint64_t begin, std::uint64_t bytes, const More& more) {
-    if (!Enabled() || bytes == 0 || !Watches(begin, begin + bytes)) return;
+void ReportStore(StoreHistory::Path history, const char* path, const char* detail, std::uint64_t begin, std::uint64_t bytes, const More& more, std::uint8_t flags) {
+    if (bytes == 0) return;
+    const bool recorded = StoreHistory::Intersects(begin, begin + bytes);
+    const bool watched = Enabled() && Watches(begin, begin + bytes);
+    if (!recorded && !watched) return;
     const auto origin = CurrentOrigin();
-    Report({path, detail, origin.kind, origin.program, -1, begin, begin + bytes, RecorderBatch()}, more);
+    const auto batch = RecorderBatch();
+    if (recorded) StoreHistory::Note(history, flags, begin, begin + bytes, origin.program, batch);
+    if (watched) Report({path, detail, origin.kind, origin.program, -1, begin, begin + bytes, batch}, more);
+}
+
+void NoteStore(StoreHistory::Path history, std::uint64_t begin, std::uint64_t bytes, std::uint32_t aux) {
+    if (bytes == 0 || !StoreHistory::Intersects(begin, begin + bytes)) return;
+    StoreHistory::Note(history, StoreHistory::Cpu, begin, begin + bytes, CurrentOrigin().program, RecorderBatch(), aux);
 }
 
 std::uint64_t RecorderBatch() {

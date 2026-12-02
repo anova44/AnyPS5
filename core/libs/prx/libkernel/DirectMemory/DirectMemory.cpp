@@ -1,5 +1,6 @@
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
 #include "prx/libkernel/Pthread/include/Pthread.hpp"
+#include "prx/libkernel/Apr/include/AmprHistory.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
@@ -1401,7 +1402,7 @@ int PlaceHintInReservation(void** addr, size_t len, int flags, size_t alignment)
     return flags | GuestMapFixedFlag;
 }
 
-int DoMapDirect(void** addr, size_t len, int prot, int flags, int64_t physStart, size_t alignment) {
+static int MapDirectPages(void** addr, size_t len, int prot, int flags, int64_t physStart, size_t alignment) {
     ValidateOutput(addr);
     ValidateAlignment(alignment);
     if (len == 0 || (len & (PS5_PAGE_SIZE - 1)) != 0) return SCE_KERNEL_ERROR_EINVAL;
@@ -1440,6 +1441,11 @@ int DoMapDirect(void** addr, size_t len, int prot, int flags, int64_t physStart,
     RecordProtection(mapped, len, prot);
     Trace("map direct %p+0x%zx phys=0x%llx prot=0x%x flags=0x%x align=0x%zx", mapped, len, static_cast<unsigned long long>(physStart), prot, flags, alignment);
     return 0;
+}
+
+int DoMapDirect(void** addr, size_t len, int prot, int flags, int64_t physStart, size_t alignment) {
+    AmprHistory::WindowChange change(AmprHistory::Op::WindowMapDirect, addr, len, static_cast<std::uint64_t>(physStart));
+    return change.Result(MapDirectPages(addr, len, prot, flags, physStart, alignment));
 }
 
 static int MapAnonymous(void** addr, size_t len, int prot, int flags, size_t alignment, bool exclusive, bool zero) {
@@ -1551,7 +1557,7 @@ int DoMapAnon(void** addr, size_t len, int prot, int flags, size_t alignment, bo
     return MapAnonymous(addr, len, prot, flags, alignment, exclusive, false);
 }
 
-int DoMapZero(void** addr, size_t len, int prot, int flags) {
+static int MapZeroPages(void** addr, size_t len, int prot, int flags) {
     ValidateOutput(addr);
     if (len == 0 || (len & (PS5_PAGE_SIZE - 1)) != 0) return SCE_KERNEL_ERROR_EINVAL;
     RequireFixedTarget(*addr, len, flags, PS5_PAGE_SIZE, prot);
@@ -1559,6 +1565,11 @@ int DoMapZero(void** addr, size_t len, int prot, int flags) {
     if (LinuxProtFromSce(prot) != PROT_READ) throw std::invalid_argument("Zero pages are only readable: " + std::to_string(prot));
 #endif
     return MapAnonymous(addr, len, prot, flags, PS5_PAGE_SIZE, false, true);
+}
+
+int DoMapZero(void** addr, size_t len, int prot, int flags) {
+    AmprHistory::WindowChange change(AmprHistory::Op::WindowMapZero, addr, len, static_cast<std::uint64_t>(prot));
+    return change.Result(MapZeroPages(addr, len, prot, flags));
 }
 
 int DoMapFileBacked_nid_no_patch(void** addr, size_t len, int prot, int flags, int descriptor, std::uint64_t offset, size_t alignment) {
@@ -1754,7 +1765,7 @@ static int FindImagesOverlapping(dl_phdr_info* image, std::size_t, void* data) {
 }
 #endif
 
-int DoMprotect(const void* addr, size_t len, int prot, bool requireMappedStart) {
+static int ProtectPages(const void* addr, size_t len, int prot, bool requireMappedStart) {
     Trace("protect %p+0x%zx prot=0x%x", addr, len, prot);
     const auto address = reinterpret_cast<std::uintptr_t>(addr);
     constexpr auto pageMask = static_cast<std::uintptr_t>(PS5_PAGE_SIZE - 1);
@@ -1866,6 +1877,11 @@ int DoMprotect(const void* addr, size_t len, int prot, bool requireMappedStart) 
     return 0;
 }
 
+int DoMprotect(const void* addr, size_t len, int prot, bool requireMappedStart) {
+    AmprHistory::WindowChange change(AmprHistory::Op::WindowProtect, &addr, len, static_cast<std::uint64_t>(prot));
+    return change.Result(ProtectPages(addr, len, prot, requireMappedStart));
+}
+
 std::atomic<void (*)()> g_retypePause{nullptr};
 
 int DoMtypeprotect(const void* addr, size_t len, int type, int prot, bool requireMappedStart) {
@@ -1890,7 +1906,7 @@ int DoMtypeprotect(const void* addr, size_t len, int type, int prot, bool requir
     return result;
 }
 
-int DoMunmap(void* addr, size_t len) {
+static int UnmapPages(void* addr, size_t len) {
     Trace("unmap %p+0x%zx", addr, len);
     if (len == 0 || (len & (PS5_PAGE_SIZE - 1)) != 0 || !addr) return SCE_KERNEL_ERROR_EINVAL;
     GuestArena::GuestArenaRequireMapperAccess_nid_no_patch(addr, len);
@@ -1898,6 +1914,11 @@ int DoMunmap(void* addr, size_t len) {
     if (!mutation.Overlaps(addr, len)) return 0;
     UnmapRegistered(mutation, addr, len);
     return 0;
+}
+
+int DoMunmap(void* addr, size_t len) {
+    AmprHistory::WindowChange change(AmprHistory::Op::WindowUnmap, &addr, len, 0);
+    return change.Result(UnmapPages(addr, len));
 }
 
 static bool RegisteredPiecesReleasable(const GuestAllocations::Mutation& mutation, const void* addr, size_t len) {
@@ -1924,7 +1945,7 @@ static bool ArenaUsedOutsideRegistered(const GuestAllocations::Mutation& mutatio
     return used;
 }
 
-int DoReserveVirtual(void** addr, size_t len, int flags, size_t alignment) {
+static int ReserveVirtualPages(void** addr, size_t len, int flags, size_t alignment) {
     ValidateOutput(addr);
     if (len == 0 || (len & (PS5_PAGE_SIZE - 1)) != 0) return SCE_KERNEL_ERROR_EINVAL;
     GuestAllocations::Mutation mutation;
@@ -1976,6 +1997,11 @@ int DoReserveVirtual(void** addr, size_t len, int flags, size_t alignment) {
     RecordReservation(mapped, len);
     Trace("reserve %p+0x%zx flags=0x%x align=0x%zx", mapped, len, flags, alignment);
     return 0;
+}
+
+int DoReserveVirtual(void** addr, size_t len, int flags, size_t alignment) {
+    AmprHistory::WindowChange change(AmprHistory::Op::WindowReserve, addr, len, static_cast<std::uint64_t>(flags));
+    return change.Result(ReserveVirtualPages(addr, len, flags, alignment));
 }
 
 void CreateDirectMemoryBacking(int64_t start, size_t len) {

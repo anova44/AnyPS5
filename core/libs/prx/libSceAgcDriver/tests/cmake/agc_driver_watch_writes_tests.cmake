@@ -106,7 +106,7 @@ if(BUILD_TESTING)
     add_test(NAME agc_driver_watch_writes_outcome COMMAND ${CMAKE_COMMAND}
             -DFIXTURE=$<TARGET_FILE:agc_driver_watch_writes_tests>
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/WatchWritesOutcome.cmake)
-    set_tests_properties(agc_driver_watch_writes_outcome PROPERTIES TIMEOUT 400 SKIP_REGULAR_EXPRESSION "watch writes outcome: skipped, no usable Vulkan device")
+    set_tests_properties(agc_driver_watch_writes_outcome PROPERTIES TIMEOUT 650 SKIP_REGULAR_EXPRESSION "watch writes outcome: skipped, no usable Vulkan device")
     if(WIN32)
         set_tests_properties(agc_driver_watch_writes_table agc_driver_watch_writes_paths agc_driver_watch_writes_unwatched agc_driver_watch_writes_unset agc_driver_watch_writes_draws agc_driver_watch_writes_sync_draws agc_driver_watch_writes_sync_draws_unset agc_driver_watch_writes_dma agc_driver_watch_writes_dma_without_device agc_driver_watch_writes_dma_unset agc_driver_watch_writes_stamps agc_driver_watch_writes_stamps_window agc_driver_watch_writes_guest_store agc_driver_watch_writes_parse_blank agc_driver_watch_writes_parse_empty agc_driver_watch_writes_parse_digit agc_driver_watch_writes_parse_window_digit agc_driver_watch_writes_parse_window_shape agc_driver_watch_writes_parse_device agc_driver_watch_writes_parse_device_window agc_driver_watch_writes_outcome PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()

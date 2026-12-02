@@ -16,6 +16,7 @@
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
 #include "prx/libkernel/Apr/include/AprCommandBuffer.hpp"
 #include "prx/libkernel/Apr/include/AmmPool.hpp"
+#include "prx/libkernel/Apr/include/AmprHistory.hpp"
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
 #include "prx/libkernel/File/include/ArchivedFile.hpp"
 #include "prx/libkernel/File/include/NativeStat.hpp"
@@ -452,6 +453,10 @@ void _writeCounter(const Apr::WriteCounterCommand& command) {
     const std::lock_guard lock(g_counterWrites);
     const std::uint64_t current = _readCounter(command.counter, command.access);
     const std::uint64_t next = _applyCounterOperation(command.operation, current, command.value) & _fieldMask(field.bits);
+    if (AmprHistory::Enabled()) {
+        AmprHistory::Note({0, 0, AmprHistory::Op::WriteCounter, 0, 0, 0, 0, static_cast<std::uint64_t>(command.operation) | (static_cast<std::uint64_t>(command.access) << 8u), command.counter, command.value, next});
+        AmprHistory::RanCounterWrite(command.counter, static_cast<std::uint8_t>(command.access));
+    }
     auto& low = g_counters[command.counter % g_counters.size()];
     if (field.bits == 64) {
         g_counters[(command.counter + 1u) % g_counters.size()].store(static_cast<std::uint32_t>(next >> 32u), std::memory_order_release);
@@ -461,6 +466,42 @@ void _writeCounter(const Apr::WriteCounterCommand& command) {
     const auto mask = static_cast<std::uint32_t>(_fieldMask(field.bits) << field.shift);
     const auto bits = static_cast<std::uint32_t>(next << field.shift);
     low.store((low.load(std::memory_order_relaxed) & ~mask) | bits, std::memory_order_release);
+}
+
+void _noteWait(bool counter, const Apr::WaitCommand& command, std::uint64_t value, std::uint64_t reference, bool deferred, bool waited) {
+    AmprHistory::Entry entry;
+    entry.op = deferred ? AmprHistory::Op::WaitDeferred : counter ? AmprHistory::Op::WaitOnCounter : AmprHistory::Op::WaitOnAddress;
+    entry.status = command.compare;
+    if (counter) entry.a = command.counter;
+    else {
+        entry.address = command.address;
+        entry.size = 8;
+    }
+    entry.b = value;
+    entry.c = reference;
+    if (waited) entry.flags |= AmprHistory::Waited;
+    if (counter && (AmprHistory::QueuedCounterWrite(command.counter) || (command.access == Apr::CounterAccess::Size8 && AmprHistory::QueuedCounterWrite(command.counter + 1u)))) entry.flags |= AmprHistory::PendingAmmWrite;
+    AmprHistory::Note(entry);
+}
+
+AmprHistory::Op _historyOp(Apr::Opcode opcode) {
+    switch (opcode) {
+        case Apr::Opcode::AmmMap: return AmprHistory::Op::AmmMap;
+        case Apr::Opcode::AmmMapDirect: return AmprHistory::Op::AmmMapDirect;
+        case Apr::Opcode::AmmUnmap: return AmprHistory::Op::AmmUnmap;
+        case Apr::Opcode::AmmRemap: return AmprHistory::Op::AmmRemap;
+        case Apr::Opcode::AmmMultiMap: return AmprHistory::Op::AmmMultiMap;
+        case Apr::Opcode::AmmRemapIntoPrt: return AmprHistory::Op::AmmRemapIntoPrt;
+        case Apr::Opcode::AmmMapAsPrt: return AmprHistory::Op::AmmMapAsPrt;
+        case Apr::Opcode::AmmUnmapToPrt: return AmprHistory::Op::AmmUnmapToPrt;
+        case Apr::Opcode::AmmAllocatePaForPrt: return AmprHistory::Op::AmmAllocatePrt;
+        default: return AmprHistory::Op::AmmProtect;
+    }
+}
+
+void _noteAmm(Apr::Opcode opcode, std::uint64_t address, std::uint64_t size, std::uint64_t source, std::int64_t type, std::int64_t protection) {
+    if (!AmprHistory::Enabled()) return;
+    AmprHistory::Note({0, 0, _historyOp(opcode), 0, 0, 0, address, size, source, static_cast<std::uint64_t>(type), static_cast<std::uint64_t>(protection)});
 }
 
 bool _waitSatisfied(std::uint32_t compare, std::uint64_t value, std::uint64_t reference) {
@@ -607,6 +648,7 @@ void _reserve(std::uint64_t address, std::uint64_t size) {
 }
 
 void _mapRun(std::uint64_t address, std::uint64_t physical, std::uint64_t size, std::int32_t protection) {
+    if (AmprHistory::Enabled()) AmprHistory::Note({0, 0, AmprHistory::Op::MapRun, 0, 0, 0, address, size, physical, 0, static_cast<std::uint64_t>(protection)});
     void* target = reinterpret_cast<void*>(address);
     const GuestArena::MapperAccess access;
     if (DoMapDirect(&target, size, _ammHostProtection(protection), GuestMapFixed, static_cast<std::int64_t>(physical), 0) != 0) throw std::runtime_error("AMM: map failed");
@@ -780,7 +822,9 @@ void _readResolved(Apr::Opcode opcode, Apr::ReadFileCommand command, ReadCursor&
         if (opcode == Apr::Opcode::ReadFileGather) command.destination = read.nextDestination;
         if (opcode == Apr::Opcode::ReadFileScatter) command.offset = read.nextOffset;
     }
-    if (const int failure = _readFile(command); failure != 0 && status == 0) status = failure;
+    const int failure = _readFile(command);
+    if (AmprHistory::Enabled()) AmprHistory::Note({0, 0, AmprHistory::Op::ReadFile, 0, 0, failure, command.destination, command.size, command.fileId, command.offset, static_cast<std::uint64_t>(opcode)});
+    if (failure != 0 && status == 0) status = failure;
     read = {true, command.fileId, command.destination + command.size, command.offset + command.size};
 }
 
@@ -849,37 +893,62 @@ std::optional<Deferred> _execute(const Apr::CommandBufferObject& buffer, int& st
             read = {};
             break;
         case Apr::Opcode::AmmMap:
-        case Apr::Opcode::AmmMapDirect:
-            _ammMap(_read<Apr::AmmMapCommand>(buffer, cursor), header.opcode == Apr::Opcode::AmmMapDirect);
+        case Apr::Opcode::AmmMapDirect: {
+            const auto command = _read<Apr::AmmMapCommand>(buffer, cursor);
+            _noteAmm(header.opcode, command.address, command.size, command.directOffset, command.type, command.protection);
+            _ammMap(command, header.opcode == Apr::Opcode::AmmMapDirect);
             break;
-        case Apr::Opcode::AmmUnmap:
-            _ammUnmap(_read<Apr::AmmUnmapCommand>(buffer, cursor));
+        }
+        case Apr::Opcode::AmmUnmap: {
+            const auto command = _read<Apr::AmmUnmapCommand>(buffer, cursor);
+            _noteAmm(header.opcode, command.address, command.size, 0, 0, 0);
+            _ammUnmap(command);
             break;
+        }
         case Apr::Opcode::AmmRemap:
-        case Apr::Opcode::AmmMultiMap:
-            _ammRemap(_read<Apr::AmmRemapCommand>(buffer, cursor), header.opcode == Apr::Opcode::AmmMultiMap, false);
+        case Apr::Opcode::AmmMultiMap: {
+            const auto command = _read<Apr::AmmRemapCommand>(buffer, cursor);
+            _noteAmm(header.opcode, command.address, command.size, command.source, 0, command.protection);
+            _ammRemap(command, header.opcode == Apr::Opcode::AmmMultiMap, false);
             break;
-        case Apr::Opcode::AmmRemapIntoPrt:
-            _ammRemap(_read<Apr::AmmRemapCommand>(buffer, cursor), false, true);
+        }
+        case Apr::Opcode::AmmRemapIntoPrt: {
+            const auto command = _read<Apr::AmmRemapCommand>(buffer, cursor);
+            _noteAmm(header.opcode, command.address, command.size, command.source, 0, command.protection);
+            _ammRemap(command, false, true);
             break;
-        case Apr::Opcode::AmmMapAsPrt:
-            _ammMapAsPrt(_read<Apr::AmmUnmapCommand>(buffer, cursor));
+        }
+        case Apr::Opcode::AmmMapAsPrt: {
+            const auto command = _read<Apr::AmmUnmapCommand>(buffer, cursor);
+            _noteAmm(header.opcode, command.address, command.size, 0, 0, 0);
+            _ammMapAsPrt(command);
             break;
-        case Apr::Opcode::AmmUnmapToPrt:
-            _ammUnmapToPrt(_read<Apr::AmmUnmapCommand>(buffer, cursor));
+        }
+        case Apr::Opcode::AmmUnmapToPrt: {
+            const auto command = _read<Apr::AmmUnmapCommand>(buffer, cursor);
+            _noteAmm(header.opcode, command.address, command.size, 0, 0, 0);
+            _ammUnmapToPrt(command);
             break;
-        case Apr::Opcode::AmmAllocatePaForPrt:
-            _ammAllocatePrt(_read<Apr::AmmProtectCommand>(buffer, cursor));
+        }
+        case Apr::Opcode::AmmAllocatePaForPrt: {
+            const auto command = _read<Apr::AmmProtectCommand>(buffer, cursor);
+            _noteAmm(header.opcode, command.address, command.size, 0, command.type, command.protection);
+            _ammAllocatePrt(command);
             break;
+        }
         case Apr::Opcode::AmmModifyProtect:
-        case Apr::Opcode::AmmModifyMtypeProtect:
-            _ammProtect(_read<Apr::AmmProtectCommand>(buffer, cursor), header.opcode == Apr::Opcode::AmmModifyMtypeProtect);
+        case Apr::Opcode::AmmModifyMtypeProtect: {
+            const auto command = _read<Apr::AmmProtectCommand>(buffer, cursor);
+            _noteAmm(header.opcode, command.address, command.size, 0, command.type, command.protection);
+            _ammProtect(command, header.opcode == Apr::Opcode::AmmModifyMtypeProtect);
             break;
+        }
         case Apr::Opcode::MapEnd:
             break;
         case Apr::Opcode::WriteAddress: {
             const auto command = _read<Apr::WriteAddressCommand>(buffer, cursor);
             _writeAddress(command);
+            if (AmprHistory::Enabled()) AmprHistory::Note({0, 0, AmprHistory::Op::WriteAddress, 0, 0, 0, command.address, 8, 0, command.value, 0});
             break;
         }
         case Apr::Opcode::WriteCounter: {
@@ -897,8 +966,21 @@ std::optional<Deferred> _execute(const Apr::CommandBufferObject& buffer, int& st
                 return std::atomic_ref<std::uint64_t>(*reinterpret_cast<std::uint64_t*>(command.address)).load(std::memory_order_acquire);
             };
             const std::uint64_t reference = (command.reference & command.mask) << unused;
-            if (defer && !_waitSatisfied(command.compare, (current() & command.mask) << unused, reference)) return Deferred{cursor, read, status};
-            while (!_waitSatisfied(command.compare, (current() & command.mask) << unused, reference)) PreciseSleepUs(50);
+            std::uint64_t seen = 0;
+            const auto satisfied = [&] {
+                seen = current() & command.mask;
+                return _waitSatisfied(command.compare, seen << unused, reference);
+            };
+            if (defer && !satisfied()) {
+                if (AmprHistory::Enabled()) _noteWait(counter, command, seen, command.reference & command.mask, true, false);
+                return Deferred{cursor, read, status};
+            }
+            bool waited = false;
+            while (!satisfied()) {
+                waited = true;
+                PreciseSleepUs(50);
+            }
+            if (AmprHistory::Enabled()) _noteWait(counter, command, seen, command.reference & command.mask, false, waited);
             break;
         }
         case Apr::Opcode::WriteKernelEventQueue: {
@@ -909,7 +991,9 @@ std::optional<Deferred> _execute(const Apr::CommandBufferObject& buffer, int& st
         }
         case Apr::Opcode::WriteAddressFromTimeCounter: {
             const auto command = _read<Apr::WriteAddressFromCounterCommand>(buffer, cursor);
-            _storeGuestAddress(command.address, sceKernelGetProcessTimeCounter());
+            const std::uint64_t value = sceKernelGetProcessTimeCounter();
+            _storeGuestAddress(command.address, value);
+            if (AmprHistory::Enabled()) AmprHistory::Note({0, 0, AmprHistory::Op::WriteAddressFromTime, 0, 0, 0, command.address, 8, 0, value, 0});
             break;
         }
         case Apr::Opcode::WriteAddressFromCounter:
@@ -918,6 +1002,7 @@ std::optional<Deferred> _execute(const Apr::CommandBufferObject& buffer, int& st
             std::uint64_t value = _counter(command.counter0);
             if (header.opcode == Apr::Opcode::WriteAddressFromCounterPair) value |= static_cast<std::uint64_t>(_counter(command.counter1)) << 32u;
             _storeGuestAddress(command.address, value);
+            if (AmprHistory::Enabled()) AmprHistory::Note({0, 0, AmprHistory::Op::WriteAddressFromCounter, 0, 0, 0, command.address, 8, command.counter0, value, command.counter1});
             break;
         }
         default:
@@ -1018,6 +1103,10 @@ AprCompletion& _completion(bool amm) {
 }
 
 void _complete(bool amm, std::uint32_t id, int status) {
+    if (AmprHistory::Enabled()) {
+        AmprHistory::Note({0, 0, AmprHistory::Op::Complete, amm ? std::uint32_t{AmprHistory::Amm} : 0u, id, status, 0, 0, 0, 0, 0});
+        if (amm) AmprHistory::RetireCounterWrites(id);
+    }
     auto& completion = _completion(amm);
     {
         std::lock_guard lock(completion.mutex);
@@ -1044,6 +1133,7 @@ AprQueue* _startQueue(bool amm) {
             }
             int status = work.resume.status;
             try {
+                const AmprHistory::Scope scope(amm, work.id);
                 const auto bytes = static_cast<std::uint32_t>(work.commands.size());
                 _execute(Apr::CommandBufferObject{Apr::BufferType::Generic, 0, bytes, 0, bytes, work.commands.data()}, status, work.resume.cursor, work.resume.read);
             } catch (const std::exception& error) {
@@ -1090,9 +1180,17 @@ std::optional<std::uint32_t> _submit(const std::uint8_t* base, std::uint32_t byt
         return std::nullopt;
     }
     bool queued;
+    bool running = false;
+    std::size_t waiting = 0;
     {
         std::lock_guard lock(queue.mutex);
         queued = queue.running || !queue.pending.empty();
+        running = queue.running;
+        waiting = queue.pending.size();
+    }
+    if (AmprHistory::Enabled()) {
+        if (amm) AmprHistory::QueueCounterWrites(base, bytes, id);
+        AmprHistory::Note({0, 0, AmprHistory::Op::Submit, (amm ? std::uint32_t{AmprHistory::Amm} : 0u) | (queued ? std::uint32_t{AmprHistory::Queued} : std::uint32_t{AmprHistory::Inline}) | (running ? std::uint32_t{AmprHistory::Running} : 0u), id, 0, 0, bytes, priority, waiting, 0});
     }
     const auto enqueue = [&](Deferred resume) {
         {
@@ -1106,6 +1204,7 @@ std::optional<std::uint32_t> _submit(const std::uint8_t* base, std::uint32_t byt
         return id;
     }
     int status = 0;
+    const AmprHistory::Scope scope(amm, id);
     if (const auto deferred = _execute(Apr::CommandBufferObject{Apr::BufferType::Generic, 0, bytes, 0, bytes, const_cast<std::uint8_t*>(base)}, status, 0, {}, true)) {
         enqueue(*deferred);
         return id;

@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_GRAPHICS_INCLUDE_WRITEWATCH_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_GRAPHICS_INCLUDE_WRITEWATCH_HPP
 
+#include "prx/libSceAgcDriver/Graphics/include/StoreHistory.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -21,6 +22,7 @@ constexpr std::int64_t SummaryMilliseconds = 10000;
 
 void CheckSettings();
 bool Enabled();
+bool Tracking();
 bool Listed(std::uint64_t program);
 bool Watches(std::uint64_t begin, std::uint64_t end);
 
@@ -66,11 +68,15 @@ struct Write {
     std::uint64_t begin = 0;
     std::uint64_t end = 0;
     std::uint64_t batch = 0;
+    StoreHistory::Path history = StoreHistory::Path::None;
+    std::uint8_t flags = 0;
+    std::uint32_t aux = 0;
 };
 
 using More = std::function<std::string(const Watcher& watcher)>;
 void Report(const Write& write, const More& more = {});
-void ReportStore(const char* path, const char* detail, std::uint64_t begin, std::uint64_t bytes, const More& more = {});
+void ReportStore(StoreHistory::Path history, const char* path, const char* detail, std::uint64_t begin, std::uint64_t bytes, const More& more = {}, std::uint8_t flags = StoreHistory::Cpu);
+void NoteStore(StoreHistory::Path history, std::uint64_t begin, std::uint64_t bytes, std::uint32_t aux = 0);
 
 std::uint64_t RecorderBatch();
 std::string Landing(std::uint64_t watchedBatch);

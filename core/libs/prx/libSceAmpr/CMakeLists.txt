@@ -25,6 +25,33 @@ if(BUILD_TESTING)
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAmpr>")
     endif()
 
+    add_test_executable(guest_ampr_history_tests ${LIBS_INCLUDE_DIR}/tests/GuestAmprHistory.cpp)
+    target_include_directories(guest_ampr_history_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_ampr_history_tests PRIVATE libSceAmpr libkernel libc)
+    configure_windows_unwind(guest_ampr_history_tests)
+    foreach(amprHistoryMode IN ITEMS history unset race)
+        set(amprHistoryRun ${CMAKE_CURRENT_BINARY_DIR}/ampr_history_${amprHistoryMode})
+        file(MAKE_DIRECTORY ${amprHistoryRun})
+        add_test(NAME guest_ampr_history_${amprHistoryMode} COMMAND guest_ampr_history_tests ${amprHistoryMode}
+            WORKING_DIRECTORY ${amprHistoryRun})
+        set_tests_properties(guest_ampr_history_${amprHistoryMode} PROPERTIES TIMEOUT 60)
+    endforeach()
+    set_tests_properties(guest_ampr_history_history PROPERTIES ENVIRONMENT "APS5_AMPR_HISTORY=1"
+        PASS_REGULAR_EXPRESSION "ampr history outcome: first 1, second 2, written 0x77, counter 6, read matches, mapped 0x5151.*ampr history tests passed")
+    set_tests_properties(guest_ampr_history_race PROPERTIES ENVIRONMENT "APS5_AMPR_HISTORY=1" TIMEOUT 120
+        PASS_REGULAR_EXPRESSION "ampr history race: 3000 rounds, 18000 waits passed by an AMM WriteCounter, 0 named a queued AMM write, 0 sorted before the write, 0 without a recorded write.*ampr history race tests passed")
+    set_tests_properties(guest_ampr_history_unset PROPERTIES
+        PASS_REGULAR_EXPRESSION "ampr history outcome: first 1, second 2, written 0x77, counter 6, read matches, mapped 0x5151.*ampr history unset tests passed"
+        FAIL_REGULAR_EXPRESSION "\\[ampr history\\]")
+    if(WIN32)
+        set_tests_properties(guest_ampr_history_history guest_ampr_history_race PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAmpr>")
+        set_tests_properties(guest_ampr_history_unset PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAmpr>;APS5_AMPR_HISTORY=unset:")
+    else()
+        set_tests_properties(guest_ampr_history_unset PROPERTIES ENVIRONMENT_MODIFICATION "APS5_AMPR_HISTORY=unset:")
+    endif()
+
     add_test_executable(guest_amm_placement_tests ${LIBS_INCLUDE_DIR}/tests/GuestAmmPlacement.cpp)
     target_include_directories(guest_amm_placement_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_amm_placement_tests PRIVATE libSceAmpr libkernel libc)

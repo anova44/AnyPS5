@@ -256,7 +256,7 @@ bool StoreUncompressedOnGpu(const Context& context, Recorder& recorder, std::uin
     // a later command writing the keys; see Recorder::QueueKeyStore).
     recorder.QueueKeyStore(import->buffer, first, last, std::move(seed), begin, begin + count);
     recorder.NotePendingFill(begin, count, 0xff);
-    if (WriteWatch::Enabled()) WriteWatch::Report({"DCC key store", "uncompressed keys on the GPU", nullptr, 0, -1, begin, begin + count, recorder.OpenSerial()});
+    if (WriteWatch::Tracking()) WriteWatch::Report({"DCC key store", "uncompressed keys on the GPU", nullptr, 0, -1, begin, begin + count, recorder.OpenSerial(), StoreHistory::Path::DccKeyStore});
     GuestMemory::MarkWritten(begin, count);
     // After the note: an unlocked memo lookup drops an entry the snapshot does not cover yet. The
     // entry is kept only for the active recorder (the one the flush hook and the lookups consult).
@@ -277,7 +277,7 @@ void StoreUncompressedOnCpu(std::uint64_t begin, std::size_t count) {
     // The write waits for recorded work over the range (the flush hook), so the bytes are current after.
     ForgetStores(begin, begin + count);
     const std::vector<std::byte> uncompressed(count, std::byte{0xff});
-    WriteWatch::ReportStore("DCC key store", "uncompressed keys by the CPU", begin, count);
+    WriteWatch::ReportStore(StoreHistory::Path::DccKeyStore, "DCC key store", "uncompressed keys by the CPU", begin, count);
     GuestMemory::Write(begin, uncompressed);
     CountStore(Scans().cpuStores);
 }

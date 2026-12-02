@@ -5031,8 +5031,8 @@ std::uint64_t StorageTexture::writeBackWindows(std::span<const ImportSegment> se
         // Only the pieces written into the import are stores a CPU reader must wait for; the
         // shadowed ones reach it through a publish, which notes its own.
         if (!imported.empty()) recorder->NoteStampedWrites(imported);
-        if (WriteWatch::Enabled()) {
-            for (const auto& [first, last] : imported) WriteWatch::Report({"image store-back", "partial, into the import on the GPU", nullptr, 0, -1, first, last, recorder->OpenSerial()});
+        if (WriteWatch::Tracking()) {
+            for (const auto& [first, last] : imported) WriteWatch::Report({"image store-back", "partial, into the import on the GPU", nullptr, 0, -1, first, last, recorder->OpenSerial(), StoreHistory::Path::ImageStoreBack});
         }
     }
     partialWriteBacks.fetch_add(1, std::memory_order_relaxed);
@@ -5689,7 +5689,7 @@ std::uint64_t StorageTexture::storeDrawnRect(const DrawnArea& area, std::span<co
     recorder->EndGpuTiming(timing, storedBytes);
     recorder->MarkShaderReadsCovered();
     recorder->NotePendingWrite(hullBegin, hullBytes);
-    if (WriteWatch::Enabled()) WriteWatch::Report({"image store-back", "into the import on the GPU", nullptr, 0, -1, hullBegin, hullBegin + hullBytes, recorder->OpenSerial()});
+    if (WriteWatch::Tracking()) WriteWatch::Report({"image store-back", "into the import on the GPU", nullptr, 0, -1, hullBegin, hullBegin + hullBytes, recorder->OpenSerial(), StoreHistory::Path::ImageStoreBack});
     noteStore(recorder->LastWriteNote(hullBegin, hullBytes));
     return storedBytes;
 }
@@ -9057,12 +9057,13 @@ void StorageTexture::writeBackLayers(const std::vector<bool>& layers) {
         context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &stored, 0, nullptr, 1, &backToGeneral);
         if (batch) {
             batch->SubmitAndWait();
+            if (WriteWatch::Tracking()) WriteWatch::Report({"image store-back", "detiled into the import on the GPU, waited at once", nullptr, 0, -1, firstStored, lastStored, 0, StoreHistory::Path::ImageStoreBack});
         } else {
             recorder->EndGpuTiming(timing, storedBytes);
             recorder->MarkShaderReadsCovered();
             const std::array stamped{std::pair{firstStored, lastStored}};
             recorder->NoteStampedWrites(stamped);
-            if (WriteWatch::Enabled()) WriteWatch::Report({"image store-back", "detiled into the import on the GPU", nullptr, 0, -1, firstStored, lastStored, recorder->OpenSerial()});
+            if (WriteWatch::Tracking()) WriteWatch::Report({"image store-back", "detiled into the import on the GPU", nullptr, 0, -1, firstStored, lastStored, recorder->OpenSerial(), StoreHistory::Path::ImageStoreBack});
             if (drawn.drawn) noteStore(recorder->LastWriteNote(firstStored, static_cast<std::size_t>(lastStored - firstStored)));
         }
         countStorageWriteBack(storedBytes, true, drawn.drawn);
@@ -9212,6 +9213,7 @@ void StorageTexture::writeBackLayers(const std::vector<bool>& layers) {
     for (const auto& [from, to] : stores) {
         const auto offset = static_cast<std::size_t>(from - descriptor.baseAddress);
         const auto length = static_cast<std::size_t>(to - from);
+        if (WriteWatch::Tracking()) WriteWatch::ReportStore(StoreHistory::Path::ImageStoreBack, "image store-back", "changed bytes, by the CPU after a round trip", from, length, {}, StoreHistory::Cpu | StoreHistory::Changed);
         GuestMemory::WriteChangedCommitted(from, current.subspan(offset, length), std::span<const std::byte>(original).subspan(offset, length));
         std::memcpy(original.data() + offset, current.data() + offset, length);
     }

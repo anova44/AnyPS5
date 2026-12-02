@@ -597,10 +597,10 @@ int Table() {
     WriteWatch::Report({"label store", "on the GPU", nullptr, 0, -1, 0x10ffc, 0x11000, 13}, [](const WriteWatch::Watcher& watcher) { return ", watcher batch " + std::to_string(watcher.batch) + ", watched " + std::to_string(watcher.end - watcher.begin) + " bytes"; });
     expected.Add("[watch] 0x10000+0x1000 watched by program 0x1b0000 (batch 12, token 0, element 1) written by label store (on the GPU), watcher batch 12, watched 4096 bytes range 0x10ffc+0x4 batch 13");
     const auto beforeStores = lines();
-    WriteWatch::ReportStore("packet executed on the CPU", "WRITE_DATA", 0x11000, 4);
-    WriteWatch::ReportStore("packet executed on the CPU", "WRITE_DATA", 0xfffc, 4);
+    WriteWatch::ReportStore(AgcDriver::Graphics::StoreHistory::Path::PacketOnCpu, "packet executed on the CPU", "WRITE_DATA", 0x11000, 4);
+    WriteWatch::ReportStore(AgcDriver::Graphics::StoreHistory::Path::PacketOnCpu, "packet executed on the CPU", "WRITE_DATA", 0xfffc, 4);
     Require(lines() == beforeStores, "watch writes table: a CPU store next to the watched range was reported");
-    WriteWatch::ReportStore("packet executed on the CPU", "WRITE_DATA", 0x10800, 4);
+    WriteWatch::ReportStore(AgcDriver::Graphics::StoreHistory::Path::PacketOnCpu, "packet executed on the CPU", "WRITE_DATA", 0x10800, 4);
     expected.Add("[watch] 0x10000+0x1000 watched by program 0x1b0000 (batch 12, token 0, element 1) written by packet executed on the CPU (WRITE_DATA) range 0x10800+0x4 batch -");
     RequireLines(expected);
     const std::array<std::byte, 8> original{};

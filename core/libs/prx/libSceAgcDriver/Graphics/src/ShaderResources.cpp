@@ -3309,7 +3309,7 @@ void ShaderResources::buildComplete() {
         requireGuestBuffers();
         {
             std::optional<WriteWatch::OriginScope> watchScope;
-            if (WriteWatch::Enabled()) watchScope.emplace(watchOrigin(0));
+            if (WriteWatch::Tracking()) watchScope.emplace(watchOrigin(0));
             guestMemory.UploadFinish(usesBda, htileClear);
         }
         timing.uploadMs += phase(BuildPhase::Upload);
@@ -5377,7 +5377,7 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
     if (auto* recorder = Recorder::Active(); recorder != nullptr) {
         try {
             std::optional<WriteWatch::OriginScope> watchScope;
-            if (WriteWatch::Enabled()) watchScope.emplace(watchOrigin(0));
+            if (WriteWatch::Tracking()) watchScope.emplace(watchOrigin(0));
             guestMemory.RecordStagingCopies(*recorder);
         } catch (const std::exception& error) {
             std::fprintf(stderr, "[resources] staging copies of a reused build failed: %s\n", error.what());
@@ -8269,27 +8269,27 @@ void ShaderResources::reportWatchedWrites(const WriteWatch::Origin& origin) cons
         if (!allocation.written) continue;
         const std::pair<std::uint64_t, std::uint64_t> range{allocation.address, allocation.address + allocation.size};
         elements.push_back(range);
-        WriteWatch::Report({"GPU write note", allocation.notedWritten ? "noted written (APS5_ALL_BUFFERS_WRITTEN)" : nullptr, origin.kind, watchedProgram != 0 ? watchedProgram : allocation.program, index, range.first, range.second, origin.batch});
+        WriteWatch::Report({"GPU write note", allocation.notedWritten ? "noted written (APS5_ALL_BUFFERS_WRITTEN)" : nullptr, origin.kind, watchedProgram != 0 ? watchedProgram : allocation.program, index, range.first, range.second, origin.batch, StoreHistory::Path::GpuWriteNote, 0, static_cast<std::uint32_t>(index + 1)});
     }
     for (const auto& range : guestMemory.Writes()) {
         if (std::find(elements.begin(), elements.end(), range) != elements.end()) continue;
-        WriteWatch::Report({"GPU write note", "written range outside the elements", origin.kind, origin.program, -1, range.first, range.second, origin.batch});
+        WriteWatch::Report({"GPU write note", "written range outside the elements", origin.kind, origin.program, -1, range.first, range.second, origin.batch, StoreHistory::Path::GpuWriteOutside});
     }
 }
 
 void ShaderResources::WatchSynchronousUse() {
-    if (!WriteWatch::Enabled()) return;
+    if (!WriteWatch::Tracking()) return;
     const auto origin = watchUse(0, 0, 0, "synchronous draw");
     reportWatchedWrites(origin);
     if (!usesBda || bdaReadOnly) return;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> reachable;
     guestMemory.AddressStores(reachable);
-    for (const auto& [begin, end] : reachable) WriteWatch::Report({"GPU address-store reach", nullptr, origin.kind, origin.program, -1, begin, end, origin.batch});
+    for (const auto& [begin, end] : reachable) WriteWatch::Report({"GPU address-store reach", nullptr, origin.kind, origin.program, -1, begin, end, origin.batch, StoreHistory::Path::GpuWriteNote, StoreHistory::Reach});
 }
 
 void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program, std::uint32_t token) {
     std::optional<WriteWatch::OriginScope> watchScope;
-    if (WriteWatch::Enabled()) watchScope.emplace(watchUse(recorder.OpenSerial(), program, token, nullptr));
+    if (WriteWatch::Tracking()) watchScope.emplace(watchUse(recorder.OpenSerial(), program, token, nullptr));
     if (bda != nullptr && recorder.Device() == context.device) bda->NoteUse(recorder.OpenSerial());
     // The ranges this use reads in place through their host imports (read-only and written elements
     // alike, and an address-based build's whole leased heaps), before the writes: a CPU store into
@@ -8334,7 +8334,7 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program, s
         recorder.NotePendingReach(reachable);
         if (watchScope) {
             const auto origin = WriteWatch::CurrentOrigin();
-            for (const auto& [begin, end] : reachable) WriteWatch::Report({"GPU address-store reach", nullptr, origin.kind, origin.program, -1, begin, end, origin.batch});
+            for (const auto& [begin, end] : reachable) WriteWatch::Report({"GPU address-store reach", nullptr, origin.kind, origin.program, -1, begin, end, origin.batch, StoreHistory::Path::GpuWriteNote, StoreHistory::Reach});
         }
     }
     guestMemory.MarkDirectWrites();
@@ -8420,7 +8420,7 @@ const char* LoopGuardClass(const LoopGuardElement& element) {
     return !element.written ? "read-only" : element.notedWritten ? "noted written (APS5_ALL_BUFFERS_WRITTEN)" : "written";
 }
 
-void WriteLoopGuardDump(const LoopGuardDumpSetting& setting, const ShaderResources::LoopGuardDispatch& dispatch, const std::array<std::uint32_t, 3>& groups, std::span<const std::byte> readback, std::span<const LoopGuardElement> elements) {
+void WriteLoopGuardDump(const LoopGuardDumpSetting& setting, const ShaderResources::LoopGuardDispatch& dispatch, const std::array<std::uint32_t, 3>& groups, std::span<const std::byte> readback, std::span<const LoopGuardElement> elements, const std::string& history) {
     static std::atomic<unsigned> trips{0};
     const auto trip = trips.fetch_add(1, std::memory_order_relaxed);
     if (trip >= MaxLoopGuardDumpTrips) {
@@ -8483,6 +8483,7 @@ void WriteLoopGuardDump(const LoopGuardDumpSetting& setting, const ShaderResourc
         index += "; memory " + (accessible ? memoryName : std::string("none"));
         index += "; first difference: " + difference + "\n";
     }
+    index += history;
     const auto indexName = stem + ".txt";
     complete = save(indexName, std::as_bytes(std::span(index.data(), index.size()))) && complete;
     std::fprintf(stderr, "[gpu] loop guard dump: %s%s\n", (directory / indexName).string().c_str(), complete ? "" : " (some files could not be written)");
@@ -8577,13 +8578,19 @@ void ShaderResources::RecordLoopGuardReadback(VkCommandBuffer commands, Recorder
             if (setting.extended) text += "; bound: " + LoopGuardBinding(element) + "; " + LoopGuardClass(element) + ", stride " + std::to_string(element.stride) + "; " + LoopGuardNoteText(element, dispatch.batch);
             std::fprintf(stderr, "[gpu] loop guard buffer %zu at 0x%llx+0x%llx:%s\n", index, static_cast<unsigned long long>(element.address), static_cast<unsigned long long>(element.bytes), text.c_str());
         }
-        if (!setting.directory.empty()) WriteLoopGuardDump(setting, dispatch, groups, bytes, elements);
+        std::string history;
+        if (StoreHistory::Enabled()) {
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+            for (const auto& element : elements) ranges.emplace_back(element.address, element.address + element.bytes);
+            history = StoreHistory::PrintTrip(ranges, dispatch.program, dispatch.batch);
+        }
+        if (!setting.directory.empty()) WriteLoopGuardDump(setting, dispatch, groups, bytes, elements, history);
     });
 }
 
 void ShaderResources::WriteBackBuffers() {
     std::optional<WriteWatch::OriginScope> watchScope;
-    if (WriteWatch::Enabled()) watchScope.emplace(watchOrigin(watchedBatch));
+    if (WriteWatch::Tracking()) watchScope.emplace(watchOrigin(watchedBatch));
     std::exception_ptr unaligned;
     if (bda) {
         try {
@@ -8591,7 +8598,12 @@ void ShaderResources::WriteBackBuffers() {
         } catch (const BdaUnalignedAccess&) {
             unaligned = std::current_exception();
         }
-        guestMemory.NoteAddressStores(bda->TakeWrittenPages());
+        auto written = bda->TakeWrittenPages();
+        if (StoreHistory::Enabled()) {
+            const auto origin = WriteWatch::CurrentOrigin();
+            for (const auto& [begin, end] : written) StoreHistory::Note(StoreHistory::Path::GpuAddressStores, 0, begin, end, origin.program, origin.batch);
+        }
+        guestMemory.NoteAddressStores(std::move(written));
         guestMemory.NoteStorePages(bda->TakeStorePages());
     }
     if (!SkipWriteBack()) guestMemory.WriteBack();

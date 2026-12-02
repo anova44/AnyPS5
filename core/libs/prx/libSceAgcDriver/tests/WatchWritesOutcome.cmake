@@ -2,10 +2,13 @@ if(NOT DEFINED FIXTURE)
     message(FATAL_ERROR "Missing FIXTURE")
 endif()
 set(environments
-        "unset|--unset=APS5_WATCH_WRITES_PROGRAMS"
-        "unwatched|APS5_WATCH_WRITES_PROGRAMS=7f0000"
-        "watched|APS5_WATCH_WRITES_PROGRAMS= 7a0000 ,\t7b0000 ")
+        "unset|--unset=APS5_WATCH_WRITES_PROGRAMS|--unset=APS5_STORE_HISTORY"
+        "unwatched|APS5_WATCH_WRITES_PROGRAMS=7f0000|--unset=APS5_STORE_HISTORY"
+        "watched|APS5_WATCH_WRITES_PROGRAMS= 7a0000 ,\t7b0000 |--unset=APS5_STORE_HISTORY"
+        "history|--unset=APS5_WATCH_WRITES_PROGRAMS|APS5_STORE_HISTORY=0+7fffffffffff"
+        "watched-history|APS5_WATCH_WRITES_PROGRAMS= 7a0000 ,\t7b0000 |APS5_STORE_HISTORY=0+7fffffffffff")
 set(reference "")
+set(watchedLines "")
 foreach(entry IN LISTS environments)
     string(REPLACE "|" ";" entry "${entry}")
     list(POP_FRONT entry run)
@@ -24,7 +27,14 @@ foreach(entry IN LISTS environments)
     if(outcome STREQUAL "")
         message(FATAL_ERROR "The ${run} run printed no outcome line:\n${output}")
     endif()
-    if(run STREQUAL "watched")
+    if(run STREQUAL "watched" OR run STREQUAL "watched-history")
+        string(REGEX MATCHALL "\\[watch\\] 0x[^\r\n]*" lines "${error}")
+        list(LENGTH lines count)
+        if(watchedLines STREQUAL "")
+            set(watchedLines "${count}")
+        elseif(NOT count STREQUAL watchedLines)
+            message(FATAL_ERROR "The ${run} run printed ${count} [watch] lines, the watched run ${watchedLines}:\n${error}")
+        endif()
         if(NOT error MATCHES "\\[watch\\] 0x[0-9a-f]+\\+0x2000 watched by program 0x7b0000 \\(batch [0-9]+, token 0, element 0\\) written by GPU write note of dispatch program 0x7b0000 element 0 \\(self\\) range")
             message(FATAL_ERROR "The watched run did not hand the range to the second listed program and mark its own writes as self:\n${error}")
         endif()
@@ -37,4 +47,4 @@ foreach(entry IN LISTS environments)
         message(FATAL_ERROR "The ${run} run's outcome differs from the unset run's:\n${outcome}\n${reference}")
     endif()
 endforeach()
-message(STATUS "watch writes outcome: label route, copy paths, fill and memory are identical with the switch unset, listing no dispatched program, and listing both: ${reference}")
+message(STATUS "watch writes outcome: label route, copy paths, fill and memory are identical with the switch unset, listing no dispatched program, listing both, with APS5_STORE_HISTORY over the whole address space, and with both (${watchedLines} [watch] lines each when listing both): ${reference}")

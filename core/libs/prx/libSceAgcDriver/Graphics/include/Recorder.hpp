@@ -221,6 +221,7 @@ public:
     bool Idle() const { return open == nullptr && inFlight.empty(); }
     std::uint64_t OpenSerial() const { return submissions + 1; }
     std::uint64_t SubmittedSerial() const { return submittedSerial.load(std::memory_order_relaxed); }
+    std::uint64_t FinishedSerial() const { return finishedSerial.load(std::memory_order_relaxed); }
     std::uint64_t CompletedThrough() const { return inFlight.empty() ? submissions : inFlight.front()->serial - 1; }
     // Whether recorded work still has completion actions (write-backs the CPU must see) to run.
     bool HasCompletions() const;
@@ -1189,6 +1190,7 @@ private:
     mutable std::shared_ptr<const WriteRanges> published;
     std::uint64_t submissions = 0;
     std::atomic<std::uint64_t> submittedSerial{0};
+    std::atomic<std::uint64_t> finishedSerial{0};
     std::size_t inFlightKeptBytes = 0;
     std::uint64_t writeNoteCount = 0;
     std::shared_ptr<Buffer> drawUpload;

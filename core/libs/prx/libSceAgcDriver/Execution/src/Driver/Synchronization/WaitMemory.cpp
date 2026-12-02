@@ -9,6 +9,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/StoreHistory.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include <cstdlib>
 #include <cstring>
@@ -255,21 +256,29 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
             attribution.Exit("memory");
         }
     };
+    const bool history = Graphics::StoreHistory::Enabled();
+    const auto noteExit = [&](Graphics::StoreHistory::WaitKind kind, std::uint64_t value, std::uint32_t writer, std::uint64_t stamp) {
+        const std::uint64_t reference = wide ? packet[4] | (static_cast<std::uint64_t>(packet[5]) << 32u) : packet[4];
+        Graphics::StoreHistory::NoteWait(kind, queue, writer, awaited, awaitedBytes, reference, value, stamp, static_cast<std::uint8_t>((requireMemory ? Graphics::StoreHistory::Landing : 0u) | (wide ? Graphics::StoreHistory::Wide : 0u)));
+    };
     GuestMemory::CheckRange(reinterpret_cast<const void*>(awaited), awaitedBytes, awaitedBytes);
     if (traceGpu) std::fprintf(stderr, "[gpu] %.1f queue 0x%x waits 0x%llx == 0x%x (now 0x%x)\n", TraceMs(), queue, static_cast<unsigned long long>(awaited), packet[4],
                                static_cast<std::uint32_t>(Pm4::LoadLabel(awaited, 4)));
     if (memorySatisfied()) {
         ++outcomes.atEntry;
+        if (history) noteExit(Graphics::StoreHistory::WaitKind::Satisfied, Pm4::LoadLabel(awaited, awaitedBytes), 0xffffu, 0);
         orderByStore();
         return;
     }
     if (heldAtSubmit) {
         epochPoint.inherit = false;
         attribution.Exit("held_at_submit");
+        if (history) noteExit(Graphics::StoreHistory::WaitKind::HeldAtSubmit, Pm4::LoadLabel(awaited, awaitedBytes), 0xffffu, 0);
         return;
     }
     if (std::uint32_t writer = queue; !requireMemory && storedSince(packet, awaited, awaitedBytes, received, queue, &writer)) {
         attribution.Exit(StoreWaitExit(writer));
+        if (history) noteExit(Graphics::StoreHistory::WaitKind::StoreOrdered, Pm4::LoadLabel(awaited, awaitedBytes), writer, 0);
         if (writer != queue) notePendingWait(packet, queue, received);
         orderedBy(writer);
         return;
@@ -310,6 +319,7 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
             if (trace) traceLate("trusted", hit, refusal);
         }
         attribution.Exit(RecorderWaitExit(hit->queue));
+        if (history) noteExit(hit->late ? Graphics::StoreHistory::WaitKind::LateTrusted : Graphics::StoreHistory::WaitKind::LabelTable, hit->value, hit->queue, hit->stamp);
         ++(polling ? outcomes.fromRecorderPolling : outcomes.fromRecorder);
         if (unlockedHit) ++outcomes.fromRecorderUnlocked;
         if (hit->queue == queue) {
@@ -473,6 +483,7 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
     while (!memorySatisfied()) {
         if (std::uint32_t writer = queue; !requireMemory && storedSince(packet, awaited, awaitedBytes, received, queue, &writer)) {
             attribution.Exit(StoreWaitExit(writer));
+            if (history) noteExit(Graphics::StoreHistory::WaitKind::StoreOrdered, Pm4::LoadLabel(awaited, awaitedBytes), writer, 0);
             if (writer != queue) notePendingWait(packet, queue, received);
             orderedBy(writer);
             return;
@@ -496,6 +507,7 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
             if (settleLock.owns_lock()) {
                 if (const auto localDevice = device.Load(); localDevice != nullptr && localDevice->RecordedWritesSettled(awaited, awaitedBytes)) {
                     attribution.Exit("settled");
+                    if (history) noteExit(Graphics::StoreHistory::WaitKind::Settled, Pm4::LoadLabel(awaited, awaitedBytes), 0xffffu, 0);
                     return;
                 }
             }
@@ -517,6 +529,7 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
         if (!warned && std::chrono::steady_clock::now() - start > std::chrono::milliseconds(waitTimeoutMs())) {
             warned = true;
             ++outcomes.timedOut;
+            if (history) noteExit(Graphics::StoreHistory::WaitKind::Timeout, Pm4::LoadLabel(awaited, awaitedBytes), 0xffffu, 0);
             const std::uint64_t reference = wide ? packet[4] | (static_cast<std::uint64_t>(packet[5]) << 32u) : packet[4];
             bool fresh = false;
             {
@@ -584,6 +597,7 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
         }
     }
     ++outcomes.polled;
+    if (history) noteExit(Graphics::StoreHistory::WaitKind::Polled, Pm4::LoadLabel(awaited, awaitedBytes), 0xffffu, 0);
     orderByStore();
 }
 

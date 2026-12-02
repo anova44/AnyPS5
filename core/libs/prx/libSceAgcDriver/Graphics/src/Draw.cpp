@@ -500,7 +500,7 @@ void writeTexels(const ColorTarget& color, const std::array<std::byte, 16>& texe
     const auto elementBytes = static_cast<std::size_t>(color.elementBytes);
     std::vector<std::byte> texels(color.bytes);
     for (std::size_t offset = 0; offset + elementBytes <= texels.size(); offset += elementBytes) std::memcpy(texels.data() + offset, texel.data(), elementBytes);
-    WriteWatch::ReportStore("color clear texels", "by the CPU", color.address, texels.size());
+    WriteWatch::ReportStore(StoreHistory::Path::ColorClear, "color clear texels", "by the CPU", color.address, texels.size());
     GuestMemory::Write(color.address, texels);
 }
 
@@ -527,7 +527,7 @@ void storeSingleTexels(const Context& context, const ColorTarget& color) {
             if (offset != first) std::memcpy(texels.data() + offset, texels.data() + first, color.elementBytes);
         }
     }
-    WriteWatch::ReportStore("color comp-to-single texels", "by the CPU", color.address, texels.size());
+    WriteWatch::ReportStore(StoreHistory::Path::ColorClear, "color comp-to-single texels", "by the CPU", color.address, texels.size());
     GuestMemory::Write(color.address, texels, surface.Alignment());
     MarkDccUncompressed(context, color.dccAddress, color.bytes, colorKeyCount(color, color.bytes));
 }
@@ -669,7 +669,7 @@ void storeCmaskClearTexels(const ColorTarget& color, const CmaskLayout& layout, 
     } else {
         for (std::uint32_t tile = 0; tile < layout.TilesX() * layout.TilesY(); ++tile) fill(tile);
     }
-    WriteWatch::ReportStore("CMASK clear texels", "by the CPU", color.address, texels.size());
+    WriteWatch::ReportStore(StoreHistory::Path::CmaskClear, "CMASK clear texels", "by the CPU", color.address, texels.size());
     GuestMemory::Write(color.address, texels, surface.Alignment());
 }
 
@@ -684,7 +684,7 @@ void recordCmaskClear(const Context& context, Recorder& recorder, const HostImpo
     recorder.Keep(resident);
     context.detiler->DispatchCmaskClear(commands, import.buffer, HostImportOffset(import, address), bytes, view, color.extent.width, color.extent.height, color.elementBytes, color.clearWords, color.dccAddress == 0);
     recorder.NotePendingWrite(address, bytes);
-    if (WriteWatch::Enabled()) WriteWatch::Report({"CMASK clear", "on the GPU", nullptr, 0, -1, address, address + bytes, recorder.OpenSerial()});
+    if (WriteWatch::Tracking()) WriteWatch::Report({"CMASK clear", "on the GPU", nullptr, 0, -1, address, address + bytes, recorder.OpenSerial(), StoreHistory::Path::CmaskClear});
     proveCmask(address, bytes, GuestMemory::MarkWritten(address, bytes));
 }
 
@@ -724,7 +724,7 @@ bool materializeCmaskClear(const Context& context, const ColorTarget& color, con
         if (resident != nullptr) resident->Refresh();
     }
     const std::vector<std::byte> expanded(bytes, std::byte{0xff});
-    WriteWatch::ReportStore("CMASK expansion", "by the CPU", color.cmaskAddress, bytes);
+    WriteWatch::ReportStore(StoreHistory::Path::CmaskExpansion, "CMASK expansion", "by the CPU", color.cmaskAddress, bytes);
     GuestMemory::Write(color.cmaskAddress, expanded, CmaskLayout::Alignment);
     proveCmask(color.cmaskAddress, bytes, GuestMemory::CollectWrites(color.cmaskAddress, bytes));
     return filled;
@@ -5301,7 +5301,7 @@ void recordPreparedDraw(const Context& context, const State& state, const Pm4::D
     {
         // The recorder sync SubmitAndWait makes is the draw's own wait, not a nested hook wait.
         const auto ownBefore = profile ? Recorder::ThreadWaitedMs() : 0.0;
-        if (WriteWatch::Enabled()) resources->WatchSynchronousUse();
+        if (WriteWatch::Tracking()) resources->WatchSynchronousUse();
         batch->SubmitAndWait();
         if (!stencilReferences.empty()) resources->CheckFaults();
         if (profile) ownWaitedMs += Recorder::ThreadWaitedMs() - ownBefore;
@@ -5334,10 +5334,10 @@ void recordPreparedDraw(const Context& context, const State& state, const Pm4::D
             continue;
         }
         if (binding.gpuTiling) {
-            WriteWatch::ReportStore("color target store-back", "tiled on the GPU, changed bytes stored by the CPU after a synchronous draw", binding.color.address, binding.tiled->Bytes().size());
+            WriteWatch::ReportStore(StoreHistory::Path::ColorStoreBack, "color target store-back", "tiled on the GPU, changed bytes stored by the CPU after a synchronous draw", binding.color.address, binding.tiled->Bytes().size());
             GuestMemory::WriteChanged(binding.color.address, binding.tiled->Bytes(), binding.original);
         } else if (binding.banded) {
-            WriteWatch::ReportStore("color target store-back", "a band, changed bytes stored by the CPU after a synchronous draw", binding.color.address + binding.bandOffset, binding.transfer->Bytes().size());
+            WriteWatch::ReportStore(StoreHistory::Path::ColorStoreBack, "color target store-back", "a band, changed bytes stored by the CPU after a synchronous draw", binding.color.address + binding.bandOffset, binding.transfer->Bytes().size());
             GuestMemory::WriteChanged(binding.color.address + binding.bandOffset, binding.transfer->Bytes(), binding.original);
         } else {
             WriteColorTarget(binding.color, binding.transfer->Bytes());

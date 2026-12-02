@@ -197,7 +197,7 @@ std::vector<std::byte> dmaSourceBytes(std::span<const std::uint32_t> packet) {
 }
 
 void watchStore(const char* packet, std::uint64_t destination, std::size_t bytes) {
-    Graphics::WriteWatch::ReportStore("packet executed on the CPU", packet, destination, bytes);
+    Graphics::WriteWatch::ReportStore(Graphics::StoreHistory::Path::PacketOnCpu, "packet executed on the CPU", packet, destination, bytes);
 }
 
 void copyMemory(std::uint64_t source, std::uint64_t destination, std::size_t bytes, bool immediate) {

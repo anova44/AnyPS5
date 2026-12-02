@@ -15,6 +15,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Eq/include/Event.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/StoreHistory.hpp"
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -173,6 +174,11 @@ void Driver::timed(double WorkerProfile::*bucket, TWork&& work) {
 }
 
 void Driver::execute(Submission& submission) {
+    struct HistorySubmission {
+        ~HistorySubmission() {
+            if (Graphics::StoreHistory::Enabled()) Graphics::StoreHistory::SetSubmission(0);
+        }
+    } historySubmission;
     auto* submissionTiming = includeTimingSubmission(submission, true);
     struct FlipHold {
         Driver& driver;
@@ -350,6 +356,7 @@ void Driver::execute(Submission& submission) {
             const auto value = DrawPipeline::Queue0().PendingLabel(awaited, awaitedBytes);
             if (value.has_value() && Pm4::WaitComparesValue(packet, *value)) {
                 ++waitOutcomes().fromRecorderSameQueue;
+                if (Graphics::StoreHistory::Enabled()) Graphics::StoreHistory::NoteWait(Graphics::StoreHistory::WaitKind::PipelineLabel, submission.queue, 0, awaited, awaitedBytes, opcode == 0x93 && packet.size() > 5 ? packet[4] | (static_cast<std::uint64_t>(packet[5]) << 32u) : packet[4], *value, 0, opcode == 0x93 ? Graphics::StoreHistory::Wide : 0);
                 gateOpened() = true;
                 noteLabelPass(packet, submission.queue);
                 recent.Record(cursor);
@@ -359,6 +366,7 @@ void Driver::execute(Submission& submission) {
             if (!DrawPipeline::Queue0().Overlaps(awaited, awaitedBytes) && Pm4::WaitSatisfiedUnchecked(packet) && !OwnStoreRejects(packet, awaited, awaitedBytes, submission.queue)) {
                 bumpWaitEpoch(awaited, awaitedBytes, storeOrderingSince(packet, awaited, awaitedBytes, submission.received, submission.queue));
                 ++waitOutcomes().atEntry;
+                if (Graphics::StoreHistory::Enabled()) Graphics::StoreHistory::NoteWait(Graphics::StoreHistory::WaitKind::Satisfied, submission.queue, 0xffffu, awaited, awaitedBytes, opcode == 0x93 && packet.size() > 5 ? packet[4] | (static_cast<std::uint64_t>(packet[5]) << 32u) : packet[4], Pm4::LoadLabel(awaited, awaitedBytes), 0, opcode == 0x93 ? Graphics::StoreHistory::Wide : 0);
                 gateOpened() = true;
                 noteLabelPass(packet, submission.queue);
                 recent.Record(cursor);
@@ -375,6 +383,7 @@ void Driver::execute(Submission& submission) {
 
         timing.Mark("device_lock");
         GuestMemory::SetCurrentPacket(header == FlipPacketHeader ? 0xffffu : opcode, submission.queue);
+        if (Graphics::StoreHistory::Enabled()) Graphics::StoreHistory::SetSubmission(submission.serial);
         CaptureTrace::Log("packet submission=%llu queue=%x offset=%zu header=%08x words=%zu", static_cast<unsigned long long>(submission.serial), submission.queue, cursor, header, packet.size());
         if (predicated) {
             landPendingWaits(submission.queue);
