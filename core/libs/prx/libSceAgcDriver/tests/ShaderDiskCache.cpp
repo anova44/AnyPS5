@@ -3074,6 +3074,7 @@ void verifyPlanReport() {
 }
 
 void verifyPlanMemory() {
+    require(sizeof(IrValue) <= 136u, "plan memory: a plan value takes " + std::to_string(sizeof(IrValue)) + " bytes, more than the 136 a packed value needs");
     std::vector<std::pair<std::string, std::vector<std::byte>>> payloads;
     payloads.emplace_back("hand-built plan", encodedPlan(handBuiltPlan()));
     for (auto& fixture : planFixtures()) payloads.emplace_back(fixture.name, encodedPlan(*GetResourcePlan(fixture.Request(false))));

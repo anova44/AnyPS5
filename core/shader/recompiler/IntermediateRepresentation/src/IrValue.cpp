@@ -5,7 +5,7 @@
 
 namespace ShaderRecompiler {
 
-IrValue::IrValue(IrOpcode opcode, IrType type, std::uint32_t id, std::pmr::memory_resource* useArena) : opcode(opcode), type(type), id(id), hasImmediate(false), parent(nullptr), operandUses(IrUseAllocator<IrUse>(useArena)) {
+IrValue::IrValue(IrOpcode opcode, IrType type, std::uint32_t id, std::pmr::memory_resource* useArena) : opcode(opcode), hasImmediate(false), type(type), id(id), operandUses(IrUseAllocator<IrUse>(useArena)), parent(nullptr) {
     arguments.reserve(IrOpcodeOperandCount(opcode));
 }
 

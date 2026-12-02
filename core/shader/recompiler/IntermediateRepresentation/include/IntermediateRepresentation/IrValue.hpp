@@ -208,6 +208,7 @@ public:
 
 private:
     IrOpcode opcode;
+    bool hasImmediate;
     IrType type;
     std::uint32_t id;
     std::uint64_t immediateBits = 0;
@@ -215,7 +216,6 @@ private:
     std::uint64_t flags = 0;
     std::vector<IrBlock*> phiBlocks;
     IrUseList operandUses;
-    bool hasImmediate;
     IrOperands arguments;
     IrBlock* parent;
 };
