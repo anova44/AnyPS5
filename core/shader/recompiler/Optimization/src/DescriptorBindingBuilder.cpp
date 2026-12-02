@@ -828,6 +828,7 @@ void DescriptorBindingBuilder::Populate(BindingAllocationResult& allocation, con
         case DescriptorRole::ImageTable:
         case DescriptorRole::ImageStorageTable:
             if (tables == nullptr) fail("DescriptorBindingBuilder::Populate image table elements were not resolved");
+            if (!tables->assembled) fail("DescriptorBindingBuilder::Populate a table binding met an image table resolution made without its map and elements");
             physical.guestDescriptor.reserve(tables->elements.size() * 8u);
             physical.imageShapes.reserve(physical.imageShapes.size() + tables->elements.size());
             physical.imageDepthCompare.reserve(physical.imageDepthCompare.size() + tables->elements.size());
@@ -856,6 +857,7 @@ void DescriptorBindingBuilder::Populate(BindingAllocationResult& allocation, con
             break;
         case DescriptorRole::SamplerTable:
             if (tables == nullptr) fail("DescriptorBindingBuilder::Populate sampler table elements were not resolved");
+            if (!tables->assembled) fail("DescriptorBindingBuilder::Populate a table binding met an image table resolution made without its map and elements");
             physical.guestDescriptor.reserve(tables->samplers.size() * 4u);
             physical.samplerDepthCompare.reserve(physical.samplerDepthCompare.size() + tables->samplers.size());
             for (const auto& element : tables->samplers) {
@@ -868,6 +870,7 @@ void DescriptorBindingBuilder::Populate(BindingAllocationResult& allocation, con
             break;
         case DescriptorRole::ImageTableMap:
             if (tables == nullptr || tables->map.empty()) fail("DescriptorBindingBuilder::Populate image table map was not resolved");
+            if (!tables->assembled) fail("DescriptorBindingBuilder::Populate a table binding met an image table resolution made without its map and elements");
             physical.guestDescriptor = tables->map;
             break;
         case DescriptorRole::FlattenedSrt:

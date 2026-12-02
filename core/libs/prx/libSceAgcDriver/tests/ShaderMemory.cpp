@@ -8725,6 +8725,383 @@ void verifyBindlessTableFacts() {
     require(ResourceMaterializer::BindlessFacts().mismatches == 0u, "bindless table facts: the verification counted mismatches");
 }
 
+void verifyUnboundTableResolution() {
+    using namespace ShaderRecompiler;
+    namespace Abi = ImageTableAbi;
+    using Reason = Abi::PoisonReason;
+    const bool skipping = std::getenv("APS5_NO_UNBOUND_TABLE_SKIP") == nullptr;
+    const bool verifying = std::getenv("APS5_VERIFY_TABLE_RESOLUTION") != nullptr;
+    const auto texture = [](std::uint32_t index, std::uint32_t format, std::uint32_t type = TableType2D) {
+        return DescriptorValue{TableT(reinterpret_cast<const void*>(std::uintptr_t{0x100000000ull + index * 256ull}), format, type), 8u, 0xffu};
+    };
+    const auto noise = [](std::uint32_t seed) {
+        DescriptorValue value;
+        for (std::uint32_t dword = 0; dword < value.dwords.size(); ++dword) value.dwords[dword] = (seed + 1u) * 0x9e3779b1u ^ dword * 0x01000193u;
+        value.dwordCount = 8u;
+        value.availableDwordMask = 0xffu;
+        return value;
+    };
+    const auto column = [](std::vector<DescriptorValue> words, std::vector<std::uint32_t> codes, std::uint64_t base) {
+        ImageTableColumnSnapshot out;
+        out.base = base;
+        out.keys = static_cast<std::uint32_t>(codes.size());
+        out.records = static_cast<std::uint32_t>(words.size());
+        out.size = static_cast<std::uint64_t>(codes.size()) * 32u;
+        out.codes = SharedValues<std::uint32_t>(std::move(codes));
+        out.words = SharedValues<DescriptorValue>(std::move(words));
+        return out;
+    };
+    const auto image = [](IrTextureNumericClass numeric, std::uint32_t table) {
+        ImageResource resource;
+        resource.resourceClass = ImageResourceClass::Sampled;
+        resource.numericClass = numeric;
+        resource.dimension = RdnaImageDimension::Dim2D;
+        resource.read = true;
+        resource.tableOperation = TableOperation::Supported;
+        resource.table = table;
+        return resource;
+    };
+    const auto imageRecords = [&](std::uint32_t count, std::uint32_t salt) {
+        std::vector<DescriptorValue> words;
+        for (std::uint32_t code = 0; code < count; ++code) {
+            const auto index = salt + code;
+            switch (code % 10u) {
+                case 0: words.push_back(texture(index, TableFormat32UInt)); break;
+                case 1: words.push_back(texture(index, TableFormat8888UNorm)); words.back().availableDwordMask = 0xf7u; break;
+                case 2: words.push_back(noise(index)); break;
+                case 3: words.push_back(DescriptorValue{{}, 8u, 0xffu}); break;
+                case 4: words.push_back(texture(index, TableFormat8888UNorm, 14u)); break;
+                case 5: words.push_back(words[code - 5u]); break;
+                case 6: words.push_back(texture(index, TableFormat16SInt)); break;
+                default: words.push_back(texture(index, TableFormat8888UNorm)); break;
+            }
+        }
+        return words;
+    };
+    const auto spreadCodes = [](std::uint32_t keys, std::uint32_t records) {
+        std::vector<std::uint32_t> codes(keys);
+        for (std::uint32_t key = 0; key < keys; ++key) {
+            if (key % 97u == 5u) codes[key] = Abi::PoisonCode(static_cast<std::uint32_t>(Reason::OutsideDomain));
+            else if (key % 89u == 3u) codes[key] = Abi::PoisonCode(static_cast<std::uint32_t>(Reason::Inactive));
+            else if (key % 83u == 1u) codes[key] = Abi::PoisonCode(static_cast<std::uint32_t>(Reason::HeapWritten));
+            else codes[key] = (key * 7u + key / 13u) % records;
+        }
+        return codes;
+    };
+
+    ShaderInfo mixedInfo;
+    mixedInfo.images = {image(IrTextureNumericClass::Float, 0u), image(IrTextureNumericClass::Uint, 0u), image(IrTextureNumericClass::Float, 1u), image(IrTextureNumericClass::Float, 1u), image(IrTextureNumericClass::Uint, 2u), image(IrTextureNumericClass::Float, 3u), image(IrTextureNumericClass::Float, 5u)};
+    mixedInfo.images[2].tableOperation = TableOperation::Unsupported;
+    mixedInfo.images[4].resourceClass = ImageResourceClass::Storage;
+    mixedInfo.images[4].written = true;
+    mixedInfo.images[4].packed = true;
+    for (const auto& resource : mixedInfo.images) mixedInfo.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(resource));
+    SamplerResource tableSampler;
+    tableSampler.table = 4u;
+    mixedInfo.samplers = {SamplerResource{}, tableSampler};
+    mixedInfo.sampledPairs = {{0u, 0u}, {1u, 0u}, {0u, 1u}, {5u, 1u}};
+    ResourceSnapshot mixed;
+    mixed.samplers = {DescriptorValue{{0x600u | (1u << 29u), 0x00fff000u, 0x06f03fa0u, 0u}, 4u, 0xfu}, DescriptorValue{}};
+    mixed.tables.shader = 0x7461626cu;
+    mixed.tables.ranges = {{0x100000000ull, 0x4000u}, {0x200000000ull, 0x1000u}};
+    mixed.tables.tables.push_back(column(imageRecords(1500u, 0u), spreadCodes(4096u, 1500u), 0x10000000u));
+    {
+        auto viewWords = mixed.tables.tables[0].words.Copy();
+        for (std::uint32_t code = 0; code < viewWords.size(); code += 3u) viewWords[code].dwords[3] ^= 0x7u;
+        mixed.tables.tables[0].resourceViews.push_back({1u, SharedValues<DescriptorValue>(std::move(viewWords)), {}});
+    }
+    mixed.tables.tables.push_back(column(imageRecords(200u, 5000u), spreadCodes(512u, 200u), 0x20000000u));
+    mixed.tables.tables[1].outside = true;
+    {
+        std::vector<std::uint32_t> codes(1024u);
+        std::vector<std::uint64_t> pointers(1024u);
+        for (std::uint32_t key = 0; key < codes.size(); ++key) {
+            const auto slot = key % 600u;
+            codes[key] = slot % 41u == 9u ? Abi::PoisonCode(static_cast<std::uint32_t>(Reason::DriverRejected)) : slot % 300u;
+            pointers[key] = key % 50u == 7u ? Abi::UncapturedPointer : 0x50000000ull + slot * 64ull;
+        }
+        std::vector<DescriptorValue> words;
+        for (std::uint32_t code = 0; code < 300u; ++code) words.push_back(code % 4u == 0u ? texture(9000u + code, TableFormat16SInt) : code % 4u == 1u ? texture(9000u + code, TableFormat32SInt) : code % 4u == 2u ? texture(9000u + code, TableFormat32UInt) : noise(9000u + code));
+        auto keyed = column(std::move(words), std::move(codes), 0x30000000u);
+        keyed.pointerKeyed = true;
+        keyed.pointers = SharedValues<std::uint64_t>(std::move(pointers));
+        mixed.tables.tables.push_back(std::move(keyed));
+    }
+    {
+        std::vector<std::uint32_t> codes(256u);
+        std::vector<std::uint64_t> pointers(256u);
+        for (std::uint32_t key = 0; key < codes.size(); ++key) {
+            const auto slot = key % 120u;
+            codes[key] = slot % 31u == 0u ? Abi::PoisonCode(static_cast<std::uint32_t>(Reason::OutsideSnapshot)) : slot % 3u;
+            pointers[key] = 0x60000000ull + slot * 8ull;
+        }
+        auto parent = column({}, std::move(codes), 0x40000000u);
+        parent.nested = true;
+        parent.pointers = SharedValues<std::uint64_t>(std::move(pointers));
+        mixed.tables.tables.push_back(std::move(parent));
+        for (std::uint32_t child = 0; child < 3u; ++child) {
+            mixed.tables.nested.push_back(column(imageRecords(20u, 7000u + child * 100u), spreadCodes(64u, 20u), 0x41000000u + child * 0x1000u));
+        }
+        mixed.tables.nested[2].fault = Abi::PoisonCode(static_cast<std::uint32_t>(Reason::NotBuffer));
+    }
+    {
+        std::vector<DescriptorValue> words;
+        for (std::uint32_t code = 0; code < 400u; ++code) {
+            DescriptorValue sampler{{code * 0x10u, 0x00fff000u, 0x06f03fa0u, code}, 4u, 0xfu};
+            if (code % 13u == 0u) sampler.dwords[0] |= 1u << 15u;
+            else if (code % 17u == 0u) sampler.dwords[0] |= 1u << 29u;
+            else if (code % 19u == 0u) sampler.dwords[0] |= 2u << 29u;
+            words.push_back(sampler);
+        }
+        std::vector<std::uint32_t> codes(2048u);
+        for (std::uint32_t key = 0; key < codes.size(); ++key) codes[key] = key % 101u == 0u ? Abi::PoisonCode(static_cast<std::uint32_t>(Reason::OutsideDomain)) : (key * 7u) % 400u;
+        mixed.tables.tables.push_back(column(std::move(words), std::move(codes), 0x70000000u));
+    }
+    mixed.tables.tables.push_back(column(imageRecords(64u, 8000u), spreadCodes(64u, 64u), 0x80000000u));
+    mixed.tables.tables[5].fault = Abi::PoisonCode(static_cast<std::uint32_t>(Reason::HeapWritten));
+
+    const auto samePoison = [](const ImageTablePoisonRecord& left, const ImageTablePoisonRecord& right) {
+        return left.words == right.words && left.dwordCount == right.dwordCount && left.resource == right.resource && left.reason == right.reason;
+    };
+    const auto same = [&](const ResolvedImageTables& assembled, const ResolvedImageTables& unassembled, const std::string& what) {
+        require(assembled.assembled && !unassembled.assembled, "unbound table resolution: the " + what + " resolutions do not say whether they were assembled");
+        const auto headerWords = static_cast<std::size_t>(Abi::HeaderWords) + static_cast<std::size_t>(Abi::TableWords) * assembled.map.at(Abi::HeaderTableCount);
+        require(unassembled.map.size() == headerWords, "unbound table resolution: the " + what + " resolution kept " + std::to_string(unassembled.map.size()) + " map words, expected the " + std::to_string(headerWords) + " header words");
+        require(assembled.map.size() > headerWords, "unbound table resolution: the " + what + " case has no map body to skip");
+        for (std::size_t word = 0; word < headerWords; ++word) require(unassembled.map[word] == assembled.map[word], "unbound table resolution: the " + what + " header word " + std::to_string(word) + " is " + std::to_string(unassembled.map[word]) + ", expected " + std::to_string(assembled.map[word]));
+        require(unassembled.poison.size() == assembled.poison.size(), "unbound table resolution: the " + what + " resolution has " + std::to_string(unassembled.poison.size()) + " poison records, expected " + std::to_string(assembled.poison.size()));
+        for (std::size_t record = 0; record < assembled.poison.size(); ++record) require(samePoison(unassembled.poison[record], assembled.poison[record]), "unbound table resolution: the " + what + " poison record " + std::to_string(record) + " differs");
+        require(unassembled.faults == assembled.faults, "unbound table resolution: the " + what + " resolution counts " + std::to_string(unassembled.faults) + " faults, expected " + std::to_string(assembled.faults));
+        require(unassembled.elements.empty() && unassembled.samplers.empty(), "unbound table resolution: the " + what + " resolution kept its binding elements");
+        require(unassembled.map.capacity() < assembled.map.size(), "unbound table resolution: the " + what + " resolution reserved " + std::to_string(unassembled.map.capacity()) + " map words for a map of " + std::to_string(assembled.map.size()));
+    };
+    const auto compare = [&](const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint64_t memoKey, const std::string& what) {
+        auto assembled = ResourceMaterializer::ResolveImageTables(info, snapshot, memoKey, true);
+        const auto before = ResourceMaterializer::TableReuse().unassembled;
+        const auto unassembled = ResourceMaterializer::ResolveImageTables(info, snapshot, memoKey, false);
+        require(ResourceMaterializer::TableReuse().unassembled == before + 1u, "unbound table resolution: the " + what + " resolution was not counted as unassembled");
+        same(assembled, unassembled, what);
+        return std::make_pair(std::move(assembled), unassembled);
+    };
+    const auto reasons = [](const ResolvedImageTables& resolved) {
+        std::set<Reason> out;
+        for (std::size_t record = Abi::FirstEntryPoison; record < resolved.poison.size(); ++record) out.insert(resolved.poison[record].reason);
+        return out;
+    };
+
+    constexpr std::uint64_t MemoKey = 0x756e626f756e6401ull;
+    const auto mixedPair = compare(mixedInfo, mixed, MemoKey, "mixed");
+    const auto& mixedAssembled = mixedPair.first;
+    const auto& mixedUnassembled = mixedPair.second;
+    static_cast<void>(compare(mixedInfo, mixed, 0u, "mixed unkeyed"));
+    {
+        auto before = allocationCount;
+        static_cast<void>(ResourceMaterializer::ResolveImageTables(mixedInfo, mixed, MemoKey, true));
+        const auto assembledAllocations = allocationCount - before;
+        before = allocationCount;
+        static_cast<void>(ResourceMaterializer::ResolveImageTables(mixedInfo, mixed, MemoKey, false));
+        const auto unassembledAllocations = allocationCount - before;
+        require(verifying || unassembledAllocations < assembledAllocations, "unbound table resolution: a warm unassembled resolution allocated " + std::to_string(unassembledAllocations) + " times against " + std::to_string(assembledAllocations) + " for an assembled one");
+    }
+    {
+        const auto first = ResourceMaterializer::TableReuse().decodes;
+        static_cast<void>(ResourceMaterializer::ResolveImageTables(mixedInfo, mixed, 0u, true));
+        const auto assembledDecodes = ResourceMaterializer::TableReuse().decodes - first;
+        const auto second = ResourceMaterializer::TableReuse().decodes;
+        static_cast<void>(ResourceMaterializer::ResolveImageTables(mixedInfo, mixed, 0u, false));
+        const auto unassembledDecodes = ResourceMaterializer::TableReuse().decodes - second;
+        require(assembledDecodes != 0u && unassembledDecodes == (verifying ? 2u : 1u) * assembledDecodes, "unbound table resolution: an unassembled resolution decoded " + std::to_string(unassembledDecodes) + " records against " + std::to_string(assembledDecodes) + " for an assembled one" + (verifying ? " while verifying" : ""));
+    }
+    const auto mixedReasons = reasons(mixedAssembled);
+    for (const auto reason : {Reason::OutsideSnapshot, Reason::Inactive, Reason::HeapWritten, Reason::DriverRejected, Reason::NotBuffer, Reason::Reduction, Reason::Budget, Reason::Unnormalized, Reason::UnsupportedOperation, Reason::Unmapped}) {
+        require(mixedReasons.contains(reason), "unbound table resolution: the mixed case gives no " + std::string(Abi::PoisonReasonName(reason)) + " poison");
+    }
+    require(mixedReasons.size() >= 12u, "unbound table resolution: the mixed case gives only " + std::to_string(mixedReasons.size()) + " poison reasons");
+    require(mixedAssembled.faults > mixedAssembled.poison.size() - Abi::FirstEntryPoison, "unbound table resolution: the outside column was not counted as a fault");
+    require(mixedAssembled.samplers.size() + Abi::SamplerEntryElements > Abi::SamplerElementBudget, "unbound table resolution: the sampler column did not fill the sampler budget");
+    {
+        const auto zero = std::ranges::find_if(mixedAssembled.poison, [](const ImageTablePoisonRecord& record) { return record.reason == Reason::Budget && record.dwordCount == 4u && record.words == std::array<std::uint32_t, 8>{}; });
+        require(zero != mixedAssembled.poison.end(), "unbound table resolution: the zero sampler of the outside code was not refused over budget");
+    }
+
+    {
+        constexpr std::uint32_t Keys = Abi::MaxKeys;
+        constexpr std::uint32_t Distinct = 40000u;
+        ShaderInfo info;
+        info.images = {image(IrTextureNumericClass::Float, 0u), image(IrTextureNumericClass::Float, 1u)};
+        for (const auto& resource : info.images) info.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(resource));
+        std::vector<DescriptorValue> first;
+        std::vector<DescriptorValue> second;
+        for (std::uint32_t code = 0; code < Distinct; ++code) {
+            first.push_back(texture(code, TableFormat8888UNorm));
+            second.push_back(code < 10000u ? first[code] : texture(100000u + code, TableFormat8888UNorm));
+        }
+        std::vector<std::uint32_t> codes(Keys);
+        for (std::uint32_t key = 0; key < Keys; ++key) codes[key] = key % Distinct;
+        ResourceSnapshot snapshot;
+        snapshot.tables.tables = {column(first, codes, 0x10000000u), column(second, codes, 0x20000000u)};
+        const auto budget = compare(info, snapshot, MemoKey + 1u, "element budget");
+        const auto& assembled = budget.first;
+        const auto overBudget = std::ranges::count_if(assembled.poison, [](const ImageTablePoisonRecord& record) { return record.reason == Reason::Budget; });
+        require(assembled.elements.size() == Abi::ImageElementBudget && overBudget == 70000 - static_cast<std::int64_t>(Abi::ImageElementBudget), "unbound table resolution: the element budget case kept " + std::to_string(assembled.elements.size()) + " elements and refused " + std::to_string(overBudget) + " records");
+        require(assembled.map.at(Abi::HeaderElementCount) == Abi::ImageElementBudget, "unbound table resolution: the element budget header does not count the full budget");
+    }
+
+    {
+        const auto boundary = [&](std::uint32_t keys) {
+            ShaderInfo info;
+            info.images = {image(IrTextureNumericClass::Float, 0u)};
+            info.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(info.images[0]));
+            std::vector<std::uint32_t> codes(keys, Abi::PoisonCode(static_cast<std::uint32_t>(Reason::OutsideDomain)));
+            codes[0] = 0u;
+            ResourceSnapshot snapshot;
+            snapshot.tables.tables.push_back(column({texture(1u, TableFormat8888UNorm)}, std::move(codes), 0x10000000u));
+            return std::make_pair(info, snapshot);
+        };
+        constexpr std::uint32_t Fitting = Abi::MaxMapWords - Abi::HeaderWords - Abi::TableWords - Abi::ImageRecordWords - 1u;
+        {
+            const auto fitting = boundary(Fitting);
+            const auto full = compare(fitting.first, fitting.second, 0u, "full map");
+            require(full.first.map.size() == Abi::MaxMapWords, "unbound table resolution: the full map case does not fill the map budget");
+        }
+        {
+            const auto over = boundary(Fitting + 1u);
+            expectFailure([&] { static_cast<void>(ResourceMaterializer::ResolveImageTables(over.first, over.second, 0u, true)); }, "image table map exceeds its word budget", "unbound table resolution: an assembled map one word over budget was accepted");
+            expectFailure([&] { static_cast<void>(ResourceMaterializer::ResolveImageTables(over.first, over.second, 0u, false)); }, "image table map exceeds its word budget", "unbound table resolution: an unassembled map one word over budget was accepted");
+        }
+    }
+
+    {
+        const auto bothFail = [&](const ShaderInfo& info, const ResourceSnapshot& snapshot, const char* expected, const std::string& what) {
+            for (const bool assemble : {true, false}) {
+                expectFailure([&] { static_cast<void>(ResourceMaterializer::ResolveImageTables(info, snapshot, MemoKey, assemble)); }, expected, ("unbound table resolution: the " + what + (assemble ? " assembled" : " unassembled") + " resolution was accepted").c_str());
+            }
+        };
+        auto truncated = mixed;
+        truncated.tables.tables[0].keys += 1u;
+        bothFail(mixedInfo, truncated, "truncated map", "truncated");
+        auto unpointed = mixed;
+        unpointed.tables.tables[2].pointers = SharedValues<std::uint64_t>(std::vector<std::uint64_t>(10u, 0x50000000ull));
+        bothFail(mixedInfo, unpointed, "no pointer for each record", "unpointed");
+        auto recursive = mixed;
+        recursive.tables.nested[1].nested = true;
+        bothFail(mixedInfo, recursive, "unsupported recursive children", "recursive");
+        auto conflicting = mixed;
+        {
+            auto pointers = conflicting.tables.tables[2].pointers.Copy();
+            pointers[1] = pointers[2];
+            conflicting.tables.tables[2].pointers = SharedValues<std::uint64_t>(std::move(pointers));
+        }
+        bothFail(mixedInfo, conflicting, "conflicting values", "conflicting pointer");
+        ShaderInfo many;
+        many.images = {image(IrTextureNumericClass::Float, 0u)};
+        many.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(many.images[0]));
+        ResourceSnapshot manySnapshot;
+        {
+            std::vector<std::uint64_t> pointers(Abi::MaxParentKeys + 1u);
+            for (std::size_t key = 0; key < pointers.size(); ++key) pointers[key] = 0x90000000ull + key * 8ull;
+            auto keyed = column({texture(2u, TableFormat8888UNorm)}, std::vector<std::uint32_t>(pointers.size(), Abi::PoisonCode(static_cast<std::uint32_t>(Reason::OutsideDomain))), 0x90000000u);
+            keyed.pointerKeyed = true;
+            keyed.pointers = SharedValues<std::uint64_t>(std::move(pointers));
+            manySnapshot.tables.tables.push_back(std::move(keyed));
+        }
+        bothFail(many, manySnapshot, "too many pointers", "too many pointers");
+    }
+
+    {
+        constexpr std::uint64_t FirstKey = MemoKey + 2u;
+        constexpr std::uint64_t SecondKey = MemoKey + 3u;
+        const auto unboundFirst = ResourceMaterializer::ResolveImageTablesShared(mixedInfo, mixed, FirstKey, nullptr, false);
+        const auto boundAfter = ResourceMaterializer::ResolveImageTablesShared(mixedInfo, mixed, FirstKey, nullptr, true);
+        const auto boundFirst = ResourceMaterializer::ResolveImageTablesShared(mixedInfo, mixed, SecondKey, nullptr, true);
+        const auto unboundAfter = ResourceMaterializer::ResolveImageTablesShared(mixedInfo, mixed, SecondKey, nullptr, false);
+        require(!unboundFirst->assembled && !unboundAfter->assembled && boundAfter->assembled && boundFirst->assembled, "unbound table resolution: the resolution memo returned a resolution of the other kind");
+        require(boundAfter->map == mixedAssembled.map && boundFirst->map == mixedAssembled.map && boundAfter->elements.size() == mixedAssembled.elements.size() && boundAfter->samplers.size() == mixedAssembled.samplers.size(), "unbound table resolution: a bound resolution after an unbound one lost its map or elements");
+        same(*boundFirst, *unboundAfter, "memoized");
+        const auto shared = ResourceMaterializer::TableReuse().resolutionsShared;
+        bool hit = false;
+        require(ResourceMaterializer::ResolveImageTablesShared(mixedInfo, mixed, FirstKey, &hit, false) == unboundFirst && hit, "unbound table resolution: an unbound resolution was not reused");
+        hit = false;
+        require(ResourceMaterializer::ResolveImageTablesShared(mixedInfo, mixed, SecondKey, &hit, true) == boundFirst && hit, "unbound table resolution: a bound resolution was not reused");
+        require(ResourceMaterializer::TableReuse().resolutionsShared == shared + 2u, "unbound table resolution: the reused resolutions were not counted");
+    }
+
+    {
+        std::atomic<std::uint32_t> wrong{0};
+        std::vector<std::thread> threads;
+        for (std::uint32_t thread = 0; thread < 4u; ++thread) {
+            threads.emplace_back([&] {
+                for (std::uint32_t call = 0; call < 25u; ++call) {
+                    try {
+                        same(mixedAssembled, ResourceMaterializer::ResolveImageTables(mixedInfo, mixed, MemoKey, false), "threaded");
+                    } catch (...) {
+                        wrong.fetch_add(1u);
+                    }
+                }
+            });
+        }
+        for (auto& thread : threads) thread.join();
+        require(wrong.load() == 0u, "unbound table resolution: " + std::to_string(wrong.load()) + " of 100 unassembled resolutions on four threads differ");
+    }
+
+    {
+        DescriptorBindingBuilder builder;
+        const ResourceSnapshot empty;
+        for (const auto kind : {DescriptorBindingKind::ImageTable, DescriptorBindingKind::ImageStorageTable, DescriptorBindingKind::SamplerTable, DescriptorBindingKind::ImageTableMap}) {
+            CompiledBindingLayout compiled;
+            compiled.layout.descriptors = {{kind, {}}};
+            const auto plan = builder.Prepare(compiled.layout, ShaderInfo{}, IrShaderStage::Compute, empty);
+            BindingAllocationResult accepted;
+            builder.Populate(accepted, compiled, plan, 0u, empty, {}, &mixedAssembled);
+            require(accepted.bindings.size() == 1u, "unbound table resolution: a table binding was not populated from an assembled resolution");
+            expectFailure([&] {
+                BindingAllocationResult refused;
+                builder.Populate(refused, compiled, plan, 0u, empty, {}, &mixedUnassembled);
+            }, "made without its map and elements", "unbound table resolution: a table binding accepted an unassembled resolution");
+        }
+    }
+
+    {
+        static TableTexture textures[2];
+        alignas(4096) static TableGuest guest;
+        constexpr std::uint32_t Entries = 64u;
+        for (std::uint32_t entry = 0; entry < Entries; ++entry) {
+            switch (entry % 4u) {
+                case 0: guest.heap[entry] = TableT(textures[0].bytes.data(), TableFormat8888UNorm, TableType2D, 1u + entry); break;
+                case 1: guest.heap[entry] = TableT(textures[1].bytes.data(), TableFormat32UInt, TableType2D, 1u + entry); break;
+                case 2: guest.heap[entry] = {}; break;
+                default: guest.heap[entry] = TableT(textures[1].bytes.data(), 0x1f0u + entry % 8u, TableType2D, 1u + entry); break;
+            }
+        }
+        FillTableSrt(guest, guest.heap.data(), 32u, Entries);
+        const auto userData = TableUserData(guest);
+        const auto check = [&](bool bindless) {
+            auto request = TableRequest(TableWholeCode, userData);
+            request.target.bindlessImages = bindless;
+            const auto before = ResourceMaterializer::TableReuse();
+            const auto compiled = CompileTable(request);
+            const auto after = ResourceMaterializer::TableReuse();
+            const std::string what = bindless ? "bindless" : "bound";
+            require(compiled.result && compiled.result->bindlessHeap == bindless && (TableBinding(*compiled.result, DescriptorRole::ImageTable) == nullptr) == bindless, "unbound table resolution: the " + what + " compile did not select the expected bindings");
+            const auto unassembled = after.unassembled - before.unassembled;
+            require(bindless && skipping ? unassembled != 0u : unassembled == 0u, "unbound table resolution: the " + what + " compile made " + std::to_string(unassembled) + " unassembled resolutions");
+            const auto& snapshot = compiled.capture->snapshot;
+            const auto expected = ResourceMaterializer::ResolveImageTables(compiled.capture->plan->info, snapshot, 0u, true);
+            const auto& result = *compiled.result;
+            require(!expected.map.empty() && result.imageTablePoison.size() == expected.poison.size() && result.imageTablePoison.size() > Abi::FirstEntryPoison, "unbound table resolution: the " + what + " result holds " + std::to_string(result.imageTablePoison.size()) + " poison records, expected " + std::to_string(expected.poison.size()));
+            for (std::size_t record = 0; record < expected.poison.size(); ++record) {
+                const auto& poison = result.imageTablePoison[record];
+                const auto& want = expected.poison[record];
+                require(poison.words == want.words && poison.dwordCount == want.dwordCount && poison.resource == want.resource && poison.reason == static_cast<std::uint32_t>(want.reason), "unbound table resolution: the " + what + " result's poison record " + std::to_string(record) + " differs from the assembled resolution");
+            }
+            require(result.imageTableFaults == expected.faults && result.imageTableRanges == snapshot.tables.ranges && !result.imageTableRanges.empty() && result.imageTableShader == snapshot.tables.shader && result.imageTableReadRanges.size() == snapshot.tables.tables.size(), "unbound table resolution: the " + what + " result's table faults or ranges differ from the assembled resolution");
+        };
+        check(true);
+        check(false);
+    }
+    require(ResourceMaterializer::TableReuse().unassembledMismatches == 0u, "unbound table resolution: the verification counted mismatches");
+}
+
 void verifyDescriptorPhis() {
     using namespace ShaderRecompiler;
     {
@@ -15756,6 +16133,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--bindless-facts") {
             verifyBindlessTableFacts();
             std::cout << "Bindless table registrations built from cached column facts equal the key walk for every layout, and the cache reuses, aliases and rebuilds facts as the blocks say\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--unbound-table-resolution") {
+            verifyUnboundTableResolution();
+            std::cout << "Image table resolutions made without their map and elements keep the header, poison records, faults and failures of the assembled resolution, and table bindings refuse them\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--registered-view-churn") {

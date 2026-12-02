@@ -579,6 +579,11 @@ bool FailureMemo() {
     return memo;
 }
 
+bool UnboundTableSkip() {
+    static const bool enabled = std::getenv("APS5_NO_UNBOUND_TABLE_SKIP") == nullptr;
+    return enabled;
+}
+
 bool diskPlans() {
     static const bool enabled = [] {
         const char* dumpIr = std::getenv("APS5_DUMP_IR");
@@ -2062,11 +2067,12 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
         result.spirv = artifact.spirv;
     }
     if (times != nullptr) times->plan = lapNanoseconds(mark);
-    const auto resolved = ResourceMaterializer::ResolveImageTablesShared(variant.info.info, snapshot, artifact.variantId, times != nullptr ? &times->shared : nullptr);
+    const bool tableBound = std::ranges::any_of(bindingPlan->bindings, [](const PreparedDescriptorBinding& binding) { return binding.descriptor.role == DescriptorRole::ImageTable || binding.descriptor.role == DescriptorRole::ImageStorageTable || binding.descriptor.role == DescriptorRole::SamplerTable || binding.descriptor.role == DescriptorRole::ImageTableMap; });
+    const auto resolved = ResourceMaterializer::ResolveImageTablesShared(variant.info.info, snapshot, artifact.variantId, times != nullptr ? &times->shared : nullptr, tableBound || !UnboundTableSkip());
     if (times != nullptr) {
         times->tables = lapNanoseconds(mark);
         times->resolved = !snapshot.tables.tables.empty();
-        times->tableBound = std::ranges::any_of(bindingPlan->bindings, [](const PreparedDescriptorBinding& binding) { return binding.descriptor.role == DescriptorRole::ImageTable || binding.descriptor.role == DescriptorRole::ImageStorageTable || binding.descriptor.role == DescriptorRole::SamplerTable || binding.descriptor.role == DescriptorRole::ImageTableMap; });
+        times->tableBound = tableBound;
     }
     const auto& tables = *resolved;
     BindingAllocationResult bindings;
@@ -2738,14 +2744,17 @@ void reportResultMemo() {
     const auto decodes = reuse.decodes - reportedDecodes.exchange(reuse.decodes, std::memory_order_relaxed);
     const auto decodesShared = reuse.decodesShared - reportedDecodesShared.exchange(reuse.decodesShared, std::memory_order_relaxed);
     const auto columnHits = reuse.columnHits - reportedColumnHits.exchange(reuse.columnHits, std::memory_order_relaxed);
+    static std::atomic<std::uint64_t> reportedUnassembled{0}, reportedUnassembledMismatches{0};
+    const auto unassembled = reuse.unassembled - reportedUnassembled.exchange(reuse.unassembled, std::memory_order_relaxed);
+    const auto unassembledMismatches = reuse.unassembledMismatches - reportedUnassembledMismatches.exchange(reuse.unassembledMismatches, std::memory_order_relaxed);
     const auto facts = ResourceMaterializer::BindlessFacts();
     static std::atomic<std::uint64_t> reportedIdentityHits{0}, reportedContentHits{0}, reportedBuilt{0}, reportedFactMismatches{0};
     const auto identityHits = facts.identityHits - reportedIdentityHits.exchange(facts.identityHits, std::memory_order_relaxed);
     const auto contentHits = facts.contentHits - reportedContentHits.exchange(facts.contentHits, std::memory_order_relaxed);
     const auto built = facts.built - reportedBuilt.exchange(facts.built, std::memory_order_relaxed);
     const auto factMismatches = facts.mismatches - reportedFactMismatches.exchange(facts.mismatches, std::memory_order_relaxed);
-    char tableText[512];
-    std::snprintf(tableText, sizeof(tableText), "; table misses %llu unbound, %llu bound, %.1f poison records and %.1f KiB of result per table miss; table decodes %llu, %llu shared, %llu column hits; bindless facts %llu identity hits, %llu content hits, %llu built, %llu mismatches", static_cast<unsigned long long>(unboundTableMisses), static_cast<unsigned long long>(boundTableMisses), perTableMiss(static_cast<double>(tablePoisonRecords)), perTableMiss(static_cast<double>(tableResultBytes) / 1024.0), static_cast<unsigned long long>(decodes), static_cast<unsigned long long>(decodesShared), static_cast<unsigned long long>(columnHits), static_cast<unsigned long long>(identityHits), static_cast<unsigned long long>(contentHits), static_cast<unsigned long long>(built), static_cast<unsigned long long>(factMismatches));
+    char tableText[768];
+    std::snprintf(tableText, sizeof(tableText), "; table misses %llu unbound, %llu bound, %.1f poison records and %.1f KiB of result per table miss; table decodes %llu, %llu shared, %llu column hits; bindless facts %llu identity hits, %llu content hits, %llu built, %llu mismatches; unassembled table resolutions %llu, %llu mismatches", static_cast<unsigned long long>(unboundTableMisses), static_cast<unsigned long long>(boundTableMisses), perTableMiss(static_cast<double>(tablePoisonRecords)), perTableMiss(static_cast<double>(tableResultBytes) / 1024.0), static_cast<unsigned long long>(decodes), static_cast<unsigned long long>(decodesShared), static_cast<unsigned long long>(columnHits), static_cast<unsigned long long>(identityHits), static_cast<unsigned long long>(contentHits), static_cast<unsigned long long>(built), static_cast<unsigned long long>(factMismatches), static_cast<unsigned long long>(unassembled), static_cast<unsigned long long>(unassembledMismatches));
     const auto split = plan + tables + builder + bindless;
     const auto other = populate > split ? populate - split : 0u;
     const auto total = static_cast<double>(hits + patched + misses);

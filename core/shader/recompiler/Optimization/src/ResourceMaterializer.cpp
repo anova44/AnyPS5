@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <map>
 #include <memory>
@@ -30,6 +31,7 @@
 #include <unordered_set>
 #include <stdexcept>
 #include <string>
+#include <typeinfo>
 #include <utility>
 #include <vector>
 
@@ -517,6 +519,8 @@ struct TableReuseTotals {
     std::atomic<std::uint64_t> decodes{0};
     std::atomic<std::uint64_t> decodesShared{0};
     std::atomic<std::uint64_t> columnHits{0};
+    std::atomic<std::uint64_t> unassembled{0};
+    std::atomic<std::uint64_t> unassembledMismatches{0};
 };
 
 TableReuseTotals& tableReuseTotals() {
@@ -801,6 +805,45 @@ struct SamplerIndexTag {};
 struct PoisonIndexTag {};
 struct TableRecordsTag {};
 struct NestedRecordsTag {};
+struct ElementScratchTag {};
+struct SamplerScratchTag {};
+
+constexpr std::size_t KeptElementBytes = std::size_t{ImageTableAbi::ImageElementBudget} * sizeof(ImageTableElement);
+
+template <typename TValue, typename TTag>
+class ScratchValues {
+public:
+    ScratchValues() : scratch(acquire(own)) {
+        scratch.leased = true;
+        scratch.values.clear();
+    }
+
+    ScratchValues(const ScratchValues&) = delete;
+    ScratchValues& operator=(const ScratchValues&) = delete;
+
+    ~ScratchValues() {
+        if (scratch.values.capacity() * sizeof(TValue) > KeptElementBytes) std::vector<TValue>().swap(scratch.values);
+        scratch.leased = false;
+    }
+
+    std::vector<TValue>& Values() {
+        return scratch.values;
+    }
+
+private:
+    struct Storage {
+        std::vector<TValue> values;
+        bool leased = false;
+    };
+
+    static Storage& acquire(Storage& fallback) {
+        auto& shared = HostThreadLocal<Storage, TTag>();
+        return shared.leased ? fallback : shared;
+    }
+
+    Storage own;
+    Storage& scratch;
+};
 
 class TableSnapshotter {
 public:
@@ -2200,6 +2243,7 @@ struct ResolutionMemoEntry {
     ElementFlags reducing;
     std::shared_ptr<const ResolvedImageTables> resolved;
     std::size_t footprint = 0;
+    bool assembled = true;
 };
 
 struct ResolutionMemo {
@@ -2235,9 +2279,7 @@ std::size_t resolutionFootprint(const ResolvedImageTables& resolved, const std::
     return footprint;
 }
 
-}
-
-ResolvedImageTables ResourceMaterializer::ResolveImageTables(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint64_t memoKey) {
+ResolvedImageTables resolveImageTables(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint64_t memoKey, bool assemble) {
     namespace Abi = ImageTableAbi;
     ResolvedImageTables out;
     std::uint32_t count = 0;
@@ -2269,12 +2311,36 @@ ResolvedImageTables ResourceMaterializer::ResolveImageTables(const ShaderInfo& i
         const auto distinct = std::min<std::size_t>(keys, column.words.size()) + 1u;
         mapWords += keys + static_cast<std::size_t>(Abi::SamplerRecordWords) * distinct + distinct;
     }
-    out.map.reserve(std::min<std::size_t>(mapWords + distinctImages, Abi::MaxMapWords));
-    out.elements.reserve(std::min<std::size_t>(distinctImages, Abi::ImageElementBudget));
+    std::optional<ScratchValues<ImageTableElement, ElementScratchTag>> elementScratch;
+    std::optional<ScratchValues<ImageTableSamplerElement, SamplerScratchTag>> samplerScratch;
+    if (!assemble) {
+        elementScratch.emplace();
+        samplerScratch.emplace();
+    }
+    auto& elements = assemble ? out.elements : elementScratch->Values();
+    auto& samplers = assemble ? out.samplers : samplerScratch->Values();
+    if (assemble) {
+        out.map.reserve(std::min<std::size_t>(mapWords + distinctImages, Abi::MaxMapWords));
+        out.elements.reserve(std::min<std::size_t>(distinctImages, Abi::ImageElementBudget));
+    }
+    out.assembled = assemble;
     out.poison.reserve(4u);
     out.map.assign(Abi::HeaderWords + Abi::TableWords * count, 0u);
+    std::size_t mapEnd = out.map.size();
     const auto growMap = [&](std::size_t words) {
-        if (out.map.size() > Abi::MaxMapWords || words > Abi::MaxMapWords - out.map.size()) throw std::runtime_error("image table map exceeds its word budget");
+        if (mapEnd > Abi::MaxMapWords || words > Abi::MaxMapWords - mapEnd) throw std::runtime_error("image table map exceeds its word budget");
+    };
+    const auto appendMap = [&](std::span<const std::uint32_t> words) {
+        const auto offset = static_cast<std::uint32_t>(mapEnd);
+        growMap(words.size());
+        if (assemble) out.map.insert(out.map.end(), words.begin(), words.end());
+        mapEnd += words.size();
+        return offset;
+    };
+    const auto extendMap = [&](std::size_t words) {
+        growMap(words);
+        if (assemble) out.map.resize(out.map.size() + words, 0u);
+        mapEnd += words;
     };
     out.map[Abi::HeaderVersion] = Abi::Version;
     out.poison.push_back({{}, 0u, NoTable, PoisonReason::OutsideSnapshot});
@@ -2323,10 +2389,7 @@ ResolvedImageTables ResourceMaterializer::ResolveImageTables(const ShaderInfo& i
         std::array<std::uint32_t, Abi::ImageRecordWords> record{0u, words.dwords[3], 0u};
         if ((words.availableDwordMask & (1u << 3u)) == 0u) {
             record[Abi::ImageRecordFlags] = poison(resource, PoisonReason::OutsideSnapshot, &words);
-            const auto offset = static_cast<std::uint32_t>(out.map.size());
-            growMap(record.size());
-            out.map.insert(out.map.end(), record.begin(), record.end());
-            return offset;
+            return appendMap(record);
         }
         auto decoded = known != nullptr && words.dwordCount == 8u ? known->load(std::memory_order_relaxed) : Undecoded;
         if (decoded != Undecoded) {
@@ -2362,27 +2425,24 @@ ResolvedImageTables ResourceMaterializer::ResolveImageTables(const ShaderInfo& i
                 const auto kind = DescriptorBindingForImage(mode);
                 const auto hash = hashWords(element, (static_cast<std::uint64_t>(image.atomic64) << 25u) ^ (static_cast<std::uint64_t>(image.atomic) << 24u) ^ (static_cast<std::uint64_t>(mode.dimension) << 16u) ^ (static_cast<std::uint64_t>(mode.depthCompare) << 8u) ^ static_cast<std::uint64_t>(kind));
                 auto index = elementIndex.Find(hash, [&](std::uint32_t known) {
-                    const auto& entry = out.elements[known];
+                    const auto& entry = elements[known];
                     return entry.words == element && entry.dimension == mode.dimension && entry.depthCompare == mode.depthCompare && entry.kind == kind && entry.atomic == image.atomic && entry.atomic64 == image.atomic64;
                 });
-                if (!index.has_value() && out.elements.size() >= Abi::ImageElementBudget) {
+                if (!index.has_value() && elements.size() >= Abi::ImageElementBudget) {
                     record[Abi::ImageRecordFlags] = poison(resource, PoisonReason::Budget, &words);
                 } else {
                     if (!index.has_value()) {
-                        index = static_cast<std::uint32_t>(out.elements.size());
-                        out.elements.push_back({element, mode.dimension, mode.depthCompare, kind, 0u, image.atomic, image.atomic64});
+                        index = static_cast<std::uint32_t>(elements.size());
+                        elements.push_back({element, mode.dimension, mode.depthCompare, kind, 0u, image.atomic, image.atomic64});
                         elementIndex.Insert(hash, *index);
                     }
-                    out.elements[*index].samplers |= directSamplers[resource];
+                    elements[*index].samplers |= directSamplers[resource];
                     record[Abi::ImageRecordFlags] = decoded << Abi::ModeShift;
                     record[Abi::ImageRecordElement] = *index;
                 }
             }
         }
-        const auto offset = static_cast<std::uint32_t>(out.map.size());
-        growMap(record.size());
-        out.map.insert(out.map.end(), record.begin(), record.end());
-        return offset;
+        return appendMap(record);
     };
     const auto samplerRecord = [&](std::uint32_t resource, const DescriptorValue& words) {
         std::array<std::uint32_t, Abi::SamplerRecordWords> record{0u, 0u};
@@ -2393,13 +2453,13 @@ ResolvedImageTables ResourceMaterializer::ResolveImageTables(const ShaderInfo& i
         } else {
             const auto hash = hashWords(std::span(words.dwords.data(), 4u), 0);
             auto index = samplerIndex.Find(hash, [&](std::uint32_t known) {
-                return std::equal(words.dwords.begin(), words.dwords.begin() + 4u, out.samplers[known].words.begin());
+                return std::equal(words.dwords.begin(), words.dwords.begin() + 4u, samplers[known].words.begin());
             });
-            if (!index.has_value() && out.samplers.size() + Abi::SamplerEntryElements > Abi::SamplerElementBudget) {
+            if (!index.has_value() && samplers.size() + Abi::SamplerEntryElements > Abi::SamplerElementBudget) {
                 record[Abi::SamplerRecordFlags] = poison(resource, PoisonReason::Budget, &words);
             } else {
                 if (!index.has_value()) {
-                    index = static_cast<std::uint32_t>(out.samplers.size());
+                    index = static_cast<std::uint32_t>(samplers.size());
                     for (std::uint32_t variant = 0; variant < 2u; variant++) {
                         const bool compare = variant == 1u;
                         for (std::uint32_t point = 0; point < 2u; point++) {
@@ -2407,7 +2467,7 @@ ResolvedImageTables ResourceMaterializer::ResolveImageTables(const ShaderInfo& i
                             std::copy_n(words.dwords.begin(), 4u, element.words.begin());
                             element.compare = compare;
                             element.point = point != 0u;
-                            out.samplers.push_back(element);
+                            samplers.push_back(element);
                         }
                     }
                     samplerIndex.Insert(hash, *index);
@@ -2415,10 +2475,7 @@ ResolvedImageTables ResourceMaterializer::ResolveImageTables(const ShaderInfo& i
                 record[Abi::SamplerRecordElement] = *index;
             }
         }
-        const auto offset = static_cast<std::uint32_t>(out.map.size());
-        growMap(record.size());
-        out.map.insert(out.map.end(), record.begin(), record.end());
-        return offset;
+        return appendMap(record);
     };
     std::vector<bool> outside(count, false);
     std::size_t recordCodes = 0;
@@ -2426,30 +2483,30 @@ ResolvedImageTables ResourceMaterializer::ResolveImageTables(const ShaderInfo& i
     for (const auto& column : tables.nested) recordCodes = std::max(recordCodes, column.words.size());
     DenseScratchMap records(threadScratch<DenseSlot, TableRecordsTag>(), recordCodes);
     DenseScratchMap nestedRecords(threadScratch<DenseSlot, NestedRecordsTag>(), tables.nested.size());
-    const auto fill = [&](auto&& self, std::uint32_t resource, std::uint32_t table, bool sampler, const ImageTableColumnSnapshot& column, std::uint32_t header) -> void {
-        out.map[header + Abi::TableKeyCount] = column.keys;
-        out.map[header + Abi::TableSizeLow] = static_cast<std::uint32_t>(column.size);
-        out.map[header + Abi::TableSizeHigh] = static_cast<std::uint32_t>(column.size >> 32u);
-        out.map[header + Abi::TableBaseLow] = static_cast<std::uint32_t>(column.base);
-        out.map[header + Abi::TableBaseHigh] = static_cast<std::uint32_t>(column.base >> 32u);
+    const auto fill = [&](auto&& self, std::uint32_t resource, std::uint32_t table, bool sampler, const ImageTableColumnSnapshot& column, std::uint32_t header, std::uint32_t* detached) -> void {
+        const auto head = [&](std::uint32_t field) -> std::uint32_t& { return detached != nullptr ? detached[field] : out.map[header + field]; };
+        head(Abi::TableKeyCount) = column.keys;
+        head(Abi::TableSizeLow) = static_cast<std::uint32_t>(column.size);
+        head(Abi::TableSizeHigh) = static_cast<std::uint32_t>(column.size >> 32u);
+        head(Abi::TableBaseLow) = static_cast<std::uint32_t>(column.base);
+        head(Abi::TableBaseHigh) = static_cast<std::uint32_t>(column.base >> 32u);
         if (column.codes.size() != column.keys) throw std::runtime_error("image table snapshot has a truncated map");
         if (column.fault != 0u) {
-            out.map[header + Abi::TableFault] = poison(resource, static_cast<PoisonReason>(column.fault & ~Abi::PoisonFlag), nullptr);
+            head(Abi::TableFault) = poison(resource, static_cast<PoisonReason>(column.fault & ~Abi::PoisonFlag), nullptr);
         } else if (!sampler && (info.images[resource].tableOperation == TableOperation::Unsupported || info.runtimeImageModes[resource].empty())) {
-            out.map[header + Abi::TableFault] = poison(resource, PoisonReason::UnsupportedOperation, nullptr);
+            head(Abi::TableFault) = poison(resource, PoisonReason::UnsupportedOperation, nullptr);
         }
         outside[table] = outside[table] || column.outside;
         const bool byPointer = column.nested || column.pointerKeyed;
-        const auto mapStart = static_cast<std::uint32_t>(out.map.size());
+        const auto mapStart = static_cast<std::uint32_t>(mapEnd);
         if (!byPointer) {
-            growMap(column.keys);
-            out.map[header + Abi::TableMapStart] = mapStart;
-            out.map.resize(out.map.size() + column.keys, 0u);
+            head(Abi::TableMapStart) = mapStart;
+            extendMap(column.keys);
         } else if (column.pointers.size() != column.keys) {
             throw std::runtime_error("pointer-keyed image table snapshot has no pointer for each record");
         }
         std::shared_ptr<ColumnDecode> columnDecodes;
-        if (!sampler && !column.nested && memoKey != 0u && !GcnGuestShaders() && column.words.size() >= ColumnDecodeMinimum && out.map[header + Abi::TableFault] == 0u) {
+        if (!sampler && !column.nested && memoKey != 0u && !GcnGuestShaders() && column.words.size() >= ColumnDecodeMinimum && head(Abi::TableFault) == 0u) {
             const auto view = std::find_if(column.resourceViews.begin(), column.resourceViews.end(), [resource](const auto& candidate) { return candidate.resource == resource; });
             columnDecodes = columnDecode(view != column.resourceViews.end() ? view->words : column.words, interfaceOf(resource));
         }
@@ -2463,19 +2520,19 @@ ResolvedImageTables ResourceMaterializer::ResolveImageTables(const ShaderInfo& i
             if ((code & Abi::PoisonFlag) != 0u) {
                 const auto reason = static_cast<PoisonReason>(code & ~Abi::PoisonFlag);
                 mapped = reason == PoisonReason::OutsideDomain ? Abi::PoisonCode(Abi::OutsideDomainPoison) : poison(resource, reason, nullptr);
-            } else if (column.nested && out.map[header + Abi::TableFault] == 0u) {
+            } else if (column.nested && head(Abi::TableFault) == 0u) {
                 if (const auto known = nestedRecords.Find(code)) {
                     mapped = *known;
                 } else {
                     const auto& child = tables.nested.at(code);
                     if (child.nested) throw std::runtime_error("image table snapshot has unsupported recursive children");
-                    mapped = static_cast<std::uint32_t>(out.map.size());
-                    growMap(Abi::TableWords);
-                    out.map.resize(out.map.size() + Abi::TableWords, 0u);
+                    mapped = static_cast<std::uint32_t>(mapEnd);
+                    extendMap(Abi::TableWords);
                     nestedRecords.Set(code, mapped);
-                    self(self, resource, table, sampler, child, mapped);
+                    std::array<std::uint32_t, Abi::TableWords> childHeader{};
+                    self(self, resource, table, sampler, child, mapped, assemble ? nullptr : childHeader.data());
                 }
-            } else if (out.map[header + Abi::TableFault] == 0u) {
+            } else if (head(Abi::TableFault) == 0u) {
                 if (const auto known = records.Find(code)) {
                     mapped = *known;
                 } else {
@@ -2489,68 +2546,134 @@ ResolvedImageTables ResourceMaterializer::ResolveImageTables(const ShaderInfo& i
             if (byPointer) {
                 const auto [found, inserted] = pointers.try_emplace(column.pointers[key], mapped);
                 if (!inserted && found->second != mapped) throw std::runtime_error("pointer-keyed image table captured conflicting values at one pointer");
-            } else {
+            } else if (assemble) {
                 out.map[mapStart + key] = mapped;
             }
         }
         if (byPointer) {
             if (pointers.size() > Abi::MaxParentKeys) throw std::runtime_error("pointer-keyed image table has too many pointers");
             growMap(pointers.size() * Abi::PointerRecordWords);
-            out.map[header + Abi::TableKeyCount] = static_cast<std::uint32_t>(pointers.size());
-            out.map[header + Abi::TableMapStart] = static_cast<std::uint32_t>(out.map.size());
-            for (const auto& [pointer, code] : pointers) {
-                out.map.push_back(static_cast<std::uint32_t>(pointer));
-                out.map.push_back(static_cast<std::uint32_t>(pointer >> 32u));
-                out.map.push_back(code);
+            head(Abi::TableKeyCount) = static_cast<std::uint32_t>(pointers.size());
+            head(Abi::TableMapStart) = static_cast<std::uint32_t>(mapEnd);
+            if (assemble) {
+                for (const auto& [pointer, code] : pointers) {
+                    out.map.push_back(static_cast<std::uint32_t>(pointer));
+                    out.map.push_back(static_cast<std::uint32_t>(pointer >> 32u));
+                    out.map.push_back(code);
+                }
             }
-            out.map[header + Abi::TableOutsideCode] = poison(resource, PoisonReason::Unmapped, nullptr);
-        } else if (sampler && out.map[header + Abi::TableFault] == 0u) {
+            mapEnd += pointers.size() * Abi::PointerRecordWords;
+            head(Abi::TableOutsideCode) = poison(resource, PoisonReason::Unmapped, nullptr);
+        } else if (sampler && head(Abi::TableFault) == 0u) {
             DescriptorValue zero;
             zero.dwordCount = 4u;
-            out.map[header + Abi::TableOutsideCode] = samplerRecord(resource, zero);
+            const auto outsideCode = samplerRecord(resource, zero);
+            head(Abi::TableOutsideCode) = outsideCode;
         }
     };
     for (std::uint32_t resource = 0; resource < info.images.size(); resource++) {
-        if (info.images[resource].table != NoTable) fill(fill, resource, info.images[resource].table, false, tables.tables.at(info.images[resource].table), Abi::TableHeader(info.images[resource].table));
+        if (info.images[resource].table != NoTable) fill(fill, resource, info.images[resource].table, false, tables.tables.at(info.images[resource].table), Abi::TableHeader(info.images[resource].table), nullptr);
     }
     for (std::uint32_t resource = 0; resource < info.samplers.size(); resource++) {
-        if (info.samplers[resource].table != NoTable) fill(fill, resource, info.samplers[resource].table, true, tables.tables.at(info.samplers[resource].table), Abi::TableHeader(info.samplers[resource].table));
+        if (info.samplers[resource].table != NoTable) fill(fill, resource, info.samplers[resource].table, true, tables.tables.at(info.samplers[resource].table), Abi::TableHeader(info.samplers[resource].table), nullptr);
     }
-    out.map[Abi::HeaderElementCount] = static_cast<std::uint32_t>(out.elements.size());
-    out.map[Abi::HeaderSamplerCount] = static_cast<std::uint32_t>(out.samplers.size());
+    out.map[Abi::HeaderElementCount] = static_cast<std::uint32_t>(elements.size());
+    out.map[Abi::HeaderSamplerCount] = static_cast<std::uint32_t>(samplers.size());
     out.map[Abi::HeaderPoisonCount] = static_cast<std::uint32_t>(out.poison.size());
     out.map[Abi::HeaderTableCount] = count;
-    out.map[Abi::HeaderElementFaults] = static_cast<std::uint32_t>(out.map.size());
-    growMap(out.elements.size());
-    out.map.resize(out.map.size() + out.elements.size(), 0u);
-    out.map[Abi::HeaderSamplerFaults] = static_cast<std::uint32_t>(out.map.size());
-    growMap(out.samplers.size() / Abi::SamplerEntryElements);
-    out.map.resize(out.map.size() + out.samplers.size() / Abi::SamplerEntryElements, 0u);
+    out.map[Abi::HeaderElementFaults] = static_cast<std::uint32_t>(mapEnd);
+    extendMap(elements.size());
+    out.map[Abi::HeaderSamplerFaults] = static_cast<std::uint32_t>(mapEnd);
+    extendMap(samplers.size() / Abi::SamplerEntryElements);
     out.faults = static_cast<std::uint32_t>(expectedCount + static_cast<std::size_t>(std::count(outside.begin(), outside.end(), true)));
-    if (decodes != 0u || decodesShared != 0u || columnHits != 0u) {
+    if (decodes != 0u || decodesShared != 0u || columnHits != 0u || !assemble) {
         auto& totals = tableReuseTotals();
         if (decodes != 0u) totals.decodes.fetch_add(decodes, std::memory_order_relaxed);
         if (decodesShared != 0u) totals.decodesShared.fetch_add(decodesShared, std::memory_order_relaxed);
         if (columnHits != 0u) totals.columnHits.fetch_add(columnHits, std::memory_order_relaxed);
+        if (!assemble) totals.unassembled.fetch_add(1, std::memory_order_relaxed);
     }
     return out;
 }
 
-std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::ResolveImageTablesShared(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint64_t memoKey, bool* shared) {
+bool VerifyTableResolution() {
+    static const bool enabled = std::getenv("APS5_VERIFY_TABLE_RESOLUTION") != nullptr;
+    return enabled;
+}
+
+std::string failureText(const std::exception_ptr& failure) {
+    try {
+        std::rethrow_exception(failure);
+    } catch (const std::exception& error) {
+        return std::string(typeid(error).name()) + ": " + error.what();
+    } catch (...) {
+        return "unknown failure";
+    }
+}
+
+std::string unassembledDifference(const ResolvedImageTables& unassembled, const ResolvedImageTables& assembled) {
+    namespace Abi = ImageTableAbi;
+    std::string fields;
+    const auto note = [&](bool same, const char* field) {
+        if (same) return;
+        if (!fields.empty()) fields += ", ";
+        fields += field;
+    };
+    const auto headerWords = assembled.map.empty() ? std::size_t{0} : static_cast<std::size_t>(Abi::HeaderWords) + static_cast<std::size_t>(Abi::TableWords) * assembled.map.at(Abi::HeaderTableCount);
+    note(unassembled.map.size() == headerWords && assembled.map.size() >= headerWords && std::equal(unassembled.map.begin(), unassembled.map.end(), assembled.map.begin()), "header");
+    note(std::ranges::equal(unassembled.poison, assembled.poison, [](const ImageTablePoisonRecord& left, const ImageTablePoisonRecord& right) { return left.words == right.words && left.dwordCount == right.dwordCount && left.resource == right.resource && left.reason == right.reason; }), "poison");
+    note(unassembled.faults == assembled.faults, "faults");
+    note(unassembled.map.empty() || (!unassembled.assembled && unassembled.elements.empty() && unassembled.samplers.empty()), "assembly");
+    return fields;
+}
+
+}
+
+ResolvedImageTables ResourceMaterializer::ResolveImageTables(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint64_t memoKey, bool assemble) {
+    if (assemble || !VerifyTableResolution()) return resolveImageTables(info, snapshot, memoKey, assemble);
+    std::optional<ResolvedImageTables> unassembled;
+    std::exception_ptr unassembledFailure;
+    try {
+        unassembled = resolveImageTables(info, snapshot, memoKey, false);
+    } catch (...) {
+        unassembledFailure = std::current_exception();
+    }
+    std::optional<ResolvedImageTables> assembled;
+    std::exception_ptr assembledFailure;
+    try {
+        assembled = resolveImageTables(info, snapshot, memoKey, true);
+    } catch (...) {
+        assembledFailure = std::current_exception();
+    }
+    std::string difference;
+    if (unassembled.has_value() && assembled.has_value()) {
+        difference = unassembledDifference(*unassembled, *assembled);
+    } else if (unassembled.has_value() != assembled.has_value() || failureText(unassembledFailure) != failureText(assembledFailure)) {
+        difference = "failure";
+    }
+    if (!difference.empty()) {
+        const auto index = tableReuseTotals().unassembledMismatches.fetch_add(1, std::memory_order_relaxed);
+        if (index < 20u) std::fprintf(stderr, "[recompile] table resolution mismatch %llu: variant 0x%llx differs in %s\n", static_cast<unsigned long long>(index + 1u), static_cast<unsigned long long>(memoKey), difference.c_str());
+    }
+    if (unassembledFailure) std::rethrow_exception(unassembledFailure);
+    return std::move(*unassembled);
+}
+
+std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::ResolveImageTablesShared(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint64_t memoKey, bool* shared, bool assemble) {
     if (snapshot.tables.tables.empty()) {
         struct EmptyTablesStorage {};
         auto& none = HostThreadLocal<std::shared_ptr<const ResolvedImageTables>, EmptyTablesStorage>();
         if (!none) none = std::make_shared<const ResolvedImageTables>();
-        static_cast<void>(ResolveImageTables(info, snapshot, memoKey));
+        static_cast<void>(ResolveImageTables(info, snapshot, memoKey, assemble));
         return none;
     }
-    if (memoKey == 0u || !TableResolutionReuse()) return std::make_shared<const ResolvedImageTables>(ResolveImageTables(info, snapshot, memoKey));
+    if (memoKey == 0u || !TableResolutionReuse()) return std::make_shared<const ResolvedImageTables>(ResolveImageTables(info, snapshot, memoKey, assemble));
     auto reducing = reducingSamplers(info, snapshot);
     auto& memo = resolutionMemo();
     auto& totals = tableReuseTotals();
     {
         std::lock_guard lock(memo.mutex);
-        const auto found = std::find_if(memo.entries.begin(), memo.entries.end(), [&](const ResolutionMemoEntry& entry) { return entry.memoKey == memoKey && entry.reducing == reducing && sameColumns(entry.tables, snapshot.tables.tables) && sameColumns(entry.nested, snapshot.tables.nested); });
+        const auto found = std::find_if(memo.entries.begin(), memo.entries.end(), [&](const ResolutionMemoEntry& entry) { return entry.memoKey == memoKey && entry.assembled == assemble && entry.reducing == reducing && sameColumns(entry.tables, snapshot.tables.tables) && sameColumns(entry.nested, snapshot.tables.nested); });
         if (found != memo.entries.end()) {
             std::rotate(memo.entries.begin(), found, found + 1);
             totals.resolutionsShared.fetch_add(1, std::memory_order_relaxed);
@@ -2558,12 +2681,12 @@ std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::ResolveImageTab
             return memo.entries.front().resolved;
         }
     }
-    auto resolved = std::make_shared<const ResolvedImageTables>(ResolveImageTables(info, snapshot, memoKey));
+    auto resolved = std::make_shared<const ResolvedImageTables>(ResolveImageTables(info, snapshot, memoKey, assemble));
     totals.resolutions.fetch_add(1, std::memory_order_relaxed);
     const auto footprint = resolutionFootprint(*resolved, snapshot.tables.tables) + resolutionFootprint({}, snapshot.tables.nested);
     if (footprint > ResolutionMemoWords) return resolved;
     std::lock_guard lock(memo.mutex);
-    memo.entries.insert(memo.entries.begin(), ResolutionMemoEntry{memoKey, snapshot.tables.tables, snapshot.tables.nested, std::move(reducing), resolved, footprint});
+    memo.entries.insert(memo.entries.begin(), ResolutionMemoEntry{memoKey, snapshot.tables.tables, snapshot.tables.nested, std::move(reducing), resolved, footprint, assemble});
     std::size_t kept = 0;
     std::size_t variantEntries = 0;
     std::size_t total = 0;
@@ -3822,7 +3945,7 @@ std::uint64_t ResourceMaterializer::SpecializationNanoseconds() {
 
 ImageTableReuseCounts ResourceMaterializer::TableReuse() {
     auto& totals = tableReuseTotals();
-    return {totals.unwritten.load(std::memory_order_relaxed), totals.compared.load(std::memory_order_relaxed), totals.wordsRead.load(std::memory_order_relaxed), totals.shared.load(std::memory_order_relaxed), totals.columns.load(std::memory_order_relaxed), totals.resolutions.load(std::memory_order_relaxed), totals.resolutionsShared.load(std::memory_order_relaxed), totals.decodes.load(std::memory_order_relaxed), totals.decodesShared.load(std::memory_order_relaxed), totals.columnHits.load(std::memory_order_relaxed)};
+    return {totals.unwritten.load(std::memory_order_relaxed), totals.compared.load(std::memory_order_relaxed), totals.wordsRead.load(std::memory_order_relaxed), totals.shared.load(std::memory_order_relaxed), totals.columns.load(std::memory_order_relaxed), totals.resolutions.load(std::memory_order_relaxed), totals.resolutionsShared.load(std::memory_order_relaxed), totals.decodes.load(std::memory_order_relaxed), totals.decodesShared.load(std::memory_order_relaxed), totals.columnHits.load(std::memory_order_relaxed), totals.unassembled.load(std::memory_order_relaxed), totals.unassembledMismatches.load(std::memory_order_relaxed)};
 }
 
 std::uint64_t ResourceMaterializer::EvaluateNanoseconds() {

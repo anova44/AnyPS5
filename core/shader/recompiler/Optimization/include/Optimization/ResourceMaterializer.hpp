@@ -45,6 +45,7 @@ struct ResolvedImageTables {
     std::vector<ImageTableSamplerElement> samplers;
     std::vector<ImageTablePoisonRecord> poison;
     std::uint32_t faults = 0;
+    bool assembled = true;
 };
 
 struct ImageTableReuseCounts {
@@ -58,6 +59,8 @@ struct ImageTableReuseCounts {
     std::uint64_t decodes = 0;
     std::uint64_t decodesShared = 0;
     std::uint64_t columnHits = 0;
+    std::uint64_t unassembled = 0;
+    std::uint64_t unassembledMismatches = 0;
 };
 
 struct BindlessFactsCounts {
@@ -102,9 +105,9 @@ public:
     static std::uint32_t StorageReadImage(const ShaderInfo& info, std::uint32_t sampled);
     static bool StorageReadCandidate(const ImageResource& storage, const ImageResource& sampled);
     static const char* UnnormalizedSampleMismatch(const ImageResource& image);
-    static std::shared_ptr<const ResolvedImageTables> ResolveImageTablesShared(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint64_t memoKey, bool* shared = nullptr);
+    static std::shared_ptr<const ResolvedImageTables> ResolveImageTablesShared(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint64_t memoKey, bool* shared = nullptr, bool assemble = true);
     static bool NullImageDescriptor(const ImageResource& image, const DescriptorValue& descriptor);
-    static ResolvedImageTables ResolveImageTables(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint64_t memoKey = 0);
+    static ResolvedImageTables ResolveImageTables(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint64_t memoKey = 0, bool assemble = true);
     static bool BindlessCandidate(const ImageResource& image, IrShaderStage stage);
     static bool BindlessImage(const ShaderInfo& info, IrShaderStage stage, std::uint32_t resource);
     static bool UsesBindlessImages(const ShaderInfo& info, IrShaderStage stage);

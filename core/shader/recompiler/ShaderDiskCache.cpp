@@ -1530,6 +1530,7 @@ constexpr std::string_view NeutralSwitches[] = {
     "APS5_NO_SPECIALIZED_RELOAD",
     "APS5_NO_TABLE_RESOLUTION_REUSE",
     "APS5_NO_TABLE_SNAPSHOT_REUSE",
+    "APS5_NO_UNBOUND_TABLE_SKIP",
     "APS5_RESOURCE_PLAN_MB",
     "APS5_RESULT_MEMO_ADMIT_KIB",
     "APS5_RESULT_MEMO_LRU_TRIM",
@@ -1537,6 +1538,7 @@ constexpr std::string_view NeutralSwitches[] = {
     "APS5_TRACE_SPECIALIZATION_VARIANTS",
     "APS5_VERIFY_BINDLESS_FACTS",
     "APS5_VERIFY_MASKED_RESULT_MEMO",
+    "APS5_VERIFY_TABLE_RESOLUTION",
 };
 
 const std::vector<std::byte>& switchKey() {
