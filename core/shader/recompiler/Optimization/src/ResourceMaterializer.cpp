@@ -2644,6 +2644,181 @@ BindlessInterfaceRegistry& bindlessInterfaces() {
     return registry;
 }
 
+enum class BindlessFactsKind : std::uint8_t { Samplers, Runs };
+
+struct BindlessColumnFacts {
+    std::vector<std::array<std::uint32_t, BindlessImageAbi::Table::SamplerWords>> samplers;
+    std::uint32_t stride = 0;
+    std::vector<std::pair<std::uint64_t, std::uint32_t>> runs;
+};
+
+struct BindlessFactsEntry {
+    BindlessFactsKind kind = BindlessFactsKind::Samplers;
+    SharedValues<std::uint32_t> codes;
+    SharedValues<DescriptorValue> words;
+    std::uint64_t codesHash = 0;
+    std::uint64_t wordsHash = 0;
+    std::uint64_t base = 0;
+    std::uint64_t size = 0;
+    bool pointer = false;
+    bool indirect = false;
+    std::uint32_t addend = 0;
+    std::uint32_t stride = 0;
+    std::uint32_t offset = 0;
+    std::uint32_t dwords = 0;
+    std::vector<std::uint64_t> addresses;
+    std::shared_ptr<const BindlessColumnFacts> facts;
+    std::uint64_t bytes = 0;
+};
+
+struct BindlessFactsCache {
+    static constexpr std::size_t MaxEntries = 32;
+    static constexpr std::uint64_t MaxBytes = 64ull << 20u;
+    std::mutex mutex;
+    std::vector<std::shared_ptr<const BindlessFactsEntry>> entries;
+    std::uint64_t bytes = 0;
+    std::atomic<std::uint64_t> identityHits{0};
+    std::atomic<std::uint64_t> contentHits{0};
+    std::atomic<std::uint64_t> built{0};
+    std::atomic<std::uint64_t> mismatches{0};
+};
+
+BindlessFactsCache& bindlessFactsCache() {
+    static BindlessFactsCache cache;
+    return cache;
+}
+
+bool bindlessFactsLayout(const BindlessFactsEntry& entry, BindlessFactsKind kind, const ImageTableColumnSnapshot& column) {
+    if (entry.kind != kind) return false;
+    if (kind == BindlessFactsKind::Samplers) return true;
+    return entry.base == column.base && entry.size == column.size && entry.pointer == column.pointer && entry.indirect == column.indirect && entry.addend == column.addend && entry.stride == column.stride && entry.offset == column.offset && entry.dwords == column.dwords && (!column.indirect || entry.addresses == column.addresses);
+}
+
+BindlessColumnFacts bindlessSamplerFacts(const ImageTableColumnSnapshot& column) {
+    const auto mask = static_cast<std::uint8_t>((1u << BindlessImageAbi::Table::SamplerWords) - 1u);
+    std::vector<bool> referenced(column.words.size(), false);
+    for (const auto code : column.codes) {
+        if ((code & ImageTableAbi::PoisonFlag) == 0u && code < column.words.size()) referenced[code] = true;
+    }
+    BindlessColumnFacts facts;
+    for (std::size_t code = 0; code < referenced.size(); ++code) {
+        const auto& value = column.words[code];
+        if (!referenced[code] || (value.availableDwordMask & mask) != mask) continue;
+        auto& sampler = facts.samplers.emplace_back();
+        std::copy_n(value.dwords.begin(), sampler.size(), sampler.begin());
+    }
+    std::sort(facts.samplers.begin(), facts.samplers.end());
+    facts.samplers.erase(std::unique(facts.samplers.begin(), facts.samplers.end()), facts.samplers.end());
+    return facts;
+}
+
+BindlessColumnFacts bindlessRunFacts(const ImageTableColumnSnapshot& column) {
+    const auto dwords = column.dwords;
+    const auto mask = static_cast<std::uint8_t>((1u << dwords) - 1u);
+    const auto readable = [&](std::uint32_t key) {
+        const auto code = column.codes[key];
+        return (code & ImageTableAbi::PoisonFlag) == 0u && code < column.words.size() && (column.words[code].availableDwordMask & mask) == mask;
+    };
+    const auto address = [&](std::uint32_t key) -> std::optional<std::uint64_t> {
+        if (column.indirect) return key < column.addresses.size() && column.addresses[key] != 0u ? std::optional<std::uint64_t>(column.addresses[key]) : std::nullopt;
+        const std::uint32_t offset = column.addend + key * column.stride;
+        if (column.pointer) {
+            const auto found = ImageTableAbi::ScalarAddressDword(column.base, offset, column.offset);
+            return found.has_value() && (*found & 3u) == 0u ? found : std::nullopt;
+        }
+        const auto dword = ImageTableAbi::ScalarBufferDword(offset, column.offset, column.size);
+        return dword.has_value() ? std::optional<std::uint64_t>(column.base + *dword) : std::nullopt;
+    };
+    BindlessColumnFacts facts;
+    const bool linear = !column.indirect && column.stride >= dwords * 4u && column.stride % 4u == 0u;
+    facts.stride = linear ? column.stride : BindlessImageAbi::Table::DescriptorWords * 4u;
+    std::uint64_t first = 0;
+    std::uint32_t count = 0;
+    const auto flush = [&] {
+        if (count != 0u) facts.runs.emplace_back(first, count);
+        count = 0;
+    };
+    for (std::uint32_t key = 0; key < column.codes.size(); ++key) {
+        const auto at = readable(key) ? address(key) : std::nullopt;
+        if (!at.has_value()) {
+            flush();
+            continue;
+        }
+        if (count != 0u && *at == first + static_cast<std::uint64_t>(count) * facts.stride) {
+            ++count;
+            continue;
+        }
+        flush();
+        first = *at;
+        count = 1;
+    }
+    flush();
+    return facts;
+}
+
+std::shared_ptr<const BindlessColumnFacts> bindlessColumnFacts(BindlessFactsKind kind, const ImageTableColumnSnapshot& column) {
+    auto& cache = bindlessFactsCache();
+    {
+        std::lock_guard lock(cache.mutex);
+        for (auto entry = cache.entries.begin(); entry != cache.entries.end(); ++entry) {
+            if (!(*entry)->codes.Shares(column.codes) || !(*entry)->words.Shares(column.words) || !bindlessFactsLayout(**entry, kind, column)) continue;
+            std::rotate(cache.entries.begin(), entry, std::next(entry));
+            cache.identityHits.fetch_add(1, std::memory_order_relaxed);
+            return cache.entries.front()->facts;
+        }
+    }
+    const auto remember = [&](std::shared_ptr<const BindlessFactsEntry> entry) {
+        std::lock_guard lock(cache.mutex);
+        cache.bytes += entry->bytes;
+        cache.entries.insert(cache.entries.begin(), std::move(entry));
+        while (cache.entries.size() > 1u && (cache.entries.size() > BindlessFactsCache::MaxEntries || cache.bytes > BindlessFactsCache::MaxBytes)) {
+            cache.bytes -= cache.entries.back()->bytes;
+            cache.entries.pop_back();
+        }
+    };
+    const auto codesHash = column.codes.Hash();
+    const auto wordsHash = column.words.Hash();
+    std::vector<std::shared_ptr<const BindlessFactsEntry>> candidates;
+    {
+        std::lock_guard lock(cache.mutex);
+        for (const auto& entry : cache.entries) {
+            if (entry->codesHash == codesHash && entry->wordsHash == wordsHash && entry->codes.size() == column.codes.size() && entry->words.size() == column.words.size() && bindlessFactsLayout(*entry, kind, column)) candidates.push_back(entry);
+        }
+    }
+    for (const auto& candidate : candidates) {
+        if (!(candidate->codes == column.codes) || !(candidate->words == column.words)) continue;
+        auto alias = std::make_shared<BindlessFactsEntry>(*candidate);
+        alias->codes = column.codes;
+        alias->words = column.words;
+        remember(std::move(alias));
+        cache.contentHits.fetch_add(1, std::memory_order_relaxed);
+        return candidate->facts;
+    }
+    auto entry = std::make_shared<BindlessFactsEntry>();
+    entry->kind = kind;
+    entry->codes = column.codes;
+    entry->words = column.words;
+    entry->codesHash = codesHash;
+    entry->wordsHash = wordsHash;
+    if (kind == BindlessFactsKind::Runs) {
+        entry->base = column.base;
+        entry->size = column.size;
+        entry->pointer = column.pointer;
+        entry->indirect = column.indirect;
+        entry->addend = column.addend;
+        entry->stride = column.stride;
+        entry->offset = column.offset;
+        entry->dwords = column.dwords;
+        if (column.indirect) entry->addresses = column.addresses;
+    }
+    auto facts = std::make_shared<const BindlessColumnFacts>(kind == BindlessFactsKind::Samplers ? bindlessSamplerFacts(column) : bindlessRunFacts(column));
+    entry->bytes = sizeof(BindlessFactsEntry) + sizeof(BindlessColumnFacts) + column.codes.size() * sizeof(std::uint32_t) + column.words.size() * sizeof(DescriptorValue) + entry->addresses.size() * sizeof(std::uint64_t) + facts->samplers.size() * sizeof(facts->samplers[0]) + facts->runs.size() * sizeof(facts->runs[0]);
+    entry->facts = facts;
+    remember(std::move(entry));
+    cache.built.fetch_add(1, std::memory_order_relaxed);
+    return facts;
+}
+
 }
 
 bool ResourceMaterializer::BindlessCandidate(const ImageResource& image, IrShaderStage stage) {
@@ -2710,7 +2885,7 @@ std::shared_ptr<const BindlessInterface> ResourceMaterializer::FindBindlessInter
     return found != registry.interfaces.end() ? found->second : nullptr;
 }
 
-std::vector<BindlessImageAbi::TableRegistration> ResourceMaterializer::BindlessTables(const ShaderInfo& info, IrShaderStage stage, const ResourceSnapshot& snapshot) {
+std::vector<BindlessImageAbi::TableRegistration> ResourceMaterializer::BindlessTablesReference(const ShaderInfo& info, IrShaderStage stage, const ResourceSnapshot& snapshot) {
     namespace Abi = ImageTableAbi;
     namespace Bindless = BindlessImageAbi;
     constexpr std::uint32_t DescriptorBytes = Bindless::Table::DescriptorWords * 4u;
@@ -2794,6 +2969,59 @@ std::vector<BindlessImageAbi::TableRegistration> ResourceMaterializer::BindlessT
     out.reserve(runs.size());
     for (const auto& [run, runUses] : runs) out.push_back({std::get<0>(run), std::get<1>(run), std::get<2>(run), std::vector<Bindless::TableUse>(runUses.begin(), runUses.end()), std::get<3>(run)});
     return out;
+}
+
+std::vector<BindlessImageAbi::TableRegistration> ResourceMaterializer::BindlessTables(const ShaderInfo& info, IrShaderStage stage, const ResourceSnapshot& snapshot) {
+    namespace Bindless = BindlessImageAbi;
+    static const bool facts = std::getenv("APS5_NO_BINDLESS_FACTS") == nullptr;
+    static const bool verify = std::getenv("APS5_VERIFY_BINDLESS_FACTS") != nullptr;
+    if (!facts) return BindlessTablesReference(info, stage, snapshot);
+    const auto& columns = snapshot.tables.tables;
+    std::map<std::uint32_t, std::set<Bindless::TableUse>> uses;
+    for (std::uint32_t resource = 0; resource < info.images.size(); ++resource) {
+        if (!BindlessImage(info, stage, resource)) continue;
+        const auto& image = info.images[resource];
+        if (image.table >= columns.size() || columns[image.table].fault != 0u) continue;
+        const auto id = BindlessInterfaceId(image, info.runtimeImageModes[resource]);
+        auto& tableUses = uses[image.table];
+        for (const auto& pair : info.sampledPairs) {
+            if (pair.image != resource) continue;
+            const auto& sampler = info.samplers.at(pair.sampler);
+            if (sampler.table == NoTable) {
+                Bindless::TableUse use{id, Bindless::DirectSamplerClass, {}};
+                std::copy_n(snapshot.samplers.at(pair.sampler).dwords.begin(), use.sampler.size(), use.sampler.begin());
+                tableUses.insert(use);
+                continue;
+            }
+            if (sampler.table >= columns.size() || columns[sampler.table].fault != 0u) continue;
+            const auto samplerFacts = bindlessColumnFacts(BindlessFactsKind::Samplers, columns[sampler.table]);
+            for (const auto& words : samplerFacts->samplers) tableUses.insert(Bindless::TableUse{id, Bindless::TableSamplerClass, words});
+        }
+        tableUses.insert(Bindless::TableUse{id, Bindless::NoSamplerClass, {}});
+    }
+    std::map<std::tuple<std::uint64_t, std::uint32_t, std::uint32_t, std::uint32_t>, std::set<Bindless::TableUse>> runs;
+    for (const auto& [table, tableUses] : uses) {
+        if (tableUses.empty()) continue;
+        const auto& column = columns[table];
+        const auto dwords = column.dwords;
+        if (dwords == 0u || dwords > Bindless::Table::DescriptorWords) continue;
+        const auto columnFacts = bindlessColumnFacts(BindlessFactsKind::Runs, column);
+        for (const auto& [first, count] : columnFacts->runs) runs[{first, count, columnFacts->stride, dwords}].insert(tableUses.begin(), tableUses.end());
+    }
+    std::vector<Bindless::TableRegistration> out;
+    out.reserve(runs.size());
+    for (const auto& [run, runUses] : runs) out.push_back({std::get<0>(run), std::get<1>(run), std::get<2>(run), std::vector<Bindless::TableUse>(runUses.begin(), runUses.end()), std::get<3>(run)});
+    if (!verify) return out;
+    auto reference = BindlessTablesReference(info, stage, snapshot);
+    if (out == reference) return out;
+    const auto index = bindlessFactsCache().mismatches.fetch_add(1, std::memory_order_relaxed);
+    if (index < 20u) std::fprintf(stderr, "[recompile] bindless facts mismatch %llu: shader 0x%llx differs, %zu registrations against %zu\n", static_cast<unsigned long long>(index + 1u), static_cast<unsigned long long>(snapshot.tables.shader), out.size(), reference.size());
+    return reference;
+}
+
+BindlessFactsCounts ResourceMaterializer::BindlessFacts() {
+    auto& cache = bindlessFactsCache();
+    return {cache.identityHits.load(std::memory_order_relaxed), cache.contentHits.load(std::memory_order_relaxed), cache.built.load(std::memory_order_relaxed), cache.mismatches.load(std::memory_order_relaxed)};
 }
 
 std::vector<ImageResource> ResourceMaterializer::RuntimeImageModes(const ImageResource& image) {

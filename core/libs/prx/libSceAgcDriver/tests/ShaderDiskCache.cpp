@@ -1474,7 +1474,7 @@ void verifyAcrossProcesses(const std::filesystem::path& self) {
 }
 
 void verifyKeepSpecializedSwitchNeutral(const std::filesystem::path& self) {
-    const std::pair<const char*, const char*> switches[] = {{"APS5_KEEP_SPECIALIZED_MIB", "64"}, {"APS5_NO_SPECIALIZED_RELOAD", "1"}, {"APS5_RESULT_MEMO_ADMIT_KIB", "0"}, {"APS5_RESULT_MEMO_LRU_TRIM", "1"}};
+    const std::pair<const char*, const char*> switches[] = {{"APS5_KEEP_SPECIALIZED_MIB", "64"}, {"APS5_NO_BINDLESS_FACTS", "1"}, {"APS5_NO_SPECIALIZED_RELOAD", "1"}, {"APS5_RESULT_MEMO_ADMIT_KIB", "0"}, {"APS5_RESULT_MEMO_LRU_TRIM", "1"}, {"APS5_VERIFY_BINDLESS_FACTS", "1"}};
     for (const auto& [name, value] : switches) {
         setEnvironment(name, value);
         const auto status = RunSelf(self, "--load");

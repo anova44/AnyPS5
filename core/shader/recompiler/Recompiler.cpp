@@ -470,6 +470,7 @@ struct MaterializeTimes {
     std::uint64_t bindless = 0;
     bool resolved = false;
     bool shared = false;
+    bool tableBound = false;
 };
 
 struct MemoCharge {
@@ -2042,6 +2043,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
     if (times != nullptr) {
         times->tables = lapNanoseconds(mark);
         times->resolved = !snapshot.tables.tables.empty();
+        times->tableBound = std::ranges::any_of(bindingPlan->bindings, [](const PreparedDescriptorBinding& binding) { return binding.descriptor.role == DescriptorRole::ImageTable || binding.descriptor.role == DescriptorRole::ImageStorageTable || binding.descriptor.role == DescriptorRole::SamplerTable || binding.descriptor.role == DescriptorRole::ImageTableMap; });
     }
     const auto& tables = *resolved;
     BindingAllocationResult bindings;
@@ -2355,6 +2357,7 @@ struct ResultMemoCounters {
     std::atomic<std::int64_t> lastReport{0};
     std::atomic<std::uint64_t> clock{0}, heldBytes{0}, heldEntries{0};
     std::atomic<std::uint64_t> deferred{0}, secondSightings{0};
+    std::atomic<std::uint64_t> unboundTableMisses{0}, boundTableMisses{0}, tablePoisonRecords{0}, tableResultBytes{0};
 };
 
 void patchImageAddress(std::span<std::uint32_t, 8> words, const DescriptorValue& descriptor) {
@@ -2701,12 +2704,31 @@ void reportResultMemo() {
     const auto sharedResolutions = counters.sharedResolutions.exchange(0, std::memory_order_relaxed);
     const auto deferred = counters.deferred.exchange(0, std::memory_order_relaxed);
     const auto secondSightings = counters.secondSightings.exchange(0, std::memory_order_relaxed);
+    const auto unboundTableMisses = counters.unboundTableMisses.exchange(0, std::memory_order_relaxed);
+    const auto boundTableMisses = counters.boundTableMisses.exchange(0, std::memory_order_relaxed);
+    const auto tablePoisonRecords = counters.tablePoisonRecords.exchange(0, std::memory_order_relaxed);
+    const auto tableResultBytes = counters.tableResultBytes.exchange(0, std::memory_order_relaxed);
+    const auto tableMisses = unboundTableMisses + boundTableMisses;
+    const auto perTableMiss = [&](double value) { return tableMisses != 0 ? value / static_cast<double>(tableMisses) : 0.0; };
+    const auto reuse = ResourceMaterializer::TableReuse();
+    static std::atomic<std::uint64_t> reportedDecodes{0}, reportedDecodesShared{0}, reportedColumnHits{0};
+    const auto decodes = reuse.decodes - reportedDecodes.exchange(reuse.decodes, std::memory_order_relaxed);
+    const auto decodesShared = reuse.decodesShared - reportedDecodesShared.exchange(reuse.decodesShared, std::memory_order_relaxed);
+    const auto columnHits = reuse.columnHits - reportedColumnHits.exchange(reuse.columnHits, std::memory_order_relaxed);
+    const auto facts = ResourceMaterializer::BindlessFacts();
+    static std::atomic<std::uint64_t> reportedIdentityHits{0}, reportedContentHits{0}, reportedBuilt{0}, reportedFactMismatches{0};
+    const auto identityHits = facts.identityHits - reportedIdentityHits.exchange(facts.identityHits, std::memory_order_relaxed);
+    const auto contentHits = facts.contentHits - reportedContentHits.exchange(facts.contentHits, std::memory_order_relaxed);
+    const auto built = facts.built - reportedBuilt.exchange(facts.built, std::memory_order_relaxed);
+    const auto factMismatches = facts.mismatches - reportedFactMismatches.exchange(facts.mismatches, std::memory_order_relaxed);
+    char tableText[512];
+    std::snprintf(tableText, sizeof(tableText), "; table misses %llu unbound, %llu bound, %.1f poison records and %.1f KiB of result per table miss; table decodes %llu, %llu shared, %llu column hits; bindless facts %llu identity hits, %llu content hits, %llu built, %llu mismatches", static_cast<unsigned long long>(unboundTableMisses), static_cast<unsigned long long>(boundTableMisses), perTableMiss(static_cast<double>(tablePoisonRecords)), perTableMiss(static_cast<double>(tableResultBytes) / 1024.0), static_cast<unsigned long long>(decodes), static_cast<unsigned long long>(decodesShared), static_cast<unsigned long long>(columnHits), static_cast<unsigned long long>(identityHits), static_cast<unsigned long long>(contentHits), static_cast<unsigned long long>(built), static_cast<unsigned long long>(factMismatches));
     const auto split = plan + tables + builder + bindless;
     const auto other = populate > split ? populate - split : 0u;
     const auto total = static_cast<double>(hits + patched + misses);
     const auto perMiss = [&](std::uint64_t nanoseconds) { return misses != 0 ? static_cast<double>(nanoseconds) / 1000.0 / static_cast<double>(misses) : 0.0; };
     const auto milliseconds = [](std::uint64_t nanoseconds) { return static_cast<double>(nanoseconds) / 1e6; };
-    ProfileLine("[recompile] result memo (10 s): %llu hits, %llu patched, %llu misses (%.1f%% hits, %.1f%% patched), Populate %.1f us per miss / %.1f ms in total, patch %.1f us each / %.1f ms in total, %llu evictions, %llu patch mismatches, %llu trimmed; %llu results held, %.1f MiB; split per miss / in total: plan %.1f us / %.1f ms, tables %.1f us / %.1f ms, builder %.1f us / %.1f ms, bindless %.1f us / %.1f ms, other %.1f us / %.1f ms; table resolutions %llu in full, %llu shared; %llu results of %.0f KiB or more deferred to a second sighting, %llu admitted at it\n", static_cast<unsigned long long>(hits), static_cast<unsigned long long>(patched), static_cast<unsigned long long>(misses), total != 0.0 ? 100.0 * static_cast<double>(hits) / total : 0.0, total != 0.0 ? 100.0 * static_cast<double>(patched) / total : 0.0, perMiss(populate), milliseconds(populate), patched != 0 ? static_cast<double>(patching) / 1000.0 / static_cast<double>(patched) : 0.0, milliseconds(patching), static_cast<unsigned long long>(evictions), static_cast<unsigned long long>(mismatches), static_cast<unsigned long long>(trimmed), static_cast<unsigned long long>(counters.heldEntries.load(std::memory_order_relaxed)), static_cast<double>(counters.heldBytes.load(std::memory_order_relaxed)) / 1048576.0, perMiss(plan), milliseconds(plan), perMiss(tables), milliseconds(tables), perMiss(builder), milliseconds(builder), perMiss(bindless), milliseconds(bindless), perMiss(other), milliseconds(other), static_cast<unsigned long long>(fullResolutions), static_cast<unsigned long long>(sharedResolutions), static_cast<unsigned long long>(deferred), static_cast<double>(resultMemoAdmissionBytes().load(std::memory_order_relaxed)) / 1024.0, static_cast<unsigned long long>(secondSightings));
+    ProfileLine("[recompile] result memo (10 s): %llu hits, %llu patched, %llu misses (%.1f%% hits, %.1f%% patched), Populate %.1f us per miss / %.1f ms in total, patch %.1f us each / %.1f ms in total, %llu evictions, %llu patch mismatches, %llu trimmed; %llu results held, %.1f MiB; split per miss / in total: plan %.1f us / %.1f ms, tables %.1f us / %.1f ms, builder %.1f us / %.1f ms, bindless %.1f us / %.1f ms, other %.1f us / %.1f ms; table resolutions %llu in full, %llu shared; %llu results of %.0f KiB or more deferred to a second sighting, %llu admitted at it%s\n", static_cast<unsigned long long>(hits), static_cast<unsigned long long>(patched), static_cast<unsigned long long>(misses), total != 0.0 ? 100.0 * static_cast<double>(hits) / total : 0.0, total != 0.0 ? 100.0 * static_cast<double>(patched) / total : 0.0, perMiss(populate), milliseconds(populate), patched != 0 ? static_cast<double>(patching) / 1000.0 / static_cast<double>(patched) : 0.0, milliseconds(patching), static_cast<unsigned long long>(evictions), static_cast<unsigned long long>(mismatches), static_cast<unsigned long long>(trimmed), static_cast<unsigned long long>(counters.heldEntries.load(std::memory_order_relaxed)), static_cast<double>(counters.heldBytes.load(std::memory_order_relaxed)) / 1048576.0, perMiss(plan), milliseconds(plan), perMiss(tables), milliseconds(tables), perMiss(builder), milliseconds(builder), perMiss(bindless), milliseconds(bindless), perMiss(other), milliseconds(other), static_cast<unsigned long long>(fullResolutions), static_cast<unsigned long long>(sharedResolutions), static_cast<unsigned long long>(deferred), static_cast<double>(resultMemoAdmissionBytes().load(std::memory_order_relaxed)) / 1024.0, static_cast<unsigned long long>(secondSightings), tableText);
     auto& plans = resourcePlans();
     const auto interval = TakeResourcePlanInterval();
     ProfileLine("[recompile] resource plans (10 s): %llu reloaded, %llu evicted; %llu plans held, %.1f MiB of a %.1f MiB budget\n", static_cast<unsigned long long>(interval.reloads), static_cast<unsigned long long>(interval.evictions), static_cast<unsigned long long>(plans.heldPlans.load(std::memory_order_relaxed)), static_cast<double>(plans.heldBytes.load(std::memory_order_relaxed)) / 1048576.0, static_cast<double>(resourcePlanBudgetBytes().load(std::memory_order_relaxed)) / 1048576.0);
@@ -2934,6 +2956,7 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
     const auto started = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     std::shared_ptr<RecompileResult> result;
     std::shared_ptr<MemoPatch> patch;
+    MaterializeTimes times;
     if (donor != nullptr) {
         result = std::make_shared<RecompileResult>(*donor);
         applyMemoPatch(*result, *donorPatch, snapshot);
@@ -2942,7 +2965,6 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
         counters.patched.fetch_add(1, std::memory_order_relaxed);
     } else {
         if (masking) patch = std::make_shared<MemoPatch>();
-        MaterializeTimes times;
         result = std::make_shared<RecompileResult>(materializeResult(*variant, request, snapshot, false, patch.get(), profile ? &times : nullptr));
         if (profile) {
             counters.populateNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count()), std::memory_order_relaxed);
@@ -2961,6 +2983,11 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
         return shared;
     }
     const auto bytes = resultBytes(*shared);
+    if (profile && times.resolved) {
+        (times.tableBound ? counters.boundTableMisses : counters.unboundTableMisses).fetch_add(1, std::memory_order_relaxed);
+        counters.tablePoisonRecords.fetch_add(shared->imageTablePoison.size(), std::memory_order_relaxed);
+        counters.tableResultBytes.fetch_add(bytes, std::memory_order_relaxed);
+    }
     const bool validPatch = patch != nullptr && patch->valid;
     if (!admitResult(variantId, validPatch ? maskedHash : hash, bytes)) {
         reportResultMemo();

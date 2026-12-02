@@ -7150,6 +7150,14 @@ void verifyResultMemoProfile() {
     require(full == 1u && shared == 1u, ("result memo profile: the first miss did not resolve its table in full and the second take the shared resolution: " + line).c_str());
     const auto split = perMiss[0] + perMiss[1] + perMiss[2] + perMiss[3] + perMiss[4];
     require(split <= populate + 0.3 && split >= populate - 0.3, ("result memo profile: the split does not add up to the Populate time per miss: " + line).c_str());
+    const auto tableTail = line.find("; table misses ");
+    require(tableTail != std::string::npos, ("result memo profile: the line does not split the table misses: " + line).c_str());
+    unsigned long long unboundMisses = 0, boundMisses = 0, decodes = 0, decodesShared = 0, columnHits = 0, identityHits = 0, contentHits = 0, built = 0, factMismatches = 0;
+    double poisonPerMiss = -1, kibPerMiss = 0;
+    const auto tableFields = std::sscanf(line.c_str() + tableTail, "; table misses %llu unbound, %llu bound, %lf poison records and %lf KiB of result per table miss; table decodes %llu, %llu shared, %llu column hits; bindless facts %llu identity hits, %llu content hits, %llu built, %llu mismatches",
+        &unboundMisses, &boundMisses, &poisonPerMiss, &kibPerMiss, &decodes, &decodesShared, &columnHits, &identityHits, &contentHits, &built, &factMismatches);
+    require(tableFields == 11, ("result memo profile: the table miss counters do not keep their fields (" + std::to_string(tableFields) + " of 11 read): " + line).c_str());
+    require(unboundMisses == 0u && boundMisses == 2u && poisonPerMiss >= 0.0 && kibPerMiss > 0.0 && built == 0u && factMismatches == 0u, ("result memo profile: the two misses of a program that binds its image table are not counted as bound table misses with their result size: " + line).c_str());
     std::string words;
     {
         std::lock_guard lock(linesMutex);
@@ -8473,6 +8481,209 @@ void verifyBindlessHeapLowering() {
         refusal = error.what();
     }
     require(refusal.find("its descriptor address is known only at run time") != std::string::npos, ("bindless heap fallback: a runtime S# address on a nested table was not refused by the resource analysis: " + refusal).c_str());
+}
+
+void verifyBindlessTableFacts() {
+    using namespace ShaderRecompiler;
+    namespace Abi = ImageTableAbi;
+    namespace Bindless = BindlessImageAbi;
+    constexpr std::uint32_t Keys = 65536u;
+    constexpr std::uint32_t Records = 1024u;
+    constexpr std::uint32_t SplitKey = 40000u;
+    constexpr std::uint64_t ImageBase = 0x200000000ull;
+    constexpr std::uint64_t SecondBase = 0x300000000ull;
+    constexpr auto Stage = IrShaderStage::Compute;
+    const auto record = [](std::uint32_t seed, std::uint8_t mask, std::uint32_t count) {
+        DescriptorValue value;
+        for (std::uint32_t dword = 0; dword < value.dwords.size(); ++dword) value.dwords[dword] = seed * 0x9e3779b1u + dword * 0x01000193u;
+        value.dwordCount = count;
+        value.availableDwordMask = mask;
+        return value;
+    };
+    const auto imageColumn = [&](std::uint64_t base, std::uint32_t keys, std::uint32_t stride, std::uint32_t salt) {
+        std::vector<DescriptorValue> words;
+        for (std::uint32_t code = 0; code < Records; ++code) words.push_back(record(code, code >= 1000u && code < 1010u ? 0x7fu : 0xffu, 8u));
+        std::vector<std::uint32_t> codes(keys);
+        for (std::uint32_t key = 0; key < keys; ++key) {
+            const auto slot = (key + salt) % 1000u;
+            if (slot == 7u) codes[key] = Abi::PoisonCode(3u);
+            else if (slot == 13u) codes[key] = Records + 5u;
+            else if (slot == 21u) codes[key] = 1000u + (key / 1000u) % 10u;
+            else if (slot >= 500u && slot < 503u) codes[key] = Abi::PoisonCode(0u);
+            else codes[key] = key % 997u;
+        }
+        if (SplitKey < keys) codes[SplitKey] = Records - 1u;
+        ImageTableColumnSnapshot column;
+        column.base = base;
+        column.size = static_cast<std::uint64_t>(keys) * stride;
+        column.records = Records;
+        column.keys = keys;
+        column.codes = SharedValues<std::uint32_t>(std::move(codes));
+        column.words = SharedValues<DescriptorValue>(std::move(words));
+        column.stride = stride;
+        column.dwords = 8u;
+        return column;
+    };
+    const auto samplerColumn = [&] {
+        std::vector<DescriptorValue> words;
+        for (std::uint32_t code = 0; code < 400u; ++code) words.push_back(record(code < 397u ? 5000u + code % 300u : 9000u + code, code % 37u == 0u ? 0x7u : 0xfu, 4u));
+        std::vector<std::uint32_t> codes(Keys);
+        for (std::uint32_t key = 0; key < Keys; ++key) codes[key] = key % 101u == 0u ? Abi::PoisonCode(1u) : key % 103u == 0u ? 400u + key % 7u : (key * 7u) % 397u;
+        ImageTableColumnSnapshot column;
+        column.base = 0x400000000ull;
+        column.size = static_cast<std::uint64_t>(Keys) * 16u;
+        column.records = 400u;
+        column.keys = Keys;
+        column.codes = SharedValues<std::uint32_t>(std::move(codes));
+        column.words = SharedValues<DescriptorValue>(std::move(words));
+        column.stride = 16u;
+        column.dwords = 4u;
+        return column;
+    };
+    const auto image = [](std::uint32_t table, IrTextureNumericClass numeric) {
+        ImageResource resource;
+        resource.resourceClass = ImageResourceClass::Sampled;
+        resource.numericClass = numeric;
+        resource.dimension = RdnaImageDimension::Dim2D;
+        resource.read = true;
+        resource.table = table;
+        return resource;
+    };
+    ShaderInfo info;
+    info.images = {image(0u, IrTextureNumericClass::Float), image(0u, IrTextureNumericClass::Uint), image(1u, IrTextureNumericClass::Float)};
+    for (const auto& resource : info.images) info.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(resource));
+    SamplerResource direct;
+    SamplerResource fromTable;
+    fromTable.table = 2u;
+    info.samplers = {direct, fromTable};
+    info.sampledPairs = {{0u, 0u}, {0u, 1u}, {1u, 0u}, {2u, 1u}};
+    for (std::uint32_t resource = 0; resource < info.images.size(); ++resource) require(ResourceMaterializer::BindlessImage(info, Stage, resource), "bindless table facts: a test image is not a bindless image");
+    ResourceSnapshot snapshot;
+    snapshot.samplers = {record(77u, 0xfu, 4u), DescriptorValue{}};
+    snapshot.tables.shader = 0x5eedu;
+    snapshot.tables.tables = {imageColumn(ImageBase, Keys, 32u, 0u), imageColumn(SecondBase, Keys, 64u, 333u), samplerColumn()};
+
+    const auto check = [&](const ShaderInfo& shader, const ResourceSnapshot& value, const std::string& what) {
+        const auto facts = ResourceMaterializer::BindlessTables(shader, Stage, value);
+        const auto reference = ResourceMaterializer::BindlessTablesReference(shader, Stage, value);
+        require(facts == reference, "bindless table facts: the " + what + " registrations differ from the key walk (" + std::to_string(facts.size()) + " against " + std::to_string(reference.size()) + ")");
+        return reference;
+    };
+    const auto within = [](const std::vector<Bindless::TableRegistration>& registrations, std::uint64_t low, std::uint64_t high) {
+        return std::ranges::count_if(registrations, [&](const Bindless::TableRegistration& registration) { return registration.base >= low && registration.base < high; });
+    };
+    const auto delta = [](const BindlessFactsCounts& before, const BindlessFactsCounts& after) {
+        return std::array<std::uint64_t, 4>{after.identityHits - before.identityHits, after.contentHits - before.contentHits, after.built - before.built, after.mismatches - before.mismatches};
+    };
+    const auto counted = [&](const std::array<std::uint64_t, 4>& counts, std::uint64_t identity, std::uint64_t content, std::uint64_t built, const std::string& what) {
+        require(counts[0] == identity && counts[1] == content && counts[2] == built && counts[3] == 0u, "bindless table facts: " + what + " counted " + std::to_string(counts[0]) + " identity hits, " + std::to_string(counts[1]) + " content hits, " + std::to_string(counts[2]) + " built and " + std::to_string(counts[3]) + " mismatches, expected " + std::to_string(identity) + ", " + std::to_string(content) + ", " + std::to_string(built) + " and 0");
+    };
+
+    auto before = ResourceMaterializer::BindlessFacts();
+    const auto linear = check(info, snapshot, "linear");
+    counted(delta(before, ResourceMaterializer::BindlessFacts()), 1u, 0u, 3u, "the first call");
+    require(within(linear, ImageBase, SecondBase) > 1 && within(linear, SecondBase, 0x400000000ull) > 1, "bindless table facts: the linear columns did not split into several runs");
+    require(std::ranges::any_of(linear, [](const Bindless::TableRegistration& registration) { return registration.stride == 64u; }), "bindless table facts: the column of stride 64 kept no stride 64 run");
+    const auto spanning = std::ranges::find_if(linear, [&](const Bindless::TableRegistration& registration) { return registration.stride == 32u && registration.base <= ImageBase + SplitKey * 32ull && ImageBase + SplitKey * 32ull < registration.base + registration.records * 32ull; });
+    require(spanning != linear.end(), "bindless table facts: no run covers the split key");
+    const auto classes = [&](std::uint32_t samplerClass) { return std::ranges::count_if(spanning->uses, [&](const Bindless::TableUse& use) { return use.samplerClass == samplerClass; }); };
+    require(classes(Bindless::NoSamplerClass) == 2 && classes(Bindless::DirectSamplerClass) == 2 && classes(Bindless::TableSamplerClass) > 200, "bindless table facts: a run of the shared table does not hold both images' uses and the table samplers (" + std::to_string(classes(Bindless::NoSamplerClass)) + " plain, " + std::to_string(classes(Bindless::DirectSamplerClass)) + " direct, " + std::to_string(classes(Bindless::TableSamplerClass)) + " table)");
+
+    before = ResourceMaterializer::BindlessFacts();
+    require(check(info, snapshot, "repeated") == linear, "bindless table facts: a repeated call changed the registrations");
+    counted(delta(before, ResourceMaterializer::BindlessFacts()), 4u, 0u, 0u, "a repeated call");
+
+    auto fresh = snapshot;
+    for (auto& column : fresh.tables.tables) {
+        column.codes = SharedValues<std::uint32_t>(column.codes.Copy());
+        column.words = SharedValues<DescriptorValue>(column.words.Copy());
+    }
+    before = ResourceMaterializer::BindlessFacts();
+    require(check(info, fresh, "fresh blocks") == linear, "bindless table facts: equal contents in new blocks changed the registrations");
+    counted(delta(before, ResourceMaterializer::BindlessFacts()), 1u, 3u, 0u, "equal contents in new blocks");
+
+    auto cleared = snapshot;
+    {
+        auto words = cleared.tables.tables[0].words.Copy();
+        words[Records - 1u].availableDwordMask = 0u;
+        cleared.tables.tables[0].words = SharedValues<DescriptorValue>(std::move(words));
+    }
+    before = ResourceMaterializer::BindlessFacts();
+    const auto split = check(info, cleared, "cleared mask");
+    counted(delta(before, ResourceMaterializer::BindlessFacts()), 3u, 0u, 1u, "a cleared record mask");
+    require(std::ranges::any_of(split, [&](const Bindless::TableRegistration& registration) { return registration.stride == 32u && registration.base + registration.records * 32ull == ImageBase + SplitKey * 32ull; }) && std::ranges::any_of(split, [&](const Bindless::TableRegistration& registration) { return registration.stride == 32u && registration.base == ImageBase + (SplitKey + 1u) * 32ull; }), "bindless table facts: clearing the split key's record did not split its run there");
+    require(std::ranges::none_of(split, [&](const Bindless::TableRegistration& registration) { return registration.stride == 32u && registration.base <= ImageBase + SplitKey * 32ull && ImageBase + SplitKey * 32ull < registration.base + registration.records * 32ull; }), "bindless table facts: a run still covers the cleared key");
+
+    auto recoded = snapshot;
+    {
+        auto codes = recoded.tables.tables[2].codes.Copy();
+        codes[5u] = 399u;
+        recoded.tables.tables[2].codes = SharedValues<std::uint32_t>(std::move(codes));
+    }
+    before = ResourceMaterializer::BindlessFacts();
+    require(check(info, recoded, "recoded sampler") != linear, "bindless table facts: a newly referenced sampler record did not reach the registrations");
+    counted(delta(before, ResourceMaterializer::BindlessFacts()), 3u, 0u, 1u, "a changed sampler code");
+
+    const auto second = [&](const std::function<void(ImageTableColumnSnapshot&)>& change) {
+        auto changed = snapshot;
+        change(changed.tables.tables[1]);
+        return changed;
+    };
+    const auto secondRuns = [&](const std::vector<Bindless::TableRegistration>& registrations) { return within(registrations, 0u, ImageBase) + within(registrations, SecondBase, 0x400000000ull); };
+    const auto indirect = second([&](ImageTableColumnSnapshot& column) {
+        column.indirect = true;
+        column.addresses.resize(Keys - 100u);
+        for (std::uint32_t key = 0; key < column.addresses.size(); ++key) {
+            if (key % 50u == 0u) column.addresses[key] = 0u;
+            else if (key >= 2000u && key < 2100u) column.addresses[key] = SecondBase + 2000u * 32ull;
+            else if ((key / 1000u) % 2u == 0u) column.addresses[key] = SecondBase + key * 32ull;
+            else column.addresses[key] = SecondBase + (100000u - key) * 32ull;
+        }
+    });
+    require(secondRuns(check(info, indirect, "indirect")) > 1, "bindless table facts: the indirect column kept no runs");
+    const auto pointer = second([&](ImageTableColumnSnapshot& column) { column.pointer = true; column.stride = 32u; });
+    require(secondRuns(check(info, pointer, "pointer")) > 1, "bindless table facts: the pointer column kept no runs");
+    const auto misaligned = second([&](ImageTableColumnSnapshot& column) { column.pointer = true; column.stride = 32u; column.base += 2u; });
+    require(secondRuns(check(info, misaligned, "misaligned pointer")) == 0, "bindless table facts: the misaligned pointer column kept a run");
+    const auto behind = second([&](ImageTableColumnSnapshot& column) { column.pointer = true; column.stride = 32u; column.base = 32u; column.offset = 0xffffffc0u; });
+    require(secondRuns(check(info, behind, "pointer below its base")) > 0, "bindless table facts: the pointer column read below its base kept no runs");
+    const auto narrow = second([&](ImageTableColumnSnapshot& column) { column = imageColumn(SecondBase, 4096u, 16u, 333u); });
+    const auto narrowRuns = check(info, narrow, "stride 16");
+    require(secondRuns(narrowRuns) > 3000 && std::ranges::all_of(narrowRuns, [](const Bindless::TableRegistration& registration) { return registration.stride == 32u; }), "bindless table facts: the column of stride 16 did not keep one run per record at the descriptor stride");
+    const auto uneven = second([&](ImageTableColumnSnapshot& column) { column = imageColumn(SecondBase, 4096u, 34u, 333u); });
+    require(secondRuns(check(info, uneven, "stride 34")) > 1, "bindless table facts: the column of stride 34 kept no runs");
+    const auto halves = second([&](ImageTableColumnSnapshot& column) { column.dwords = 4u; });
+    require(check(info, halves, "4 dwords") != check(info, snapshot, "8 dwords"), "bindless table facts: reading 4 dwords of the same records did not change the runs");
+    const auto bounded = second([&](ImageTableColumnSnapshot& column) { column.size /= 2u; column.addend = 8u; column.offset = 3u; });
+    require(secondRuns(check(info, bounded, "bounded")) > 1, "bindless table facts: the bounded column kept no runs");
+    for (const std::uint32_t dwords : {0u, 9u}) {
+        const auto skipped = second([&](ImageTableColumnSnapshot& column) { column.dwords = dwords; });
+        require(secondRuns(check(info, skipped, std::to_string(dwords) + " dwords")) == 0, "bindless table facts: a column of " + std::to_string(dwords) + " dwords kept a run");
+    }
+    const auto faulted = second([&](ImageTableColumnSnapshot& column) { column.fault = 1u; });
+    require(secondRuns(check(info, faulted, "faulted")) == 0, "bindless table facts: a faulted column kept a run");
+    auto noSamplers = snapshot;
+    noSamplers.tables.tables[2].fault = 1u;
+    require(std::ranges::none_of(check(info, noSamplers, "faulted sampler column"), [](const Bindless::TableRegistration& registration) { return std::ranges::any_of(registration.uses, [](const Bindless::TableUse& use) { return use.samplerClass == Bindless::TableSamplerClass; }); }), "bindless table facts: a faulted sampler column still gave table samplers");
+    auto outside = info;
+    outside.images[2].table = 7u;
+    require(secondRuns(check(outside, snapshot, "table outside the snapshot")) == 0, "bindless table facts: an image whose table is outside the snapshot kept a run");
+
+    const auto firstReference = ResourceMaterializer::BindlessTablesReference(info, Stage, snapshot);
+    const auto secondReference = ResourceMaterializer::BindlessTablesReference(info, Stage, cleared);
+    std::atomic<std::uint32_t> wrong{0};
+    std::vector<std::thread> threads;
+    for (std::uint32_t thread = 0; thread < 4u; ++thread) {
+        threads.emplace_back([&, thread] {
+            for (std::uint32_t call = 0; call < 50u; ++call) {
+                const bool odd = (call + thread) % 2u != 0u;
+                if (ResourceMaterializer::BindlessTables(info, Stage, odd ? cleared : snapshot) != (odd ? secondReference : firstReference)) wrong.fetch_add(1u);
+            }
+        });
+    }
+    for (auto& thread : threads) thread.join();
+    require(wrong.load() == 0u, "bindless table facts: " + std::to_string(wrong.load()) + " of 200 calls on four threads differ from the key walk");
+    require(ResourceMaterializer::BindlessFacts().mismatches == 0u, "bindless table facts: the verification counted mismatches");
 }
 
 void verifyDescriptorPhis() {
@@ -15237,6 +15448,11 @@ int main(int argc, char** argv) {
             verifySplitWaterfallImageTable();
             verifyBindlessHeapLowering();
             std::cout << "Image table keys, maps, records and registration passed\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--bindless-facts") {
+            verifyBindlessTableFacts();
+            std::cout << "Bindless table registrations built from cached column facts equal the key walk for every layout, and the cache reuses, aliases and rebuilds facts as the blocks say\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--registered-view-churn") {

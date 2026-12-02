@@ -60,6 +60,13 @@ struct ImageTableReuseCounts {
     std::uint64_t columnHits = 0;
 };
 
+struct BindlessFactsCounts {
+    std::uint64_t identityHits = 0;
+    std::uint64_t contentHits = 0;
+    std::uint64_t built = 0;
+    std::uint64_t mismatches = 0;
+};
+
 struct RuntimeImageModeMatch {
     std::optional<std::uint32_t> mode;
     ImageTableAbi::PoisonReason reason = ImageTableAbi::PoisonReason::InvalidFormat;
@@ -107,6 +114,8 @@ public:
     static void RegisterBindlessInterfaces(const ShaderInfo& info, IrShaderStage stage);
     static std::shared_ptr<const BindlessInterface> FindBindlessInterface(std::uint64_t id);
     static std::vector<BindlessImageAbi::TableRegistration> BindlessTables(const ShaderInfo& info, IrShaderStage stage, const ResourceSnapshot& snapshot);
+    static std::vector<BindlessImageAbi::TableRegistration> BindlessTablesReference(const ShaderInfo& info, IrShaderStage stage, const ResourceSnapshot& snapshot);
+    static BindlessFactsCounts BindlessFacts();
     [[nodiscard]] IrResourcePlan ExtractPlan(const IrProgram& program) const;
     static void CompactPlan(IrResourcePlan& plan);
     void Materialize(const IrResourcePlan& program, const SrtRuntime& runtime, ResourceSnapshot& snapshot) const;
