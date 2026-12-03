@@ -1772,9 +1772,24 @@ int runRecordedSpecialization() {
     auto vertex = bound.request;
     vertex.shader.stage = ShaderStage::Vertex;
     require(refusal(vertex, {atUse.moduleSpecialization, RecordedBindingsOf(atUse), static_cast<std::uint32_t>(atUse.pushConstants.size())}) == RecordedRefusal::NotCompute, "a graphics request was not refused");
+    const auto& zero = atUse.moduleSpecialization->classes;
+    require(zero.size() == ShaderVertexStageInfo::MaxResources && std::ranges::all_of(zero, [](std::uint32_t value) { return value == 0u; }), "the dispatch's compute module was not specialized with one zero class per resource");
+    ShaderDiskCache::Flush();
+    const auto storedBefore = specializedEntries().size();
+    const auto specializedBefore = SpecializedWordsTotals().specializations;
+    auto unseen = *atUse.moduleSpecialization;
+    unseen.constants.push_back({0x7ffffff1u, 1u});
+    auto marked = unseen;
+    marked.classes.front() = 1u;
+    require(refusal(bound.request, {std::make_shared<const ModuleSpecialization>(marked), RecordedBindingsOf(atUse), static_cast<std::uint32_t>(atUse.pushConstants.size())}) == RecordedRefusal::Classes, "a record with a class no compute dispatch passes was not refused by its classes");
+    auto shorter = unseen;
+    shorter.classes.pop_back();
+    require(refusal(bound.request, {std::make_shared<const ModuleSpecialization>(shorter), RecordedBindingsOf(atUse), static_cast<std::uint32_t>(atUse.pushConstants.size())}) == RecordedRefusal::Classes, "a record with fewer classes than resources was not refused by its classes");
+    ShaderDiskCache::Flush();
+    require(specializedEntries().size() == storedBefore && SpecializedWordsTotals().specializations == specializedBefore, "a record refused by its classes specialized or stored a module");
     ShaderDiskCache::Flush();
     removeCacheDirectory(directory);
-    std::cout << "a recorded specialization materializes the dispatch's module, constants and binding shape, and missing IDs, other shapes, other push use and graphics stages are refused\n";
+    std::cout << "a recorded specialization materializes the dispatch's module, constants and binding shape, and missing IDs, other shapes, other push use, classes other than the compute zero classes and graphics stages are refused\n";
     return 0;
 }
 

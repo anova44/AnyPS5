@@ -3545,6 +3545,8 @@ RecordedMaterialization MaterializeRecordedSpecialization(const RecompileRequest
         if (!declaresRecordedIds(artifact.spirv.Words(), {})) return refuse(RecordedRefusal::SpecializationIds);
         result->spirv = artifact.spirv;
     } else {
+        const auto& classes = recorded.module->classes;
+        if (classes.size() != ShaderVertexStageInfo::MaxResources || std::ranges::any_of(classes, [](std::uint32_t value) { return value != 0u; })) return refuse(RecordedRefusal::Classes);
         if (!declaresRecordedIds(artifact.spirv.Words(), recorded.module->constants)) return refuse(RecordedRefusal::SpecializationIds);
         auto specialized = specializeModule(artifact, recorded.module->classes, recorded.module->constants, request.target, &planCountersFor(ShaderStage::Compute, artifact.spirv.size()));
         const auto& module = specialized.module;

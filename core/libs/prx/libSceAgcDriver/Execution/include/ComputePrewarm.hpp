@@ -52,6 +52,7 @@ struct Counters {
     std::uint64_t refusedIds = 0;
     std::uint64_t refusedShape = 0;
     std::uint64_t refusedPush = 0;
+    std::uint64_t refusedClasses = 0;
     std::uint64_t failed = 0;
     std::uint64_t refusedAtUse = 0;
     std::uint64_t unattributed = 0;

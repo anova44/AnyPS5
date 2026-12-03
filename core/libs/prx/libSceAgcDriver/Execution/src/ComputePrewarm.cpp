@@ -138,6 +138,7 @@ struct Atomics {
     std::atomic<std::uint64_t> refusedIds{0};
     std::atomic<std::uint64_t> refusedShape{0};
     std::atomic<std::uint64_t> refusedPush{0};
+    std::atomic<std::uint64_t> refusedClasses{0};
     std::atomic<std::uint64_t> failed{0};
     std::atomic<std::uint64_t> refusedAtUse{0};
     std::atomic<std::uint64_t> unattributed{0};
@@ -281,6 +282,7 @@ public:
         totals.refusedIds = counters.refusedIds.load(std::memory_order_relaxed);
         totals.refusedShape = counters.refusedShape.load(std::memory_order_relaxed);
         totals.refusedPush = counters.refusedPush.load(std::memory_order_relaxed);
+        totals.refusedClasses = counters.refusedClasses.load(std::memory_order_relaxed);
         totals.failed = counters.failed.load(std::memory_order_relaxed);
         totals.refusedAtUse = counters.refusedAtUse.load(std::memory_order_relaxed);
         totals.unattributed = counters.unattributed.load(std::memory_order_relaxed);
@@ -417,9 +419,9 @@ private:
 
 std::string describe(const Counters& counters) {
     char line[768];
-    std::snprintf(line, sizeof(line), "[prewarm] predicted %llu, waiting for their program %llu, queued %llu, running %llu, built %llu, used %llu, unused %llu, present %llu; skipped: %llu specialization ids, %llu binding shape, %llu push constants, %llu failed; refused at use %llu; unattributed results %llu; memory held back %llu times, lowest free %llu MiB, reserved %llu MiB",
+    std::snprintf(line, sizeof(line), "[prewarm] predicted %llu, waiting for their program %llu, queued %llu, running %llu, built %llu, used %llu, unused %llu, present %llu; skipped: %llu specialization ids, %llu binding shape, %llu push constants, %llu classes, %llu failed; refused at use %llu; unattributed results %llu; memory held back %llu times, lowest free %llu MiB, reserved %llu MiB",
                   static_cast<unsigned long long>(counters.predicted), static_cast<unsigned long long>(counters.waiting), static_cast<unsigned long long>(counters.queued), static_cast<unsigned long long>(counters.running), static_cast<unsigned long long>(counters.built), static_cast<unsigned long long>(counters.used), static_cast<unsigned long long>(counters.unused), static_cast<unsigned long long>(counters.present),
-                  static_cast<unsigned long long>(counters.refusedIds), static_cast<unsigned long long>(counters.refusedShape), static_cast<unsigned long long>(counters.refusedPush), static_cast<unsigned long long>(counters.failed), static_cast<unsigned long long>(counters.refusedAtUse), static_cast<unsigned long long>(counters.unattributed), static_cast<unsigned long long>(counters.memoryHeld), static_cast<unsigned long long>(counters.lowestFreeBytes >> 20u), static_cast<unsigned long long>(counters.reservedBytes >> 20u));
+                  static_cast<unsigned long long>(counters.refusedIds), static_cast<unsigned long long>(counters.refusedShape), static_cast<unsigned long long>(counters.refusedPush), static_cast<unsigned long long>(counters.refusedClasses), static_cast<unsigned long long>(counters.failed), static_cast<unsigned long long>(counters.refusedAtUse), static_cast<unsigned long long>(counters.unattributed), static_cast<unsigned long long>(counters.memoryHeld), static_cast<unsigned long long>(counters.lowestFreeBytes >> 20u), static_cast<unsigned long long>(counters.reservedBytes >> 20u));
     return line;
 }
 
@@ -515,6 +517,7 @@ private:
                 case ShaderRecompiler::RecordedRefusal::SpecializationIds: counters.refusedIds.fetch_add(1, std::memory_order_relaxed); return;
                 case ShaderRecompiler::RecordedRefusal::BindingShape: counters.refusedShape.fetch_add(1, std::memory_order_relaxed); return;
                 case ShaderRecompiler::RecordedRefusal::PushConstants: counters.refusedPush.fetch_add(1, std::memory_order_relaxed); return;
+                case ShaderRecompiler::RecordedRefusal::Classes: counters.refusedClasses.fetch_add(1, std::memory_order_relaxed); return;
                 case ShaderRecompiler::RecordedRefusal::NotCompute: counters.failed.fetch_add(1, std::memory_order_relaxed); return;
             }
             const auto& shader = *materialized.result;

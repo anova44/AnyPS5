@@ -102,7 +102,8 @@ enum class RecordedRefusal : std::uint8_t {
     NotCompute,
     SpecializationIds,
     BindingShape,
-    PushConstants
+    PushConstants,
+    Classes
 };
 struct RecordedMaterialization {
     std::shared_ptr<const RecompileResult> result;

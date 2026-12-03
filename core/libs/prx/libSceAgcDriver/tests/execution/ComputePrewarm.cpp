@@ -298,7 +298,7 @@ void PredictTest(bool current) {
         std::puts("compute prewarm prediction: a pipeline the current version recorded is left to the journal");
         return;
     }
-    Require(prewarmed.predicted == 1u && prewarmed.built == 1u && device->ComputePipelinesCreated() == 1u, "an earlier version's record was not prewarmed when its program was offered: " + std::to_string(prewarmed.predicted) + " predicted, " + std::to_string(prewarmed.built) + " built, " + std::to_string(prewarmed.failed) + " failed, " + std::to_string(prewarmed.refusedIds + prewarmed.refusedShape + prewarmed.refusedPush) + " refused");
+    Require(prewarmed.predicted == 1u && prewarmed.built == 1u && device->ComputePipelinesCreated() == 1u, "an earlier version's record was not prewarmed when its program was offered: " + std::to_string(prewarmed.predicted) + " predicted, " + std::to_string(prewarmed.built) + " built, " + std::to_string(prewarmed.failed) + " failed, " + std::to_string(prewarmed.refusedIds + prewarmed.refusedShape + prewarmed.refusedPush + prewarmed.refusedClasses) + " refused");
     Dispatch(*device, program, atUse, compute, "the dispatch through the predicted pipeline");
     Require(device->ComputePipelinesCreated() == 1u && AgcDriver::ComputePrewarm::Totals().used == 1u, "the dispatch did not use the predicted pipeline");
     std::puts("compute prewarm prediction: an earlier version's record is built in the background and used by the dispatch");
@@ -377,7 +377,7 @@ void PrecompileTest() {
         Require(listed.programs == 1u && listed.predictions == 1u, "the precompile list does not name the one recorded program and pipeline");
         const auto summary = AgcDriver::ComputePrewarm::Precompile(device, {2u, std::uint64_t{0}, false});
         Require(summary.programsPrepared == 1u && summary.programsFailed == 0u && summary.programsOtherTarget == 0u, "the recorded program was not prepared from its request");
-        Require(summary.counters.built == 1u && summary.counters.failed == 0u && summary.counters.refusedIds + summary.counters.refusedShape + summary.counters.refusedPush == 0u && device.ComputePipelinesCreated() == 1u, "the precompile did not build the recorded pipeline: " + std::to_string(summary.counters.built) + " built, " + std::to_string(summary.counters.failed) + " failed");
+        Require(summary.counters.built == 1u && summary.counters.failed == 0u && summary.counters.refusedIds + summary.counters.refusedShape + summary.counters.refusedPush + summary.counters.refusedClasses == 0u && device.ComputePipelinesCreated() == 1u, "the precompile did not build the recorded pipeline: " + std::to_string(summary.counters.built) + " built, " + std::to_string(summary.counters.failed) + " failed");
         AgcDriver::ComputePrewarm::Flush();
         Require(std::ranges::none_of(Manifest::Read(Manifest::DefaultPath()).pipelines, [](const Manifest::PipelineRecord& record) { return record.sourceVersion == ShaderRecompiler::ShaderDiskCache::SourceVersion(); }), "the precompile recorded a pipeline no dispatch used");
     }

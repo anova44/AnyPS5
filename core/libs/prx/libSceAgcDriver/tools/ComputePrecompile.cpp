@@ -136,7 +136,7 @@ std::vector<std::filesystem::path> EarlierFolders(const std::filesystem::path& r
 }
 
 void PrintCounters(const char* what, const Prewarm::Counters& counters) {
-    std::printf("%s: %llu predicted, %llu built, %llu already present, %llu refused by specialization ids, %llu by binding shape, %llu by push constants, %llu failed, memory held back %llu times\n", what, static_cast<unsigned long long>(counters.predicted), static_cast<unsigned long long>(counters.built), static_cast<unsigned long long>(counters.present), static_cast<unsigned long long>(counters.refusedIds), static_cast<unsigned long long>(counters.refusedShape), static_cast<unsigned long long>(counters.refusedPush), static_cast<unsigned long long>(counters.failed), static_cast<unsigned long long>(counters.memoryHeld));
+    std::printf("%s: %llu predicted, %llu built, %llu already present, %llu refused by specialization ids, %llu by binding shape, %llu by push constants, %llu by classes, %llu failed, memory held back %llu times\n", what, static_cast<unsigned long long>(counters.predicted), static_cast<unsigned long long>(counters.built), static_cast<unsigned long long>(counters.present), static_cast<unsigned long long>(counters.refusedIds), static_cast<unsigned long long>(counters.refusedShape), static_cast<unsigned long long>(counters.refusedPush), static_cast<unsigned long long>(counters.refusedClasses), static_cast<unsigned long long>(counters.failed), static_cast<unsigned long long>(counters.memoryHeld));
 }
 
 int Run(const Options& options) {
