@@ -1635,6 +1635,68 @@ void ReportPipelineJournal() {
                                          static_cast<unsigned long long>(totals.recordedGraphics), static_cast<unsigned long long>(totals.recordedCompute), static_cast<unsigned long long>(totals.recordedModules), static_cast<double>(totals.writtenBytes) / (1024.0 * 1024.0), static_cast<unsigned long long>(totals.writeFailures), static_cast<unsigned long long>(totals.evictedRecords), static_cast<double>(totals.evictedBytes) / (1024.0 * 1024.0));
 }
 
+std::optional<JournaledComputeSummary> ReadJournalComputeModules(const std::filesystem::path& path, const std::function<void(const JournaledCompute&)>& visit) {
+    const JournalFile file(path);
+    if (!file.Open() || file.Size() < sizeof(FileHeader)) return std::nullopt;
+    FileHeader header;
+    if (!file.ReadValue(0, header) || header.magic != FileMagic || header.format != FileFormat || header.runtimeAbi != ShaderRecompiler::RuntimeAbi::Version) return std::nullopt;
+    JournaledComputeSummary summary;
+    summary.sourceVersion = header.sourceVersion;
+    std::map<ShaderRecompiler::PipelineIdentity, LoadedModule> modules;
+    std::vector<std::pair<ShaderRecompiler::PipelineIdentity, bool>> records;
+    std::set<std::uint64_t> seen;
+    const auto size = file.Size();
+    std::uint64_t cursor = padded(sizeof(FileHeader));
+    std::vector<std::byte> bytes;
+    while (cursor + sizeof(RecordHeader) <= size) {
+        RecordHeader record;
+        if (!file.ReadValue(cursor, record)) break;
+        const auto payloadOffset = cursor + sizeof(RecordHeader);
+        if (record.kind == 0u || record.kind > ComputeRecord || record.payloadBytes > size - payloadOffset) break;
+        const auto end = padded(payloadOffset + record.payloadBytes);
+        if (end > size) break;
+        if (record.kind == ModuleRecord) {
+            if (record.payloadBytes < ModuleHeaderBytes) break;
+            std::array<std::byte, 20> prefix{};
+            if (!file.Read(payloadOffset, prefix)) break;
+            ShaderRecompiler::PipelineIdentity identity;
+            std::uint32_t stage = 0;
+            std::memcpy(&identity.low, prefix.data(), sizeof(identity.low));
+            std::memcpy(&identity.high, prefix.data() + 8, sizeof(identity.high));
+            std::memcpy(&stage, prefix.data() + 16, sizeof(stage));
+            if (static_cast<ShaderRecompiler::ShaderStage>(stage) == ShaderRecompiler::ShaderStage::Compute) modules.emplace(identity, LoadedModule{ShaderRecompiler::ShaderStage::Compute, payloadOffset, record.payloadBytes, record.payloadHash, 0u});
+        } else if (record.kind == ComputeRecord) {
+            bytes.resize(static_cast<std::size_t>(record.payloadBytes));
+            if (!file.Read(payloadOffset, bytes) || ShaderRecompiler::HashBytes(bytes) != record.payloadHash) break;
+            Reader reader(bytes);
+            ShaderRecompiler::PipelineIdentity identity;
+            identity.low = reader.U64();
+            identity.high = reader.U64();
+            const bool pushConstants = reader.Bool();
+            if (reader.Done() && seen.insert(record.payloadHash).second) records.emplace_back(identity, pushConstants);
+        }
+        cursor = end;
+    }
+    for (std::size_t order = 0; order < records.size(); ++order) {
+        const auto& [identity, pushConstants] = records[order];
+        const auto found = modules.find(identity);
+        if (found == modules.end()) {
+            ++summary.modulesMissing;
+            continue;
+        }
+        std::vector<std::byte> payload(static_cast<std::size_t>(found->second.payloadBytes));
+        std::vector<std::byte> module;
+        auto result = std::make_shared<ShaderRecompiler::RecompileResult>();
+        if (!file.Read(found->second.payloadOffset, payload) || ShaderRecompiler::HashBytes(payload) != found->second.payloadHash || !expandModule(payload, module) || !ShaderRecompiler::ShaderDiskCache::DecodeResult(module, *result) || !(DescribedPipelineIdentity(*result) == identity)) {
+            ++summary.modulesMissing;
+            continue;
+        }
+        ++summary.computeRecords;
+        visit({order, identity, pushConstants, std::move(result)});
+    }
+    return summary;
+}
+
 std::uint64_t PipelineJournalDeviceFingerprint(const VkPhysicalDeviceProperties& properties) {
     std::array<std::uint32_t, 7> words{properties.vendorID, properties.deviceID, properties.driverVersion, 0u, 0u, 0u, 0u};
     static_assert(VK_UUID_SIZE == 16);

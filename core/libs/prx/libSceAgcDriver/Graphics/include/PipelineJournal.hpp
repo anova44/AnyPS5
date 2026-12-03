@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -82,6 +83,21 @@ void RecordGraphicsPipeline(const GraphicsPipelineRecipe& recipe, std::span<cons
 void RecordComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants);
 void FlushPipelineJournal();
 void ReportPipelineJournal();
+
+struct JournaledCompute {
+    std::uint64_t order = 0;
+    ShaderRecompiler::PipelineIdentity identity;
+    bool pushConstants = false;
+    std::shared_ptr<const ShaderRecompiler::RecompileResult> module;
+};
+
+struct JournaledComputeSummary {
+    std::uint64_t sourceVersion = 0;
+    std::uint64_t computeRecords = 0;
+    std::uint64_t modulesMissing = 0;
+};
+
+[[nodiscard]] std::optional<JournaledComputeSummary> ReadJournalComputeModules(const std::filesystem::path& path, const std::function<void(const JournaledCompute&)>& visit);
 
 // Cancel stops the threads taking further entries (the pipeline each is building completes);
 // Wait joins them. A device cancels its replay before it is replaced or destroyed.

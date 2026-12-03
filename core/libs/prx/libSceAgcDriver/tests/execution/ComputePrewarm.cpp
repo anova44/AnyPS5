@@ -11,6 +11,7 @@
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "../NarrowConstantStoreFixture.hpp"
 #include "Optimization/ResourceProgram.hpp"
+#include "ControlFlow/RequestSerializer.hpp"
 #include "Recompiler.hpp"
 #include "ShaderDiskCache.hpp"
 #include "VulkanTestDevice.hpp"
@@ -303,6 +304,43 @@ void PredictTest(bool current) {
     std::puts("compute prewarm prediction: an earlier version's record is built in the background and used by the dispatch");
 }
 
+void ImportTest(const std::filesystem::path& directory) {
+    Block compute(BlockBytes);
+    const auto device = OpenVulkanTestDevice();
+    Require(device != nullptr, "the device could not be opened");
+    device->WaitForPipelineJournalReplay();
+    ComputeProgram program(*device, compute);
+    const auto handle = ShaderRecompiler::PrepareShader(program.request);
+    AgcDriver::ComputePrewarm::Offer(program.request, handle);
+    const auto atUse = ShaderRecompiler::Recompile(program.request);
+    Require(atUse.moduleSpecialization != nullptr, "the dispatch's result does not name the constants its module was specialized with");
+    Dispatch(*device, program, atUse, compute, "the recorded dispatch");
+    ShaderRecompiler::ShaderDiskCache::Flush();
+    AgcDriver::Graphics::FlushPipelineJournal();
+    AgcDriver::ComputePrewarm::Flush();
+    const auto key = AgcDriver::ComputePrewarm::KeyOf(program.request);
+    const auto live = Manifest::Read(Manifest::DefaultPath());
+    const auto recorded = std::ranges::find_if(live.pipelines, [&](const Manifest::PipelineRecord& record) { return record.key == key; });
+    Require(recorded != live.pipelines.end(), "the dispatch was not recorded in the manifest");
+    const auto target32 = device->ComputeTarget(32u);
+    const auto target64 = device->ComputeTarget(64u);
+    const auto manifest = directory / "imported.manifest";
+    const auto summary = AgcDriver::ComputePrewarm::ImportVersionFolder(ShaderRecompiler::ShaderDiskCache::EntryDirectory(), manifest, &target32, &target64);
+    Require(summary.has_value() && summary->sourceVersion == ShaderRecompiler::ShaderDiskCache::SourceVersion() && summary->journalPipelines == 1u && summary->linkedPipelines == 1u && summary->programRecords >= 1u, "the version folder was not imported: " + (summary.has_value() ? std::to_string(summary->journalPipelines) + " journaled, " + std::to_string(summary->linkedPipelines) + " linked, " + std::to_string(summary->specializedEntries) + " specialized entries, " + std::to_string(summary->variantEntries) + " variant entries, " + std::to_string(summary->programRecords) + " programs, " + std::to_string(summary->programsUnparsed) + " unparsed" : std::string("no journal")));
+    const auto imported = Manifest::Read(manifest);
+    const auto pipeline = std::ranges::find_if(imported.pipelines, [&](const Manifest::PipelineRecord& record) { return record.key == key; });
+    Require(pipeline != imported.pipelines.end(), "the import did not attribute the journaled pipeline to its program");
+    Require(pipeline->Specialized() == recorded->Specialized() && pipeline->classes == recorded->classes && pipeline->constants == recorded->constants && pipeline->bindings == recorded->bindings && pipeline->pushBytes == recorded->pushBytes && pipeline->identity == recorded->identity && pipeline->spirvWords == recorded->spirvWords, "the imported pipeline record differs from the one the dispatch recorded");
+    const auto rebuiltProgram = std::ranges::find_if(imported.programs, [&](const Manifest::ProgramRecord& record) { return record.key == key; });
+    Require(rebuiltProgram != imported.programs.end() && (rebuiltProgram->flags & Manifest::ProgramReconstructed) != 0u && !rebuiltProgram->request.empty(), "the import did not rebuild the program's request");
+    auto rebuilt = ShaderRecompiler::RequestSerializer{}.Deserialize(rebuiltProgram->request);
+    rebuilt.request.target = target32;
+    Require(AgcDriver::ComputePrewarm::KeyOf(rebuilt.request) == key, "the rebuilt request has another program key");
+    const auto again = AgcDriver::ComputePrewarm::ImportVersionFolder(ShaderRecompiler::ShaderDiskCache::EntryDirectory(), manifest, &target32, &target64);
+    Require(again.has_value() && again->pipelineRecords == 0u && Manifest::Read(manifest).pipelines.size() == imported.pipelines.size(), "a second import of the same folder wrote its records again");
+    std::puts("compute prewarm import: a version folder's journal and cache entries give the recorded pipeline and its program's request");
+}
+
 void SetEnvironment(const char* name, const std::string& value) {
 #ifdef _WIN32
     _putenv_s(name, value.c_str());
@@ -342,6 +380,7 @@ int main(int argc, char** argv) {
         else if (mode == "--await-prewarming") AwaitPrewarmingTest();
         else if (mode == "--predict") PredictTest(false);
         else if (mode == "--predict-current") PredictTest(true);
+        else if (mode == "--import") ImportTest(directory);
         else AdoptionTest();
         return 0;
     } catch (const std::exception& error) {

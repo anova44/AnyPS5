@@ -65,6 +65,19 @@ struct Counters {
 
 [[nodiscard]] Counters Totals();
 
+struct ImportSummary {
+    std::uint64_t sourceVersion = 0;
+    std::uint64_t journalPipelines = 0;
+    std::uint64_t linkedPipelines = 0;
+    std::uint64_t pipelineRecords = 0;
+    std::uint64_t programRecords = 0;
+    std::uint64_t programsUnparsed = 0;
+    std::uint64_t specializedEntries = 0;
+    std::uint64_t variantEntries = 0;
+};
+
+[[nodiscard]] std::optional<ImportSummary> ImportVersionFolder(const std::filesystem::path& folder, const std::filesystem::path& manifest, const ShaderRecompiler::SpirvTarget* computeTarget32, const ShaderRecompiler::SpirvTarget* computeTarget64);
+
 }
 
 }
