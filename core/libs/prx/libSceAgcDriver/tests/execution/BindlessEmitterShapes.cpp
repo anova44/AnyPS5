@@ -137,6 +137,13 @@ void UniformProbes(AgcDriver::VulkanDevice& device) {
     Require(on.words < off.words, "uniform bindless probes: the module did not shrink (" + std::to_string(on.words) + " words, " + std::to_string(off.words) + " with the switch at 0)");
 }
 
+void MergedImageModes(AgcDriver::VulkanDevice& device) {
+    const auto [on, off] = Both(device, "APS5_SPIRV_MERGE_IMAGE_MODES");
+    Require(on.Of(spv::OpImageSampleExplicitLod) < off.Of(spv::OpImageSampleExplicitLod), "merged image modes: the packed integer conversion modes of a sampled table image still sampled once each (" + Shapes(on, off, spv::OpImageSampleExplicitLod) + ")");
+    Require(on.Of(spv::OpCompositeConstruct) < off.Of(spv::OpCompositeConstruct), "merged image modes: the converted components were packed into a vector once per output component (" + Shapes(on, off, spv::OpCompositeConstruct) + ")");
+    Require(on.words < off.words, "merged image modes: the module did not shrink (" + std::to_string(on.words) + " words, " + std::to_string(off.words) + " with the switch at 0)");
+}
+
 }
 
 int main() {
@@ -149,6 +156,7 @@ int main() {
             return VulkanTestSkipped;
         }
         UniformProbes(*device);
+        MergedImageModes(*device);
         std::cout << "bindless emitter shapes tests passed\n";
         return 0;
     } catch (const std::exception& error) {

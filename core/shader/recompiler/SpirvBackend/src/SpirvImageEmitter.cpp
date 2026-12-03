@@ -94,6 +94,26 @@ std::uint32_t RuntimeSwizzledComponent(SpirvEmitterState& state, const SpirvSwiz
     return Select(state, u32, selector.channel, picked, Select(state, u32, selector.one, one, ConstantU32(state, 0u)));
 }
 
+std::uint32_t RuntimeSwizzledTexel(SpirvEmitterState& state, std::uint32_t resource, const std::array<std::uint32_t, 4>& components, std::uint32_t one) {
+    const auto u32 = TypeU32(state);
+    const auto vector = state.module.AllocateId();
+    state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4), vector, components[0], components[1], components[2], components[3]);
+    std::array<std::uint32_t, 4> selected{};
+    for (std::uint32_t component = 0; component < 4u; component++) {
+        const auto selector = SwizzleSelectorOf(state, resource, component);
+        const auto picked = state.module.AllocateId();
+        state.module.AddFunction(spv::OpVectorExtractDynamic, u32, picked, vector, selector.index);
+        selected[component] = Select(state, u32, selector.channel, picked, Select(state, u32, selector.one, one, ConstantU32(state, 0u)));
+    }
+    const auto result = state.module.AllocateId();
+    state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4), result, selected[0], selected[1], selected[2], selected[3]);
+    return result;
+}
+
+bool RuntimeSwizzleMode(const ImageResource& mode) {
+    return mode.conversionFormat != IrBufferFormat::Invalid || mode.depthBits || mode.constantSwizzle || (mode.emulatedCompare & EmulatedCompare::Enabled) != 0u;
+}
+
 std::uint32_t EffectiveDmask(const MemoryInfo& mem) {
     return mem.dmask != 0u ? mem.dmask : 1u;
 }
@@ -743,9 +763,15 @@ std::optional<std::array<ConversionComponent, 4>> DataDrivenConversion(const Ima
     return components;
 }
 
-bool MergedConversionModes(const IrValue& inst, const MemoryInfo& memory, const ImageResource& a, const ImageResource& b) {
-    if (inst.Opcode() != IrOpcode::ImageRead || memory.dataBits != 32u || memory.imagePacked || memory.imageByElements != 0u || a.table == NoTable || a.conversionFormat == b.conversionFormat) return false;
+bool RawSampledConversion(const ImageResource& mode) {
+    return !mode.constantSwizzle && !IsConvertedUnormTextureFormat(mode.conversionFormat) && ImageConversionFormat(mode).type == SpirvFormatComponentType::Uint;
+}
+
+bool MergedConversionModes(const IrValue& inst, const MemoryInfo& memory, const ImageResource& a, const ImageResource& b, bool samples) {
+    const bool sample = samples && inst.Opcode() == IrOpcode::ImageSampleRaw && (memory.imageSampleFlags & RdnaImageSampleFlagCompare) == 0u;
+    if ((inst.Opcode() != IrOpcode::ImageRead && !sample) || memory.dataBits != 32u || memory.imagePacked || memory.imageByElements != 0u || a.table == NoTable || a.conversionFormat == b.conversionFormat) return false;
     if (!DataDrivenConversion(a).has_value() || !DataDrivenConversion(b).has_value()) return false;
+    if (sample && (!RawSampledConversion(a) || !RawSampledConversion(b))) return false;
     auto left = a;
     auto right = b;
     left.conversionFormat = IrBufferFormat::Invalid;
@@ -823,6 +849,7 @@ std::uint32_t UnpackConversionModes(SpirvValueEmitContext& ctx, const ImageEmitA
         components[component] = value;
     }
     const auto one = choose(ones);
+    if (state.mergeImageModes) return RuntimeSwizzledTexel(state, access.mem.resource, components, one);
     std::uint32_t selected[4] = {};
     for (std::uint32_t component = 0; component < 4u; component++) {
         selected[component] = RuntimeSwizzledComponent(state, SwizzleSelectorOf(state, access.mem.resource, component), components, one);
@@ -879,6 +906,7 @@ std::uint32_t ExpandFmaskTexel(SpirvEmitterState& state, const ImageEmitAccess& 
     replicatedLow = Binary(state, spv::OpBitwiseOr, u32, replicatedLow, Binary(state, spv::OpShiftLeftLogical, u32, replicatedLow, secondReplicationShift));
     const auto wide = Binary(state, spv::OpUGreaterThan, TypeBool(state), samples, ConstantU32(state, 8u));
     const std::array<std::uint32_t, 4> components{replicatedLow, expandedHigh, Select(state, u32, wide, replicatedLow, ConstantU32(state, 0u)), Select(state, u32, wide, expandedHigh, ConstantU32(state, 0u))};
+    if (state.mergeImageModes) return RuntimeSwizzledTexel(state, resource, components, ConstantU32(state, 1u));
     std::uint32_t selected[4] = {};
     for (std::uint32_t component = 0; component < 4u; component++) selected[component] = RuntimeSwizzledComponent(state, SwizzleSelectorOf(state, resource, component), components, ConstantU32(state, 1u));
     const auto result = state.module.AllocateId();
@@ -916,6 +944,7 @@ std::uint32_t UnpackImageTexel(SpirvValueEmitContext& ctx, const ImageEmitAccess
     for (std::uint32_t component = info.componentCount; component < 4u; component++) {
         components[component] = components[component % info.componentCount];
     }
+    if (state.mergeImageModes) return RuntimeSwizzledTexel(state, access.mem.resource, components, ConstantU32(state, FormattedConstantBits(info, SpirvFormattedSourceKind::One)));
     std::uint32_t selected[4] = {};
     for (std::uint32_t component = 0; component < 4u; component++) {
         selected[component] = RuntimeSwizzledComponent(state, SwizzleSelectorOf(state, access.mem.resource, component), components, ConstantU32(state, FormattedConstantBits(info, SpirvFormattedSourceKind::One)));
@@ -4128,7 +4157,7 @@ void EmitImage(SpirvValueEmitContext& ctx, const IrValue& inst) {
         if (base.table != NoTable && !TableModeEmitted(modes[index])) continue;
         std::uint32_t reused = 0u;
         const auto oneCase = [&](std::uint32_t prev) {
-            return SameImageModeForInstruction(inst, memory, modes[prev], modes[index]) || (tables && MergedConversionModes(inst, memory, modes[prev], modes[index]));
+            return SameImageModeForInstruction(inst, memory, modes[prev], modes[index]) || (tables && MergedConversionModes(inst, memory, modes[prev], modes[index], state.mergeImageModes));
         };
         for (std::uint32_t prev = 0u; prev < index; ++prev) {
             if (emitLabel[prev] && oneCase(prev)) {
@@ -4147,6 +4176,17 @@ void EmitImage(SpirvValueEmitContext& ctx, const IrValue& inst) {
         words.insert(words.end(), {index, labels[index]});
     }
     SpirvOutline outline(state);
+    const bool swizzled = inst.Opcode() != IrOpcode::ImageQueryDimensions && inst.Opcode() != IrOpcode::ImageQueryLod && imageInfo.access != ImageAccess::Atomic;
+    if (state.mergeImageModes && swizzled && state.tableAccess.active && state.tableAccess.bindless && state.tableAccess.dword3 != 0u && state.tableAccess.swizzle[0].selector == 0u) {
+        std::size_t swizzledCases = 0u;
+        for (std::uint32_t index = 0u; index < modes.size(); ++index) {
+            if (emitLabel[index] && RuntimeSwizzleMode(modes[index])) ++swizzledCases;
+        }
+        for (std::uint32_t component = 0u; swizzledCases > 1u && component < state.tableAccess.swizzle.size(); ++component) {
+            const auto selector = Binary(state, spv::OpBitwiseAnd, TypeU32(state), Binary(state, spv::OpShiftRightLogical, TypeU32(state), state.tableAccess.dword3, ConstantU32(state, component * 3u)), ConstantU32(state, 7u));
+            state.tableAccess.swizzle[component] = DecodeSwizzleSelector(state, selector);
+        }
+    }
     std::vector<std::uint32_t> incoming;
     if (undefined != 0u) {
         state.module.AddFunction(spv::OpUndef, TypeId(state, inst.Type()), undefined);

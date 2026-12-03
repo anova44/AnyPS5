@@ -301,6 +301,7 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     state.emitPeepholes = SwitchedOn(std::getenv("APS5_SPIRV_EMIT_PEEPHOLES"));
     state.laneIdOnce = SwitchedOn(std::getenv("APS5_SPIRV_LANE_ID_ONCE"));
     state.uniformBindlessProbes = SwitchedOn(std::getenv("APS5_SPIRV_UNIFORM_BINDLESS_PROBES"));
+    state.mergeImageModes = SwitchedOn(std::getenv("APS5_SPIRV_MERGE_IMAGE_MODES"));
     if (target.largePixelFunctionLdsBuffer && program.Resources().stage == IrShaderStage::Pixel && state.requirements.functionLds && state.requirements.functionLdsDwords > target.pixelFunctionStorageDwords) {
         state.pixelFunctionLdsBuffer = true;
         state.requirements.subgroupLocalInvocationId = true;
