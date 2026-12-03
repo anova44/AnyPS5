@@ -2136,6 +2136,7 @@ std::vector<PipelineSpecializationConstant> currentRecordedConstants(const Compi
         current.push_back(constant);
         if (const auto image = imageModeOf(constant.id); nullImages && !guarded && image.has_value()) current.push_back({NullImageGuardBase + *image, 0u});
     }
+    if (declaredSpecializations(variant.artifact.spirv.Words()).srtGuardsLive && std::ranges::none_of(current, [](const PipelineSpecializationConstant& constant) { return constant.id == SrtGuardsLive; })) current.push_back({SrtGuardsLive, 0u});
     return current;
 }
 

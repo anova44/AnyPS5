@@ -14266,6 +14266,39 @@ void verifyGuardedDirectRoot() {
 #endif
 }
 
+void verifySrtGateRecordedSpecialization() {
+    using namespace ShaderRecompiler;
+    alignas(256) static std::array<std::uint32_t, 64> output{};
+    alignas(256) static std::array<std::uint32_t, 16> root{};
+    static std::uint32_t payload = 0x3f800000u;
+    const auto outputAddress = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(output.data()));
+    const auto payloadAddress = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(&payload));
+    root = {static_cast<std::uint32_t>(outputAddress), static_cast<std::uint32_t>((outputAddress >> 32u) & 0xffffu), static_cast<std::uint32_t>(sizeof(output)), 0x30027facu, 1u, 0u, static_cast<std::uint32_t>(payloadAddress), static_cast<std::uint32_t>(payloadAddress >> 32u)};
+    const std::vector<std::uint32_t> branchCode{0xf4080100u, 0xfa000000u, 0xf4000200u, 0xfa000010u, 0xf4040280u, 0xfa000018u, 0xbe8c03ffu, 0x11111111u,
+        0xbf8cc07fu, 0xbf068008u, 0xbf850003u, 0xf4000305u, 0xfa000000u, 0xbf8cc07fu, 0x7e02020cu, 0x34040082u, 0xe0701000u, 0x80010102u, 0xbf810000u};
+    if (!PipelineSpecialization::SrtGuardGate()) {
+        std::cout << "SRT gate recorded specialization: skipped, APS5_SPIRV_SRT_GATE is 0\n";
+        return;
+    }
+    NestedRequest branch(branchCode, root.data());
+    AgcDriver::ShaderMemory memory({});
+    const auto valid = memory.Capture(branch.request);
+    require(valid->snapshot.srtPoison.empty() && !valid->plan->guardedSrtSlots.empty(), "SRT gate recorded specialization: the fixture has no guarded SRT read, or its capture was poisoned");
+    const auto regions = memory.Regions();
+    branch.request.context.memory = regions;
+    const auto atUse = Recompile(branch.request, *valid);
+    require(atUse->moduleSpecialization != nullptr && std::ranges::any_of(atUse->moduleSpecialization->constants, [](const PipelineSpecializationConstant& constant) { return constant.id == PipelineSpecialization::SrtGuardsLive && constant.value == 0u; }), "SRT gate recorded specialization: a capture without poison was not specialized with the guards off");
+    auto earlier = *atUse->moduleSpecialization;
+    std::erase_if(earlier.constants, [](const PipelineSpecializationConstant& constant) { return constant.id == PipelineSpecialization::SrtGuardsLive; });
+    const auto handle = PrepareShader(branch.request);
+    require(handle != nullptr && handle->artifact != nullptr, "SRT gate recorded specialization: the program was not prepared");
+    const RecordedSpecialization recorded{std::make_shared<const ModuleSpecialization>(earlier), RecordedBindingsOf(*atUse), static_cast<std::uint32_t>(atUse->pushConstants.size())};
+    const auto materialized = MaterializeRecordedSpecialization(branch.request, *handle, recorded);
+    require(materialized.refusal == RecordedRefusal::None && materialized.result != nullptr, "SRT gate recorded specialization: a record made before the gate existed was refused");
+    require(materialized.result->spirv == atUse->spirv && materialized.result->specializationId == atUse->specializationId, "SRT gate recorded specialization: a record made before the gate existed did not materialize the module a capture without poison uses");
+    std::cout << "SRT gate recorded specialization: a record without the gate's constant materializes the module of a capture without poison\n";
+}
+
 void verifyGuardedNullPointers() {
     using namespace ShaderRecompiler;
     constexpr std::size_t Reserved = 0x10000;
@@ -16239,6 +16272,10 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--specialized-bda-abi") {
             verifySpecializedBufferAtomicBindings(true);
             std::cout << "Specialized programs retain the BDA ABI only while a fault buffer remains\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--srt-gate-recorded") {
+            verifySrtGateRecordedSpecialization();
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--shared-table-resolution") {
