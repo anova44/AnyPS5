@@ -3802,7 +3802,7 @@ void verifyCachedImageComponents(bool warm) {
                 require(data != result->bindings.end() && words.empty(), "missing storage data");
                 words.assign(data->guestDescriptor.begin(), data->guestDescriptor.end());
             }
-            const auto expected = swizzle | ((selector == 1 ? 192u : selector == 0 ? 64u : 0u) << 12);
+            const auto expected = swizzle | ((selector == 1 ? 192u : selector == 0 ? 64u : 0u) << 12) | RuntimeAbi::SampledImageNormalizedBit;
             require(result->shaderDataDwords == 18 && words.size() == 18 && words.at(17) == expected,
                     "cached dispatch lost its image component word at dword 17");
         }

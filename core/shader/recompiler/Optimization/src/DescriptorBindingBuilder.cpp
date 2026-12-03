@@ -37,6 +37,7 @@ static_assert(PipelineSpecialization::GatherImageShapeBase + ShaderInfo::MaxImag
 static_assert(PipelineSpecialization::StorageReadBase + ShaderInfo::MaxImages <= PipelineSpecialization::ImageComponentBase);
 static_assert(PipelineSpecialization::ImageComponentBase + ShaderInfo::MaxImages <= PipelineSpecialization::NormalizedImageBase);
 static_assert(PipelineSpecialization::NormalizedImageBase + ShaderInfo::MaxImages <= PipelineSpecialization::D16TowardZeroBase);
+static_assert((PipelineSpecialization::ImageNormalizedValues << RuntimeAbi::SampledImageComponentShift) == RuntimeAbi::SampledImageNormalizedBit);
 
 namespace {
 
@@ -616,10 +617,10 @@ DescriptorBindingPlan DescriptorBindingBuilder::Prepare(const IrBindingLayout& l
             const auto overrides = flags & ~PipelineSpecialization::ImageNormalizedValues;
             if (plan.sampledImageState.empty()) {
                 plan.specialization.push_back({PipelineSpecialization::ImageComponentBase + index, overrides});
+                plan.specialization.push_back({PipelineSpecialization::NormalizedImageBase + index, (flags & PipelineSpecialization::ImageNormalizedValues) != 0u ? 1u : 0u});
             } else {
-                plan.sampledImageState.at(index) = (snapshot.images.at(index).dwords[3] & 0xfffu) | (overrides << RuntimeAbi::SampledImageComponentShift);
+                plan.sampledImageState.at(index) = (snapshot.images.at(index).dwords[3] & 0xfffu) | (flags << RuntimeAbi::SampledImageComponentShift);
             }
-            plan.specialization.push_back({PipelineSpecialization::NormalizedImageBase + index, (flags & PipelineSpecialization::ImageNormalizedValues) != 0u ? 1u : 0u});
         }
         if (info.images[index].mipMode != ImageMipMode::DynamicStorage) continue;
         const auto word = snapshot.images.at(index).dwords[3];
