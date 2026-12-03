@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_COMPUTEPREWARM_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_COMPUTEPREWARM_HPP
 
+#include "prx/libSceAgcDriver/Execution/include/PrewarmGate.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ComputePrewarmManifest.hpp"
 #include "Recompiler.hpp"
 #include "Optimization/ResourceProgram.hpp"
@@ -11,6 +12,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace AgcDriver {
@@ -71,10 +73,10 @@ struct Counters {
 
 [[nodiscard]] Counters Totals();
 
-inline constexpr std::uint32_t DefaultPrecompileWorkers = 4u;
+[[nodiscard]] inline std::uint32_t DefaultPrecompileWorkers() { return PrecompileWorkersFor(std::thread::hardware_concurrency()); }
 
 struct PrecompileOptions {
-    std::uint32_t workers = DefaultPrecompileWorkers;
+    std::uint32_t workers = DefaultPrecompileWorkers();
     std::optional<std::uint64_t> reserveBytes;
     bool listOnly = false;
     std::optional<std::uint64_t> untilPresent;

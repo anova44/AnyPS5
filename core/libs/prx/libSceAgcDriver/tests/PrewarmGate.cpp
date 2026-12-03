@@ -38,6 +38,9 @@ int main() {
     Check(!gate.Select(words, 1024u * MiB, 0u, false, 0u).has_value(), "a job was taken below the reserve");
     gate.alwaysOne = true;
     Check(gate.Select(words, 1024u * MiB, 0u, false, 0u) == std::optional<std::size_t>(0u) && !gate.Select(words, 1024u * MiB, 1536u * MiB, false, 1u).has_value(), "with one job always admitted, the first job was not taken while nothing runs, or a second was taken");
-    std::puts("prewarm gate: reserve and estimates, the at-use doubling for giants, reservations, unknown memory and order");
+    Check(AgcDriver::PrecompileWorkersFor(0u) == 1u && AgcDriver::PrecompileWorkersFor(1u) == 1u && AgcDriver::PrecompileWorkersFor(2u) == 1u, "a machine with fewer than two hardware threads, or an unknown count, did not get one precompile worker");
+    Check(AgcDriver::PrecompileWorkersFor(4u) == 3u && AgcDriver::PrecompileWorkersFor(8u) == 6u && AgcDriver::PrecompileWorkersFor(16u) == 12u && AgcDriver::PrecompileWorkersFor(6u) == 4u, "the precompile default is not three quarters of the hardware threads");
+    Check(AgcDriver::PrecompileWorkersFor(128u) == 64u && AgcDriver::PrecompileWorkersFor(0xffffffffu) == 64u, "the precompile default is not capped at the 64 workers --workers accepts");
+    std::puts("prewarm gate: reserve and estimates, the at-use doubling for giants, reservations, unknown memory, order and the precompile worker default");
     return 0;
 }

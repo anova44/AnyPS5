@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_PREWARMGATE_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_PREWARMGATE_HPP
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -34,6 +35,10 @@ struct PrewarmGate {
         return std::nullopt;
     }
 };
+
+[[nodiscard]] constexpr std::uint32_t PrecompileWorkersFor(std::uint32_t hardwareThreads) {
+    return std::clamp<std::uint32_t>(hardwareThreads / 4u * 3u + hardwareThreads % 4u * 3u / 4u, 1u, 64u);
+}
 
 }
 

@@ -30,7 +30,7 @@ struct Options {
     std::vector<std::filesystem::path> busyFiles;
     std::vector<std::filesystem::path> busyProcesses;
     std::optional<std::uint64_t> expectVersion;
-    std::uint32_t workers = Prewarm::DefaultPrecompileWorkers;
+    std::uint32_t workers = Prewarm::DefaultPrecompileWorkers();
     std::optional<std::uint64_t> reserveMebibytes;
     std::optional<std::uint64_t> untilPresent;
     std::uint32_t importVersions = 2;
