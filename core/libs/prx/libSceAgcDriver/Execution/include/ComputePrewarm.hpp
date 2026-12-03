@@ -6,6 +6,7 @@
 #include "Optimization/ResourceProgram.hpp"
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -30,6 +31,7 @@ void NoteRefusedAtUse();
 void NoteUnused(std::uint64_t pipelines, std::uint64_t giants);
 void NotePresent();
 [[nodiscard]] bool ProcessRunningFrom(const std::filesystem::path& image);
+[[nodiscard]] std::optional<std::string> BusyReason(std::span<const std::filesystem::path> files, std::span<const std::filesystem::path> processes);
 
 class Run {
 public:
@@ -76,6 +78,7 @@ struct PrecompileOptions {
     std::optional<std::uint64_t> reserveBytes;
     bool listOnly = false;
     std::optional<std::uint64_t> untilPresent;
+    std::function<std::optional<std::string>()> busy;
 };
 
 struct PrecompileSummary {
@@ -86,6 +89,7 @@ struct PrecompileSummary {
     std::uint64_t predictions = 0;
     std::optional<Graphics::PrewarmManifest::PresentStop> stop;
     std::uint64_t leftOut = 0;
+    std::optional<std::string> busy;
     Counters counters;
 };
 

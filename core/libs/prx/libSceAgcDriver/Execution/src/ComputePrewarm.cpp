@@ -503,7 +503,7 @@ std::string describe(const Counters& counters) {
 
 class RunImpl final : public Run {
 public:
-    RunImpl(Service& service, VulkanDevice& device, PrewarmGate gate, std::uint32_t threads, Mode mode) : service(service), device(device), gate(gate), mode(mode) {
+    RunImpl(Service& service, VulkanDevice& device, PrewarmGate gate, std::uint32_t threads, Mode mode, std::function<std::optional<std::string>()> busy) : service(service), device(device), gate(gate), mode(mode), busy(std::move(busy)) {
         workers.reserve(threads);
         for (std::uint32_t index = 0; index < threads; ++index) workers.push_back(Libc::StartHostThread([this] { work(); }));
         reporter = Libc::StartHostThread([this] { report(); });
@@ -542,16 +542,49 @@ public:
         if (const auto queued = service.PutBack(std::move(jobs)); queued != 0u) std::fprintf(stderr, "[prewarm] %zu pipelines prewarmed on a device that is being replaced are queued again for its replacement\n", queued);
     }
 
+    bool CheckBusy() {
+        if (!busy) return false;
+        std::optional<std::string> reason;
+        try {
+            reason = busy();
+        } catch (const std::exception& error) {
+            reason = std::string("the busy check failed: ") + error.what();
+        }
+        if (!reason.has_value()) return false;
+        {
+            std::lock_guard lock(service.mutex);
+            if (!halted.has_value()) halted = std::move(reason);
+        }
+        service.changed.notify_all();
+        return true;
+    }
+
+    [[nodiscard]] bool Halted() const {
+        std::lock_guard lock(service.mutex);
+        return halted.has_value();
+    }
+
+    std::optional<std::string> Finish() {
+        {
+            std::unique_lock lock(service.mutex);
+            service.changed.wait(lock, [&] { return (service.ready.empty() || halted.has_value()) && service.running == 0u; });
+        }
+        Stop();
+        std::lock_guard lock(service.mutex);
+        return halted;
+    }
+
 private:
     void work() {
         const auto boost = mode == Mode::Game ? boostForThisThread() : std::function<void()>{};
         for (;;) {
+            if (CheckBusy()) return;
             Job job;
             std::uint64_t estimate = 0;
             {
                 std::unique_lock lock(service.mutex);
                 for (;;) {
-                    if (stopping) return;
+                    if (stopping || halted.has_value()) return;
                     if (!service.ready.empty()) {
                         std::vector<std::uint64_t> words;
                         words.reserve(service.ready.size());
@@ -645,6 +678,8 @@ private:
     VulkanDevice& device;
     PrewarmGate gate;
     Mode mode;
+    std::function<std::optional<std::string>()> busy;
+    std::optional<std::string> halted;
     bool stopping = false;
     bool stopped = false;
     std::vector<Job> built;
@@ -770,6 +805,19 @@ bool ProcessRunningFrom(const std::filesystem::path& image) {
 #endif
 }
 
+std::optional<std::string> BusyReason(std::span<const std::filesystem::path> files, std::span<const std::filesystem::path> processes) {
+    for (const auto& file : files) {
+        std::error_code error;
+        if (std::filesystem::exists(file, error)) return file.string() + " exists";
+    }
+    for (const auto& process : processes) {
+        std::error_code error;
+        if (!std::filesystem::exists(process, error)) return process.string() + " does not exist, so no process running from it can be found";
+        if (ProcessRunningFrom(process)) return "a process runs from " + process.string();
+    }
+    return std::nullopt;
+}
+
 void NoteUnused(std::uint64_t pipelines, std::uint64_t giants) {
     Service::Instance().counters.unused.fetch_add(pipelines, std::memory_order_relaxed);
     std::fprintf(stderr, "[prewarm] %llu prewarmed pipelines were never used (%llu of them over %llu words)\n", static_cast<unsigned long long>(pipelines), static_cast<unsigned long long>(giants), static_cast<unsigned long long>(GiantWords));
@@ -777,7 +825,7 @@ void NoteUnused(std::uint64_t pipelines, std::uint64_t giants) {
 
 namespace {
 
-std::shared_ptr<Run> startRun(VulkanDevice& device, Mode mode, std::uint32_t threads, const PrewarmGate& gate) {
+std::shared_ptr<RunImpl> startRun(VulkanDevice& device, Mode mode, std::uint32_t threads, const PrewarmGate& gate, std::function<std::optional<std::string>()> busy = {}) {
     try {
         auto& service = Service::Instance();
         if (!service.Enabled() || threads == 0u) return nullptr;
@@ -791,7 +839,7 @@ std::shared_ptr<Run> startRun(VulkanDevice& device, Mode mode, std::uint32_t thr
                 return nullptr;
             }
         }
-        run = std::make_shared<RunImpl>(service, device, gate, threads, mode);
+        run = std::make_shared<RunImpl>(service, device, gate, threads, mode, std::move(busy));
         {
             std::lock_guard lock(service.mutex);
             if (service.bound != nullptr) {
@@ -847,10 +895,17 @@ PrecompileSummary Precompile(VulkanDevice& device, const PrecompileOptions& opti
         summary.counters = Totals();
         return summary;
     }
+    if (options.busy) {
+        if (auto reason = options.busy()) {
+            summary.busy = std::move(reason);
+            summary.counters = Totals();
+            return summary;
+        }
+    }
     auto gate = gateFor(Mode::Precompile);
     if (options.reserveBytes.has_value()) gate.reserveBytes = *options.reserveBytes;
     const auto threads = std::max<std::uint32_t>(options.workers, 1u);
-    auto run = startRun(device, Mode::Precompile, threads, gate);
+    auto run = startRun(device, Mode::Precompile, threads, gate, options.busy);
     if (run == nullptr) throw std::runtime_error("AGC prewarm: another prewarm is running in this process");
     std::atomic<std::size_t> next{0};
     std::atomic<std::uint64_t> prepared{0};
@@ -858,6 +913,7 @@ PrecompileSummary Precompile(VulkanDevice& device, const PrecompileOptions& opti
     std::atomic<std::uint64_t> otherTarget{0};
     const auto prepare = [&] {
         for (;;) {
+            if (run->Halted() || run->CheckBusy()) return;
             const auto index = next.fetch_add(1, std::memory_order_relaxed);
             if (index >= requests.size()) return;
             const auto& [record, predictions] = requests[index];
@@ -879,8 +935,7 @@ PrecompileSummary Precompile(VulkanDevice& device, const PrecompileOptions& opti
     std::vector<std::thread> preparers;
     for (std::uint32_t index = 0; index < threads; ++index) preparers.push_back(Libc::StartHostThread(prepare));
     for (auto& preparer : preparers) preparer.join();
-    WaitIdle();
-    run->Stop();
+    summary.busy = run->Finish();
     summary.programsPrepared = prepared.load(std::memory_order_relaxed);
     summary.programsFailed = failed.load(std::memory_order_relaxed);
     summary.programsOtherTarget = otherTarget.load(std::memory_order_relaxed);

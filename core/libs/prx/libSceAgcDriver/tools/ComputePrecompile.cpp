@@ -11,6 +11,8 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -141,23 +143,37 @@ std::vector<std::filesystem::path> EarlierFolders(const std::filesystem::path& r
     return paths;
 }
 
+class BusyCheck {
+public:
+    BusyCheck(std::vector<std::filesystem::path> files, std::vector<std::filesystem::path> processes) : files(std::move(files)), processes(std::move(processes)) {}
+
+    std::optional<std::string> operator()() {
+        std::lock_guard lock(mutex);
+        const auto now = std::chrono::steady_clock::now();
+        if (!reason.has_value() && (!checked.has_value() || now - *checked >= std::chrono::seconds(1))) {
+            reason = Prewarm::BusyReason(files, processes);
+            checked = now;
+        }
+        return reason;
+    }
+
+private:
+    std::vector<std::filesystem::path> files;
+    std::vector<std::filesystem::path> processes;
+    std::mutex mutex;
+    std::optional<std::chrono::steady_clock::time_point> checked;
+    std::optional<std::string> reason;
+};
+
 void PrintCounters(const char* what, const Prewarm::Counters& counters) {
     std::printf("%s: %llu predicted, %llu built, %llu already present, %llu refused by specialization ids, %llu by binding shape, %llu by push constants, %llu by classes, %llu failed, memory held back %llu times\n", what, static_cast<unsigned long long>(counters.predicted), static_cast<unsigned long long>(counters.built), static_cast<unsigned long long>(counters.present), static_cast<unsigned long long>(counters.refusedIds), static_cast<unsigned long long>(counters.refusedShape), static_cast<unsigned long long>(counters.refusedPush), static_cast<unsigned long long>(counters.refusedClasses), static_cast<unsigned long long>(counters.failed), static_cast<unsigned long long>(counters.memoryHeld));
 }
 
 int Run(const Options& options) {
-    for (const auto& busy : options.busyFiles) {
-        std::error_code error;
-        if (std::filesystem::exists(busy, error)) {
-            std::fprintf(stderr, "agc_compute_precompile: %s exists, so the GPU is in use; not starting\n", busy.string().c_str());
-            return 3;
-        }
-    }
-    for (const auto& busy : options.busyProcesses) {
-        if (Prewarm::ProcessRunningFrom(busy)) {
-            std::fprintf(stderr, "agc_compute_precompile: %s is running, so the GPU is in use; not starting\n", busy.string().c_str());
-            return 3;
-        }
+    const auto busy = [check = std::make_shared<BusyCheck>(options.busyFiles, options.busyProcesses)] { return (*check)(); };
+    if (const auto reason = busy()) {
+        std::fprintf(stderr, "agc_compute_precompile: not starting: %s\n", reason->c_str());
+        return 3;
     }
     for (const auto& file : options.environmentFiles) ApplyEnvironmentFile(file);
     SetVariable("ANYPS5_NO_SHADER_CACHE", "0");
@@ -178,6 +194,11 @@ int Run(const Options& options) {
             const auto target32 = device.ComputeTarget(32u);
             const auto target64 = device.ComputeTarget(64u);
             for (const auto& folder : EarlierFolders(root, version, options.importVersions)) {
+                if (const auto reason = busy()) {
+                    std::fprintf(stderr, "agc_compute_precompile: stopped before importing %s: %s\n", folder.filename().string().c_str(), reason->c_str());
+                    status = 3;
+                    break;
+                }
                 const auto started = std::chrono::steady_clock::now();
                 const auto summary = Prewarm::ImportVersionFolder(folder, Manifest::DefaultPath(), &target32, &target64);
                 if (!summary.has_value()) {
@@ -187,11 +208,12 @@ int Run(const Options& options) {
                 std::printf("import %s: %llu journaled compute pipelines, %llu linked, %llu pipeline records, %llu program requests, %llu programs not rebuilt (%llu specialized and %llu compute variant entries), %llu versions used later kept newer, in %.1f s\n", folder.filename().string().c_str(), static_cast<unsigned long long>(summary->journalPipelines), static_cast<unsigned long long>(summary->linkedPipelines), static_cast<unsigned long long>(summary->pipelineRecords), static_cast<unsigned long long>(summary->programRecords), static_cast<unsigned long long>(summary->programsUnparsed), static_cast<unsigned long long>(summary->specializedEntries), static_cast<unsigned long long>(summary->variantEntries), static_cast<unsigned long long>(summary->laterVersions), std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
             }
         }
-        if (!options.importOnly) {
+        if (!options.importOnly && status == 0) {
             Prewarm::PrecompileOptions precompile;
             precompile.workers = options.workers;
             precompile.listOnly = options.list;
             precompile.untilPresent = options.untilPresent;
+            precompile.busy = busy;
             if (options.reserveMebibytes.has_value()) precompile.reserveBytes = *options.reserveMebibytes << 20u;
             const auto started = std::chrono::steady_clock::now();
             const auto summary = Prewarm::Precompile(device, precompile);
@@ -209,6 +231,10 @@ int Run(const Options& options) {
                 PrintCounters("pipelines", summary.counters);
                 if (const auto binaries = device.PipelineBinaryTotals()) std::printf("pipeline binaries: %llu made from stored binaries, %llu appended (%.1f MiB), %llu not stored, %llu write failures; %llu pipelines, %.1f MiB in the pack\n", static_cast<unsigned long long>(binaries->hits), static_cast<unsigned long long>(binaries->appended), static_cast<double>(binaries->appendedBytes) / 1048576.0, static_cast<unsigned long long>(binaries->unstored), static_cast<unsigned long long>(binaries->writeFailures), static_cast<unsigned long long>(binaries->records), static_cast<double>(binaries->packBytes) / 1048576.0);
                 if (summary.programsFailed != 0u || summary.counters.failed != 0u) status = 1;
+            }
+            if (summary.busy.has_value()) {
+                std::fprintf(stderr, "agc_compute_precompile: stopped: %s; %llu predicted pipelines built\n", summary.busy->c_str(), static_cast<unsigned long long>(summary.counters.built));
+                status = 3;
             }
         }
     }

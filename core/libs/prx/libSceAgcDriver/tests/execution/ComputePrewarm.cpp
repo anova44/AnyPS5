@@ -26,6 +26,7 @@
 #endif
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -592,6 +593,17 @@ void PrecompileUntilPresentTest() {
 }
 
 void BusyProcessTest(const std::filesystem::path& directory) {
+    using AgcDriver::ComputePrewarm::BusyReason;
+    const auto idle = directory / "idle.exe";
+    {
+        std::ofstream file(idle, std::ios::binary);
+        file << "idle";
+    }
+    const auto absent = directory / "absent.exe";
+    const std::vector<std::filesystem::path> none;
+    const auto missing = BusyReason(none, std::vector{absent});
+    Require(missing.has_value() && missing->find("does not exist") != std::string::npos, "a busy process path that does not exist did not hold the precompile back, so a mistyped path would let it run beside the title");
+    Require(BusyReason(std::vector{idle}, none).has_value() && !BusyReason(std::vector{absent}, none).has_value() && !BusyReason(none, none).has_value(), "a busy file that exists was not told apart from one that does not");
 #if defined(_WIN32) || defined(__linux__)
 #ifdef _WIN32
     std::wstring own(32768, L'\0');
@@ -600,18 +612,40 @@ void BusyProcessTest(const std::filesystem::path& directory) {
 #else
     const auto self = std::filesystem::read_symlink("/proc/self/exe");
 #endif
-    const auto idle = directory / "idle.exe";
-    {
-        std::ofstream file(idle, std::ios::binary);
-        file << "idle";
-    }
     Require(AgcDriver::ComputePrewarm::ProcessRunningFrom(self), "the test's own executable was not found running");
-    Require(!AgcDriver::ComputePrewarm::ProcessRunningFrom(idle) && !AgcDriver::ComputePrewarm::ProcessRunningFrom(directory / "absent.exe"), "a file no process runs from was found running");
-    std::puts("compute prewarm busy process: a running executable is found, and a file no process runs from is not");
+    Require(!AgcDriver::ComputePrewarm::ProcessRunningFrom(idle) && !AgcDriver::ComputePrewarm::ProcessRunningFrom(absent), "a file no process runs from was found running");
+    Require(BusyReason(none, std::vector{self}).has_value() && !BusyReason(none, std::vector{idle}).has_value(), "the busy reason did not follow whether a process runs from the named executable");
+    std::puts("compute prewarm busy process: a running executable is found, a file no process runs from is not, and a busy process path that does not exist holds the precompile back");
 #else
-    static_cast<void>(directory);
-    std::puts("compute prewarm busy process: processes are not listed on this system");
+    std::puts("compute prewarm busy process: a busy process path that does not exist holds the precompile back; processes are not listed on this system");
 #endif
+}
+
+void PrecompileBusyTest() {
+    Block compute(BlockBytes);
+    AgcDriver::VulkanDevice device(AgcDriver::VulkanDevice::Precompile{});
+    ComputeProgram program(device, compute);
+    const auto atUse = ShaderRecompiler::Recompile(program.request);
+    const auto earlier = ShaderRecompiler::ShaderDiskCache::SourceVersion() ^ 0x5a5a5a5a5a5a5a5aull;
+    Manifest::ProgramRecord request;
+    request.sourceVersion = earlier;
+    request.key = AgcDriver::ComputePrewarm::KeyOf(program.request);
+    request.waveSize = program.request.context.waveSize;
+    request.flags = Manifest::ProgramHasRequest;
+    request.request = ShaderRecompiler::RequestSerializer{}.Serialize(program.request);
+    const std::vector<Manifest::Record> records{Manifest::Encode(Manifest::VersionRecord{earlier, Manifest::OriginRecorded, 0}), Manifest::Encode(request), Manifest::Encode(PipelineRecordOf(program, atUse, earlier))};
+    Require(Manifest::Append(Manifest::DefaultPath(), records), "the manifest could not be written");
+    AgcDriver::ComputePrewarm::PrecompileOptions options;
+    options.workers = 2u;
+    options.busy = [] { return std::optional<std::string>("the title started"); };
+    const auto refused = AgcDriver::ComputePrewarm::Precompile(device, options);
+    Require(refused.busy == std::optional<std::string>("the title started") && refused.programsPrepared == 0u && refused.counters.built == 0u, "the precompile started while its busy check said the title runs");
+    auto checks = std::make_shared<std::atomic<std::uint32_t>>(0u);
+    options.busy = [checks] { return checks->fetch_add(1u) == 0u ? std::nullopt : std::optional<std::string>("the title started"); };
+    const auto stopped = AgcDriver::ComputePrewarm::Precompile(device, options);
+    Require(checks->load() >= 2u && stopped.busy == std::optional<std::string>("the title started"), "the precompile did not check again whether the title runs after it started");
+    Require(stopped.counters.built == 0u && device.ComputePipelinesCreated() == 0u, "the precompile went on building after its busy check said the title runs: " + std::to_string(stopped.counters.built) + " built");
+    std::puts("compute prewarm precompile busy: the precompile does not start, and stops before its next program or pipeline, while its busy check says the title runs");
 }
 
 void SetEnvironment(const char* name, const std::string& value) {
@@ -659,6 +693,7 @@ int main(int argc, char** argv) {
         else if (mode == "--milestones") MilestoneTest();
         else if (mode == "--precompile-until-present") PrecompileUntilPresentTest();
         else if (mode == "--busy-process") BusyProcessTest(directory);
+        else if (mode == "--precompile-busy") PrecompileBusyTest();
         else if (mode == "--replacement") ReplacementTest();
         else AdoptionTest();
         return 0;
