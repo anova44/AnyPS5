@@ -3148,7 +3148,7 @@ std::vector<BindlessImageAbi::TableRegistration> ResourceMaterializer::BindlessT
             const auto samplerFacts = bindlessColumnFacts(BindlessFactsKind::Samplers, columns[sampler.table]);
             for (const auto& words : samplerFacts->samplers) tableUses.insert(Bindless::TableUse{id, Bindless::TableSamplerClass, words});
         }
-        tableUses.insert(Bindless::TableUse{id, Bindless::NoSamplerClass, {}});
+        if (!image.sampledOnly) tableUses.insert(Bindless::TableUse{id, Bindless::NoSamplerClass, {}});
     }
     std::map<std::tuple<std::uint64_t, std::uint32_t, std::uint32_t, std::uint32_t>, std::set<Bindless::TableUse>> runs;
     for (const auto& [table, tableUses] : uses) {

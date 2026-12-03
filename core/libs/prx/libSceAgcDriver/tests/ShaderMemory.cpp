@@ -8594,6 +8594,7 @@ void verifyBindlessTableFacts() {
     };
     ShaderInfo info;
     info.images = {image(0u, IrTextureNumericClass::Float), image(0u, IrTextureNumericClass::Uint), image(1u, IrTextureNumericClass::Float)};
+    info.images[1].sampledOnly = false;
     for (const auto& resource : info.images) info.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(resource));
     SamplerResource direct;
     SamplerResource fromTable;
@@ -8630,7 +8631,7 @@ void verifyBindlessTableFacts() {
     const auto spanning = std::ranges::find_if(linear, [&](const Bindless::TableRegistration& registration) { return registration.stride == 32u && registration.base <= ImageBase + SplitKey * 32ull && ImageBase + SplitKey * 32ull < registration.base + registration.records * 32ull; });
     require(spanning != linear.end(), "bindless table facts: no run covers the split key");
     const auto classes = [&](std::uint32_t samplerClass) { return std::ranges::count_if(spanning->uses, [&](const Bindless::TableUse& use) { return use.samplerClass == samplerClass; }); };
-    require(classes(Bindless::NoSamplerClass) == 2 && classes(Bindless::DirectSamplerClass) == 2 && classes(Bindless::TableSamplerClass) > 200, "bindless table facts: a run of the shared table does not hold both images' uses and the table samplers (" + std::to_string(classes(Bindless::NoSamplerClass)) + " plain, " + std::to_string(classes(Bindless::DirectSamplerClass)) + " direct, " + std::to_string(classes(Bindless::TableSamplerClass)) + " table)");
+    require(classes(Bindless::NoSamplerClass) == 1 && classes(Bindless::DirectSamplerClass) == 2 && classes(Bindless::TableSamplerClass) > 200, "bindless table facts: a run of the shared table does not hold both images' uses, a plain use only for the image read without a sampler, and the table samplers (" + std::to_string(classes(Bindless::NoSamplerClass)) + " plain, " + std::to_string(classes(Bindless::DirectSamplerClass)) + " direct, " + std::to_string(classes(Bindless::TableSamplerClass)) + " table)");
 
     before = ResourceMaterializer::BindlessFacts();
     require(check(info, snapshot, "repeated") == linear, "bindless table facts: a repeated call changed the registrations");
