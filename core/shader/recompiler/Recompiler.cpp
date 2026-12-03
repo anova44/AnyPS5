@@ -469,9 +469,12 @@ struct MaterializeTimes {
     std::uint64_t tables = 0;
     std::uint64_t builder = 0;
     std::uint64_t bindless = 0;
+    std::uint64_t tableGroup = 0;
     bool resolved = false;
     bool shared = false;
     bool tableBound = false;
+    bool structural = false;
+    std::uint32_t tableRoles = 0;
 };
 
 struct MemoCharge {
@@ -2263,12 +2266,23 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
         result.spirv = artifact.spirv;
     }
     if (times != nullptr) times->plan = lapNanoseconds(mark);
-    const bool tableBound = std::ranges::any_of(bindingPlan->bindings, [](const PreparedDescriptorBinding& binding) { return binding.descriptor.role == DescriptorRole::ImageTable || binding.descriptor.role == DescriptorRole::ImageStorageTable || binding.descriptor.role == DescriptorRole::SamplerTable || binding.descriptor.role == DescriptorRole::ImageTableMap; });
+    std::uint32_t tableRoles = 0;
+    for (const auto& binding : bindingPlan->bindings) {
+        const auto role = binding.descriptor.role;
+        tableRoles |= role == DescriptorRole::ImageTable ? 1u : role == DescriptorRole::ImageStorageTable ? 2u : role == DescriptorRole::SamplerTable ? 4u : role == DescriptorRole::ImageTableMap ? 8u : 0u;
+    }
+    const bool tableBound = tableRoles != 0u;
     const auto resolved = ResourceMaterializer::ResolveImageTablesShared(variant.info.info, snapshot, artifact.variantId, times != nullptr ? &times->shared : nullptr, tableBound || !UnboundTableSkip());
     if (times != nullptr) {
         times->tables = lapNanoseconds(mark);
         times->resolved = !snapshot.tables.tables.empty();
         times->tableBound = tableBound;
+        times->structural = resolved->structural;
+        times->tableRoles = tableRoles;
+        if (times->resolved && tableBound && !times->shared) {
+            times->tableGroup = ResourceMaterializer::TableGroupKey(variant.info.info, snapshot);
+            static_cast<void>(lapNanoseconds(mark));
+        }
     }
     const auto& tables = *resolved;
     BindingAllocationResult bindings;
@@ -2312,7 +2326,14 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
     }
     result.shaderDataUserWords = std::move(bindings.shaderDataUserWords);
     result.poisonedSrtReads = static_cast<std::uint32_t>(snapshot.srtPoison.size()) + snapshot.nullRootReads;
-    if (!tables.map.empty()) {
+    if (!tables.map.empty() && !tableBound && ResourceMaterializer::StructuralTables()) {
+        for (const auto reason : {ImageTableAbi::PoisonReason::Unmapped, ImageTableAbi::PoisonReason::Inactive}) {
+            const auto poison = std::ranges::find_if(tables.poison, [reason](const ImageTablePoisonRecord& record) { return record.reason == reason; });
+            if (poison != tables.poison.end()) result.imageTablePoison.push_back({poison->words, poison->dwordCount, poison->resource, static_cast<std::uint32_t>(poison->reason)});
+        }
+        result.imageTableRanges = snapshot.tables.ranges;
+        result.imageTableShader = snapshot.tables.shader;
+    } else if (!tables.map.empty()) {
         result.imageTablePoison.reserve(tables.poison.size());
         for (const auto& poison : tables.poison) result.imageTablePoison.push_back({poison.words, poison.dwordCount, poison.resource, static_cast<std::uint32_t>(poison.reason)});
         result.imageTableRanges = snapshot.tables.ranges;
@@ -2577,6 +2598,12 @@ struct ResultMemoCounters {
     std::atomic<std::uint64_t> clock{0}, heldBytes{0}, heldEntries{0};
     std::atomic<std::uint64_t> deferred{0}, secondSightings{0};
     std::atomic<std::uint64_t> unboundTableMisses{0}, boundTableMisses{0}, tablePoisonRecords{0}, tableResultBytes{0};
+    std::atomic<std::uint64_t> unboundTableNanoseconds{0}, boundTableNanoseconds{0}, unboundTableResultBytes{0}, boundTableResultBytes{0}, structuralTableMisses{0};
+    std::array<std::atomic<std::uint64_t>, 4> boundTableRoles{};
+    std::atomic<std::uint64_t> trimPasses{0}, trimNanoseconds{0};
+    std::mutex tableGroupMutex;
+    std::unordered_set<std::uint64_t> tableGroups;
+    std::uint64_t groupedResolutions = 0;
 };
 
 void patchImageAddress(std::span<std::uint32_t, 8> words, const DescriptorValue& descriptor) {
@@ -2927,6 +2954,23 @@ void reportResultMemo() {
     const auto boundTableMisses = counters.boundTableMisses.exchange(0, std::memory_order_relaxed);
     const auto tablePoisonRecords = counters.tablePoisonRecords.exchange(0, std::memory_order_relaxed);
     const auto tableResultBytes = counters.tableResultBytes.exchange(0, std::memory_order_relaxed);
+    const auto unboundTableNanoseconds = counters.unboundTableNanoseconds.exchange(0, std::memory_order_relaxed);
+    const auto boundTableNanoseconds = counters.boundTableNanoseconds.exchange(0, std::memory_order_relaxed);
+    const auto unboundTableResultBytes = counters.unboundTableResultBytes.exchange(0, std::memory_order_relaxed);
+    const auto boundTableResultBytes = counters.boundTableResultBytes.exchange(0, std::memory_order_relaxed);
+    const auto structuralTableMisses = counters.structuralTableMisses.exchange(0, std::memory_order_relaxed);
+    std::array<std::uint64_t, 4> boundTableRoles{};
+    for (std::size_t role = 0; role < boundTableRoles.size(); ++role) boundTableRoles[role] = counters.boundTableRoles[role].exchange(0, std::memory_order_relaxed);
+    const auto trimPasses = counters.trimPasses.exchange(0, std::memory_order_relaxed);
+    const auto trimNanoseconds = counters.trimNanoseconds.exchange(0, std::memory_order_relaxed);
+    std::uint64_t tableGroups = 0;
+    std::uint64_t groupedResolutions = 0;
+    {
+        std::lock_guard lock(counters.tableGroupMutex);
+        tableGroups = counters.tableGroups.size();
+        groupedResolutions = std::exchange(counters.groupedResolutions, 0u);
+        counters.tableGroups.clear();
+    }
     const auto tableMisses = unboundTableMisses + boundTableMisses;
     const auto perTableMiss = [&](double value) { return tableMisses != 0 ? value / static_cast<double>(tableMisses) : 0.0; };
     const auto reuse = ResourceMaterializer::TableReuse();
@@ -2937,14 +2981,23 @@ void reportResultMemo() {
     static std::atomic<std::uint64_t> reportedUnassembled{0}, reportedUnassembledMismatches{0};
     const auto unassembled = reuse.unassembled - reportedUnassembled.exchange(reuse.unassembled, std::memory_order_relaxed);
     const auto unassembledMismatches = reuse.unassembledMismatches - reportedUnassembledMismatches.exchange(reuse.unassembledMismatches, std::memory_order_relaxed);
+    static std::atomic<std::uint64_t> reportedStructural{0};
+    static std::array<std::atomic<std::uint64_t>, 5> reportedFallbacks{};
+    const auto structural = reuse.structural - reportedStructural.exchange(reuse.structural, std::memory_order_relaxed);
+    std::array<std::uint64_t, 5> fallbacks{};
+    for (std::size_t reason = 0; reason < fallbacks.size(); ++reason) fallbacks[reason] = reuse.structuralFallbacks[reason] - reportedFallbacks[reason].exchange(reuse.structuralFallbacks[reason], std::memory_order_relaxed);
+    const auto walked = fallbacks[0] + fallbacks[1] + fallbacks[2] + fallbacks[3] + fallbacks[4];
+    const auto perMissOf = [](std::uint64_t value, std::uint64_t count, double scale) { return count != 0 ? static_cast<double>(value) / scale / static_cast<double>(count) : 0.0; };
     const auto facts = ResourceMaterializer::BindlessFacts();
     static std::atomic<std::uint64_t> reportedIdentityHits{0}, reportedContentHits{0}, reportedBuilt{0}, reportedFactMismatches{0};
     const auto identityHits = facts.identityHits - reportedIdentityHits.exchange(facts.identityHits, std::memory_order_relaxed);
     const auto contentHits = facts.contentHits - reportedContentHits.exchange(facts.contentHits, std::memory_order_relaxed);
     const auto built = facts.built - reportedBuilt.exchange(facts.built, std::memory_order_relaxed);
     const auto factMismatches = facts.mismatches - reportedFactMismatches.exchange(facts.mismatches, std::memory_order_relaxed);
-    char tableText[768];
-    std::snprintf(tableText, sizeof(tableText), "; table misses %llu unbound, %llu bound, %.1f poison records and %.1f KiB of result per table miss; table decodes %llu, %llu shared, %llu column hits; bindless facts %llu identity hits, %llu content hits, %llu built, %llu mismatches; unassembled table resolutions %llu, %llu mismatches", static_cast<unsigned long long>(unboundTableMisses), static_cast<unsigned long long>(boundTableMisses), perTableMiss(static_cast<double>(tablePoisonRecords)), perTableMiss(static_cast<double>(tableResultBytes) / 1024.0), static_cast<unsigned long long>(decodes), static_cast<unsigned long long>(decodesShared), static_cast<unsigned long long>(columnHits), static_cast<unsigned long long>(identityHits), static_cast<unsigned long long>(contentHits), static_cast<unsigned long long>(built), static_cast<unsigned long long>(factMismatches), static_cast<unsigned long long>(unassembled), static_cast<unsigned long long>(unassembledMismatches));
+    char tableText[1664];
+    std::snprintf(tableText, sizeof(tableText), "; table misses %llu unbound, %llu bound, %.1f poison records and %.1f KiB of result per table miss; table decodes %llu, %llu shared, %llu column hits; bindless facts %llu identity hits, %llu content hits, %llu built, %llu mismatches; unassembled table resolutions %llu, %llu mismatches"
+        "; unbound table misses %.1f us and %.1f KiB each, %llu structural; bound table misses %.1f us and %.1f KiB each, by role %llu image table, %llu storage image table, %llu sampler table, %llu table map; %llu table groups among %llu bound resolutions in full; structural table resolutions %llu, %llu walked (%llu pointer-keyed or nested, %llu truncated, %llu over the map budget, %llu codes past their records, %llu other); result memo trims %llu, %.1f ms", static_cast<unsigned long long>(unboundTableMisses), static_cast<unsigned long long>(boundTableMisses), perTableMiss(static_cast<double>(tablePoisonRecords)), perTableMiss(static_cast<double>(tableResultBytes) / 1024.0), static_cast<unsigned long long>(decodes), static_cast<unsigned long long>(decodesShared), static_cast<unsigned long long>(columnHits), static_cast<unsigned long long>(identityHits), static_cast<unsigned long long>(contentHits), static_cast<unsigned long long>(built), static_cast<unsigned long long>(factMismatches), static_cast<unsigned long long>(unassembled), static_cast<unsigned long long>(unassembledMismatches),
+        perMissOf(unboundTableNanoseconds, unboundTableMisses, 1000.0), perMissOf(unboundTableResultBytes, unboundTableMisses, 1024.0), static_cast<unsigned long long>(structuralTableMisses), perMissOf(boundTableNanoseconds, boundTableMisses, 1000.0), perMissOf(boundTableResultBytes, boundTableMisses, 1024.0), static_cast<unsigned long long>(boundTableRoles[0]), static_cast<unsigned long long>(boundTableRoles[1]), static_cast<unsigned long long>(boundTableRoles[2]), static_cast<unsigned long long>(boundTableRoles[3]), static_cast<unsigned long long>(tableGroups), static_cast<unsigned long long>(groupedResolutions), static_cast<unsigned long long>(structural), static_cast<unsigned long long>(walked), static_cast<unsigned long long>(fallbacks[0]), static_cast<unsigned long long>(fallbacks[1]), static_cast<unsigned long long>(fallbacks[2]), static_cast<unsigned long long>(fallbacks[3]), static_cast<unsigned long long>(fallbacks[4]), static_cast<unsigned long long>(trimPasses), static_cast<double>(trimNanoseconds) / 1e6);
     const auto split = plan + tables + builder + bindless;
     const auto other = populate > split ? populate - split : 0u;
     const auto total = static_cast<double>(hits + patched + misses);
@@ -3209,6 +3262,17 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
         (times.tableBound ? counters.boundTableMisses : counters.unboundTableMisses).fetch_add(1, std::memory_order_relaxed);
         counters.tablePoisonRecords.fetch_add(shared->imageTablePoison.size(), std::memory_order_relaxed);
         counters.tableResultBytes.fetch_add(bytes, std::memory_order_relaxed);
+        (times.tableBound ? counters.boundTableResultBytes : counters.unboundTableResultBytes).fetch_add(bytes, std::memory_order_relaxed);
+        (times.tableBound ? counters.boundTableNanoseconds : counters.unboundTableNanoseconds).fetch_add(times.tables, std::memory_order_relaxed);
+        if (times.structural) counters.structuralTableMisses.fetch_add(1, std::memory_order_relaxed);
+        for (std::size_t role = 0; role < counters.boundTableRoles.size(); ++role) {
+            if ((times.tableRoles & (1u << role)) != 0u) counters.boundTableRoles[role].fetch_add(1, std::memory_order_relaxed);
+        }
+        if (times.tableGroup != 0u) {
+            std::lock_guard lock(counters.tableGroupMutex);
+            counters.tableGroups.insert(times.tableGroup);
+            counters.groupedResolutions++;
+        }
     }
     const bool validPatch = patch != nullptr && patch->valid;
     if (!admitResult(variantId, validPatch ? maskedHash : hash, bytes)) {
@@ -3250,7 +3314,14 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
         shared = insert(source.memo, index, hash, nullptr, true, charge);
         if (validPatch) static_cast<void>(insert(source.maskedMemo, maskedIndex, maskedHash, patch, false, charge));
     }
-    if (const auto budget = resultMemoBudget(); budget != 0 && counters.heldBytes.load(std::memory_order_relaxed) > budget) trimResultMemo(budget);
+    if (const auto budget = resultMemoBudget(); budget != 0 && counters.heldBytes.load(std::memory_order_relaxed) > budget) {
+        const auto trimStarted = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        trimResultMemo(budget);
+        if (profile) {
+            counters.trimPasses.fetch_add(1, std::memory_order_relaxed);
+            counters.trimNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - trimStarted).count()), std::memory_order_relaxed);
+        }
+    }
     reportResultMemo();
     return shared;
 }

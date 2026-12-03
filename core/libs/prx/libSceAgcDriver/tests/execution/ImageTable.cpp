@@ -2949,10 +2949,14 @@ void RunPointerStorageWriteTests(AgcDriver::VulkanDevice& device) {
     RequireSnapshotFault(aliased, "is written by its own dispatch", "pointer image table: an overlapping storage image write did not fault");
     Require(BindlessHeap() || Zeros(aliased), "pointer image table: an overlapping storage image write did not suppress the sampled value");
     const auto isolated = run(PointerStorageIsolationCode, true, 32u);
-    Require(isolated.imageTableReadRanges.size() == 2u && !isolated.imageTableReadRanges[0].empty() && !isolated.imageTableReadRanges[1].empty(), "pointer image table isolation: both tables were not captured");
-    for (const auto& [first, firstBytes] : isolated.imageTableReadRanges[0]) {
-        for (const auto& [second, secondBytes] : isolated.imageTableReadRanges[1]) {
-            Require(first <= second ? second - first >= firstBytes : first - second >= secondBytes, "pointer image table isolation: captured table ranges overlap");
+    if (BindlessHeap() && ShaderRecompiler::ResourceMaterializer::StructuralTables()) {
+        Require(isolated.imageTableReadRanges.empty(), "pointer image table isolation: a bindless result without a table binding kept the table read ranges");
+    } else {
+        Require(isolated.imageTableReadRanges.size() == 2u && !isolated.imageTableReadRanges[0].empty() && !isolated.imageTableReadRanges[1].empty(), "pointer image table isolation: both tables were not captured");
+        for (const auto& [first, firstBytes] : isolated.imageTableReadRanges[0]) {
+            for (const auto& [second, secondBytes] : isolated.imageTableReadRanges[1]) {
+                Require(first <= second ? second - first >= firstBytes : first - second >= secondBytes, "pointer image table isolation: captured table ranges overlap");
+            }
         }
     }
     Require(!Faulted(isolated), "pointer image table isolation: writing the table selected with EXEC clear faulted the other table:\n" + isolated.log);

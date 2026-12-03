@@ -522,6 +522,8 @@ struct TableReuseTotals {
     std::atomic<std::uint64_t> columnHits{0};
     std::atomic<std::uint64_t> unassembled{0};
     std::atomic<std::uint64_t> unassembledMismatches{0};
+    std::atomic<std::uint64_t> structural{0};
+    std::array<std::atomic<std::uint64_t>, 5> structuralFallbacks{};
 };
 
 TableReuseTotals& tableReuseTotals() {
@@ -2237,6 +2239,11 @@ bool TableResolutionReuse() {
     return enabled;
 }
 
+bool StructuralTablesEnabled() {
+    static const bool enabled = std::getenv("APS5_NO_STRUCTURAL_TABLE_RESOLUTION") == nullptr;
+    return enabled;
+}
+
 struct ResolutionMemoEntry {
     std::uint64_t memoKey = 0;
     std::vector<ImageTableColumnSnapshot> tables;
@@ -2278,6 +2285,113 @@ std::size_t resolutionFootprint(const ResolvedImageTables& resolved, const std::
         for (const auto& view : table.resourceViews) footprint += view.words.size() * 9u + view.identities.size() * (sizeof(RegisteredImageView) / sizeof(std::uint32_t));
     }
     return footprint;
+}
+
+enum class StructuralFallback : std::size_t { ByPointer, Truncated, Budget, CodeRange, Other, Count };
+
+std::optional<StructuralFallback> resolveStructurally(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint32_t count, ResolvedImageTables& out) {
+    namespace Abi = ImageTableAbi;
+    using Fallback = StructuralFallback;
+    if (GcnGuestShaders()) return Fallback::Other;
+    const auto& tables = snapshot.tables;
+    struct ColumnFacts {
+        bool scanned = false;
+        bool unmapped = false;
+        bool inactive = false;
+        std::size_t codeEnd = 0;
+        std::size_t distinct = 0;
+    };
+    std::vector<ColumnFacts> columns(count);
+    const auto scan = [&](std::uint32_t table) -> const ColumnFacts& {
+        auto& facts = columns[table];
+        if (facts.scanned) return facts;
+        facts.scanned = true;
+        const auto& column = tables.tables[table];
+        const auto fault = static_cast<PoisonReason>(column.fault & ~Abi::PoisonFlag);
+        facts.unmapped = column.fault != 0u && fault == PoisonReason::Unmapped;
+        facts.inactive = column.fault != 0u && fault == PoisonReason::Inactive;
+        constexpr auto UnmappedCode = Abi::PoisonCode(static_cast<std::uint32_t>(PoisonReason::Unmapped));
+        constexpr auto InactiveCode = Abi::PoisonCode(static_cast<std::uint32_t>(PoisonReason::Inactive));
+        std::uint32_t codeEnd = 0;
+        std::size_t readKeys = 0;
+        bool unmapped = false;
+        bool inactive = false;
+        for (const auto code : column.codes.Span()) {
+            if ((code & Abi::PoisonFlag) == 0u) {
+                codeEnd = std::max(codeEnd, code + 1u);
+                readKeys++;
+            } else {
+                unmapped = unmapped || code == UnmappedCode;
+                inactive = inactive || code == InactiveCode;
+            }
+        }
+        facts.unmapped = facts.unmapped || unmapped;
+        facts.inactive = facts.inactive || inactive;
+        facts.codeEnd = codeEnd;
+        facts.distinct = std::min<std::size_t>(readKeys, codeEnd);
+        return facts;
+    };
+    std::vector<std::uint8_t> eightDwords(count, 0u);
+    const auto decodable = [](const SharedValues<DescriptorValue>& words) {
+        return std::all_of(words.begin(), words.end(), [](const DescriptorValue& value) { return value.dwordCount == 8u || (value.availableDwordMask & (1u << 3u)) == 0u; });
+    };
+    std::optional<std::uint32_t> unmappedResource;
+    std::optional<std::uint32_t> inactiveResource;
+    std::size_t mapBound = static_cast<std::size_t>(Abi::HeaderWords) + static_cast<std::size_t>(Abi::TableWords) * count;
+    std::size_t elementBound = 0;
+    std::size_t samplerBound = 0;
+    const auto visit = [&](std::uint32_t resource, std::uint32_t table, bool sampler) -> std::optional<Fallback> {
+        const auto& column = tables.tables.at(table);
+        if (column.nested || column.pointerKeyed) return Fallback::ByPointer;
+        if (column.codes.size() != column.keys) return Fallback::Truncated;
+        const auto& facts = scan(table);
+        bool faulted = column.fault != 0u;
+        if (!sampler) {
+            const auto& image = info.images[resource];
+            faulted = faulted || image.tableOperation == TableOperation::Unsupported || info.runtimeImageModes[resource].empty();
+            if (!faulted) {
+                if (image.resourceClass == ImageResourceClass::None || (image.atomic && image.resourceClass != ImageResourceClass::Storage) || image.packed) return Fallback::Other;
+                const auto view = std::find_if(column.resourceViews.begin(), column.resourceViews.end(), [resource](const auto& candidate) { return candidate.resource == resource; });
+                if (view != column.resourceViews.end()) {
+                    if (facts.codeEnd > view->words.size()) return Fallback::CodeRange;
+                    if (!decodable(view->words)) return Fallback::Other;
+                } else {
+                    if (eightDwords[table] == 0u) eightDwords[table] = decodable(column.words) ? 1u : 2u;
+                    if (eightDwords[table] != 1u) return Fallback::Other;
+                }
+            }
+        }
+        if (!faulted && facts.codeEnd > column.words.size()) return Fallback::CodeRange;
+        mapBound += column.keys;
+        if (!faulted && sampler) {
+            mapBound += static_cast<std::size_t>(Abi::SamplerRecordWords) * (facts.distinct + 1u);
+            samplerBound += facts.distinct + 1u;
+        } else if (!faulted) {
+            mapBound += static_cast<std::size_t>(Abi::ImageRecordWords) * facts.distinct;
+            elementBound += facts.distinct;
+        }
+        if (facts.unmapped && !unmappedResource.has_value()) unmappedResource = resource;
+        if (facts.inactive && !inactiveResource.has_value()) inactiveResource = resource;
+        return std::nullopt;
+    };
+    for (std::uint32_t resource = 0; resource < info.images.size(); resource++) {
+        if (info.images[resource].table == NoTable) continue;
+        if (const auto fallback = visit(resource, info.images[resource].table, false)) return fallback;
+    }
+    for (std::uint32_t resource = 0; resource < info.samplers.size(); resource++) {
+        if (info.samplers[resource].table == NoTable) continue;
+        if (const auto fallback = visit(resource, info.samplers[resource].table, true)) return fallback;
+    }
+    mapBound += std::min<std::size_t>(elementBound, Abi::ImageElementBudget) + std::min<std::size_t>(samplerBound, Abi::SamplerElementBudget / Abi::SamplerEntryElements);
+    if (mapBound > Abi::MaxMapWords) return Fallback::Budget;
+    const DescriptorValue none{};
+    if (unmappedResource.has_value()) out.poison.push_back({none.dwords, none.dwordCount, *unmappedResource, PoisonReason::Unmapped});
+    if (inactiveResource.has_value()) out.poison.push_back({none.dwords, none.dwordCount, *inactiveResource, PoisonReason::Inactive});
+    out.map[Abi::HeaderPoisonCount] = static_cast<std::uint32_t>(out.poison.size());
+    out.map[Abi::HeaderTableCount] = count;
+    out.faults = 0u;
+    out.structural = true;
+    return std::nullopt;
 }
 
 ResolvedImageTables resolveImageTables(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint64_t memoKey, bool assemble) {
@@ -2375,6 +2489,16 @@ ResolvedImageTables resolveImageTables(const ShaderInfo& info, const ResourceSna
         if (info.samplers.at(pair.sampler).table == NoTable) directSamplers.at(pair.image) |= std::uint64_t{1} << pair.sampler;
     }
     const auto reducingSampler = reducingSamplers(info, snapshot);
+    if (!assemble && StructuralTablesEnabled()) {
+        auto& totals = tableReuseTotals();
+        const auto fallback = resolveStructurally(info, snapshot, count, out);
+        if (!fallback.has_value()) {
+            totals.unassembled.fetch_add(1, std::memory_order_relaxed);
+            totals.structural.fetch_add(1, std::memory_order_relaxed);
+            return out;
+        }
+        totals.structuralFallbacks[static_cast<std::size_t>(*fallback)].fetch_add(1, std::memory_order_relaxed);
+    }
     std::uint64_t decodes = 0;
     std::uint64_t decodesShared = 0;
     std::uint64_t columnHits = 0;
@@ -2636,6 +2760,23 @@ std::string unassembledDifference(const ResolvedImageTables& unassembled, const 
         fields += field;
     };
     const auto headerWords = assembled.map.empty() ? std::size_t{0} : static_cast<std::size_t>(Abi::HeaderWords) + static_cast<std::size_t>(Abi::TableWords) * assembled.map.at(Abi::HeaderTableCount);
+    if (unassembled.structural) {
+        const auto first = [](const ResolvedImageTables& resolved, PoisonReason reason) {
+            const auto found = std::ranges::find_if(resolved.poison, [reason](const ImageTablePoisonRecord& record) { return record.reason == reason; });
+            return found == resolved.poison.end() ? std::optional<ImageTablePoisonRecord>{} : std::optional<ImageTablePoisonRecord>{*found};
+        };
+        const auto sameFirst = [&](PoisonReason reason) {
+            const auto left = first(unassembled, reason);
+            const auto right = first(assembled, reason);
+            return left.has_value() == right.has_value() && (!left.has_value() || (left->words == right->words && left->dwordCount == right->dwordCount && left->resource == right->resource));
+        };
+        note(!assembled.map.empty() && unassembled.map.size() == headerWords && unassembled.map.at(Abi::HeaderVersion) == assembled.map.at(Abi::HeaderVersion) && unassembled.map.at(Abi::HeaderTableCount) == assembled.map.at(Abi::HeaderTableCount), "header");
+        note(sameFirst(PoisonReason::Unmapped), "unmapped");
+        note(sameFirst(PoisonReason::Inactive), "inactive");
+        note(unassembled.faults == 0u, "faults");
+        note(!unassembled.assembled && unassembled.elements.empty() && unassembled.samplers.empty(), "assembly");
+        return fields;
+    }
     note(unassembled.map.size() == headerWords && assembled.map.size() >= headerWords && std::equal(unassembled.map.begin(), unassembled.map.end(), assembled.map.begin()), "header");
     note(std::ranges::equal(unassembled.poison, assembled.poison, [](const ImageTablePoisonRecord& left, const ImageTablePoisonRecord& right) { return left.words == right.words && left.dwordCount == right.dwordCount && left.resource == right.resource && left.reason == right.reason; }), "poison");
     note(unassembled.faults == assembled.faults, "faults");
@@ -2699,6 +2840,7 @@ std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::ResolveImageTab
     }
     auto resolved = std::make_shared<const ResolvedImageTables>(ResolveImageTables(info, snapshot, memoKey, assemble));
     totals.resolutions.fetch_add(1, std::memory_order_relaxed);
+    if (resolved->structural) return resolved;
     const auto footprint = resolutionFootprint(*resolved, snapshot.tables.tables) + resolutionFootprint({}, snapshot.tables.nested);
     if (footprint > ResolutionMemoWords) return resolved;
     std::lock_guard lock(memo.mutex);
@@ -3993,7 +4135,54 @@ std::uint64_t ResourceMaterializer::SpecializationNanoseconds() {
 
 ImageTableReuseCounts ResourceMaterializer::TableReuse() {
     auto& totals = tableReuseTotals();
-    return {totals.unwritten.load(std::memory_order_relaxed), totals.compared.load(std::memory_order_relaxed), totals.wordsRead.load(std::memory_order_relaxed), totals.shared.load(std::memory_order_relaxed), totals.columns.load(std::memory_order_relaxed), totals.resolutions.load(std::memory_order_relaxed), totals.resolutionsShared.load(std::memory_order_relaxed), totals.decodes.load(std::memory_order_relaxed), totals.decodesShared.load(std::memory_order_relaxed), totals.columnHits.load(std::memory_order_relaxed), totals.unassembled.load(std::memory_order_relaxed), totals.unassembledMismatches.load(std::memory_order_relaxed)};
+    ImageTableReuseCounts counts{totals.unwritten.load(std::memory_order_relaxed), totals.compared.load(std::memory_order_relaxed), totals.wordsRead.load(std::memory_order_relaxed), totals.shared.load(std::memory_order_relaxed), totals.columns.load(std::memory_order_relaxed), totals.resolutions.load(std::memory_order_relaxed), totals.resolutionsShared.load(std::memory_order_relaxed), totals.decodes.load(std::memory_order_relaxed), totals.decodesShared.load(std::memory_order_relaxed), totals.columnHits.load(std::memory_order_relaxed), totals.unassembled.load(std::memory_order_relaxed), totals.unassembledMismatches.load(std::memory_order_relaxed), totals.structural.load(std::memory_order_relaxed)};
+    for (std::size_t reason = 0; reason < counts.structuralFallbacks.size(); ++reason) counts.structuralFallbacks[reason] = totals.structuralFallbacks[reason].load(std::memory_order_relaxed);
+    return counts;
+}
+
+bool ResourceMaterializer::StructuralTables() {
+    return StructuralTablesEnabled();
+}
+
+std::uint64_t ResourceMaterializer::TableGroupKey(const ShaderInfo& info, const ResourceSnapshot& snapshot) {
+    std::uint64_t hash = 0xcbf29ce484222325ull;
+    const auto mix = [&](std::uint64_t value) { hash = (hash ^ value) * 0x100000001b3ull; };
+    const auto& tables = snapshot.tables;
+    const auto reducing = reducingSamplers(info, snapshot);
+    std::vector<std::uint64_t> directSamplers(info.images.size(), 0u);
+    for (const auto& pair : info.sampledPairs) {
+        if (pair.sampler < info.samplers.size() && pair.image < directSamplers.size() && info.samplers[pair.sampler].table == NoTable) directSamplers[pair.image] |= std::uint64_t{1} << pair.sampler;
+    }
+    for (std::uint32_t resource = 0; resource < info.images.size(); resource++) {
+        const auto& image = info.images[resource];
+        if (image.table == NoTable) continue;
+        mix(image.table);
+        mix(resource < info.runtimeImageModes.size() && !info.runtimeImageModes[resource].empty() ? decodeInterface(image, info.runtimeImageModes[resource]) : 0u);
+        mix(static_cast<std::uint64_t>(image.tableOperation == TableOperation::Unsupported) | static_cast<std::uint64_t>(resource < reducing.size() && reducing[resource]) << 1u | static_cast<std::uint64_t>(image.atomic) << 2u | static_cast<std::uint64_t>(image.atomic64) << 3u | static_cast<std::uint64_t>(image.packed) << 4u | static_cast<std::uint64_t>(image.resourceClass) << 8u);
+        mix(directSamplers[resource]);
+        if (image.table < tables.tables.size()) {
+            for (const auto& view : tables.tables[image.table].resourceViews) {
+                if (view.resource == resource) mix(view.words.Hash());
+            }
+        }
+    }
+    for (const auto& sampler : info.samplers) {
+        if (sampler.table != NoTable) mix(0x100000000ull | sampler.table);
+    }
+    const auto column = [&](const ImageTableColumnSnapshot& snapshotColumn) {
+        mix(snapshotColumn.base);
+        mix(snapshotColumn.size);
+        mix(snapshotColumn.records);
+        mix(snapshotColumn.keys);
+        mix(snapshotColumn.fault);
+        mix(static_cast<std::uint64_t>(snapshotColumn.outside) | static_cast<std::uint64_t>(snapshotColumn.nested) << 1u | static_cast<std::uint64_t>(snapshotColumn.pointerKeyed) << 2u);
+        mix(snapshotColumn.codes.Hash());
+        mix(snapshotColumn.words.Hash());
+        mix(snapshotColumn.pointers.Hash());
+    };
+    for (const auto& snapshotColumn : tables.tables) column(snapshotColumn);
+    for (const auto& snapshotColumn : tables.nested) column(snapshotColumn);
+    return hash;
 }
 
 std::uint64_t ResourceMaterializer::EvaluateNanoseconds() {

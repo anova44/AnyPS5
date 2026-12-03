@@ -46,6 +46,7 @@ struct ResolvedImageTables {
     std::vector<ImageTablePoisonRecord> poison;
     std::uint32_t faults = 0;
     bool assembled = true;
+    bool structural = false;
 };
 
 struct ImageTableReuseCounts {
@@ -61,6 +62,8 @@ struct ImageTableReuseCounts {
     std::uint64_t columnHits = 0;
     std::uint64_t unassembled = 0;
     std::uint64_t unassembledMismatches = 0;
+    std::uint64_t structural = 0;
+    std::array<std::uint64_t, 5> structuralFallbacks{};
 };
 
 struct BindlessFactsCounts {
@@ -124,6 +127,8 @@ public:
     void Materialize(const IrResourcePlan& program, const SrtRuntime& runtime, ResourceSnapshot& snapshot) const;
     static std::uint64_t SpecializationNanoseconds();
     static ImageTableReuseCounts TableReuse();
+    static bool StructuralTables();
+    static std::uint64_t TableGroupKey(const ShaderInfo& info, const ResourceSnapshot& snapshot);
     static std::uint64_t EvaluateNanoseconds();
     static std::uint64_t MaterializeNanoseconds();
 };

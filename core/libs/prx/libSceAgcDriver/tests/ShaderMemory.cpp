@@ -8770,6 +8770,7 @@ void verifyUnboundTableResolution() {
     using Reason = Abi::PoisonReason;
     const bool skipping = std::getenv("APS5_NO_UNBOUND_TABLE_SKIP") == nullptr;
     const bool verifying = std::getenv("APS5_VERIFY_TABLE_RESOLUTION") != nullptr;
+    const bool structural = std::getenv("APS5_NO_STRUCTURAL_TABLE_RESOLUTION") == nullptr;
     const auto texture = [](std::uint32_t index, std::uint32_t format, std::uint32_t type = TableType2D) {
         return DescriptorValue{TableT(reinterpret_cast<const void*>(std::uintptr_t{0x100000000ull + index * 256ull}), format, type), 8u, 0xffu};
     };
@@ -8904,6 +8905,7 @@ void verifyUnboundTableResolution() {
     };
     const auto same = [&](const ResolvedImageTables& assembled, const ResolvedImageTables& unassembled, const std::string& what) {
         require(assembled.assembled && !unassembled.assembled, "unbound table resolution: the " + what + " resolutions do not say whether they were assembled");
+        require(!assembled.structural && !unassembled.structural, "unbound table resolution: the " + what + " resolution was resolved from the tables' structure alone");
         const auto headerWords = static_cast<std::size_t>(Abi::HeaderWords) + static_cast<std::size_t>(Abi::TableWords) * assembled.map.at(Abi::HeaderTableCount);
         require(unassembled.map.size() == headerWords, "unbound table resolution: the " + what + " resolution kept " + std::to_string(unassembled.map.size()) + " map words, expected the " + std::to_string(headerWords) + " header words");
         require(assembled.map.size() > headerWords, "unbound table resolution: the " + what + " case has no map body to skip");
@@ -8914,12 +8916,36 @@ void verifyUnboundTableResolution() {
         require(unassembled.elements.empty() && unassembled.samplers.empty(), "unbound table resolution: the " + what + " resolution kept its binding elements");
         require(unassembled.map.capacity() < assembled.map.size(), "unbound table resolution: the " + what + " resolution reserved " + std::to_string(unassembled.map.capacity()) + " map words for a map of " + std::to_string(assembled.map.size()));
     };
-    const auto compare = [&](const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint64_t memoKey, const std::string& what) {
+    const auto holds = [](const ResolvedImageTables& resolved, Reason reason) { return std::ranges::count_if(resolved.poison, [reason](const ImageTablePoisonRecord& record) { return record.reason == reason; }); };
+    const auto structurallySame = [&](const ResolvedImageTables& assembled, const ResolvedImageTables& unassembled, const std::string& what) {
+        require(assembled.assembled && !assembled.structural && !unassembled.assembled && unassembled.structural, "unbound table resolution: the " + what + " resolutions do not say how they were made");
+        const auto headerWords = static_cast<std::size_t>(Abi::HeaderWords) + static_cast<std::size_t>(Abi::TableWords) * assembled.map.at(Abi::HeaderTableCount);
+        require(unassembled.map.size() == headerWords && unassembled.map.capacity() < assembled.map.size(), "unbound table resolution: the " + what + " structural resolution kept " + std::to_string(unassembled.map.size()) + " map words, expected the " + std::to_string(headerWords) + " header words");
+        for (std::size_t word = 0; word < headerWords; ++word) {
+            const auto expected = word == Abi::HeaderVersion ? Abi::Version : word == Abi::HeaderTableCount ? assembled.map[word] : word == Abi::HeaderPoisonCount ? static_cast<std::uint32_t>(unassembled.poison.size()) : 0u;
+            require(unassembled.map[word] == expected, "unbound table resolution: the " + what + " structural header word " + std::to_string(word) + " is " + std::to_string(unassembled.map[word]) + ", expected " + std::to_string(expected));
+        }
+        require(unassembled.poison.size() >= Abi::FirstEntryPoison && samePoison(unassembled.poison[Abi::OutsideSnapshotPoison], assembled.poison[Abi::OutsideSnapshotPoison]) && samePoison(unassembled.poison[Abi::OutsideDomainPoison], assembled.poison[Abi::OutsideDomainPoison]), "unbound table resolution: the " + what + " structural resolution lost its fixed poison records");
+        const auto unmapped = holds(unassembled, Reason::Unmapped);
+        const auto inactive = holds(unassembled, Reason::Inactive);
+        require(unassembled.poison.size() == Abi::FirstEntryPoison + unmapped + inactive && unmapped <= 1 && inactive <= 1, "unbound table resolution: the " + what + " structural resolution holds " + std::to_string(unassembled.poison.size()) + " poison records, expected the fixed two and at most one Unmapped and one Inactive record");
+        for (const auto reason : {Reason::Unmapped, Reason::Inactive}) {
+            const auto byReason = [reason](const ImageTablePoisonRecord& record) { return record.reason == reason; };
+            const auto mine = std::ranges::find_if(unassembled.poison, byReason);
+            const auto theirs = std::ranges::find_if(assembled.poison, byReason);
+            require((mine == unassembled.poison.end()) == (theirs == assembled.poison.end()) && (mine == unassembled.poison.end() || samePoison(*mine, *theirs)), "unbound table resolution: the " + what + " structural resolution disagrees on its first " + std::string(Abi::PoisonReasonName(reason)) + " record");
+        }
+        require(unassembled.faults == 0u && unassembled.elements.empty() && unassembled.samplers.empty(), "unbound table resolution: the " + what + " structural resolution counts faults or kept its binding elements");
+    };
+    const auto compare = [&](const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint64_t memoKey, const std::string& what, bool flat = false) {
         auto assembled = ResourceMaterializer::ResolveImageTables(info, snapshot, memoKey, true);
-        const auto before = ResourceMaterializer::TableReuse().unassembled;
+        const auto before = ResourceMaterializer::TableReuse();
         const auto unassembled = ResourceMaterializer::ResolveImageTables(info, snapshot, memoKey, false);
-        require(ResourceMaterializer::TableReuse().unassembled == before + 1u, "unbound table resolution: the " + what + " resolution was not counted as unassembled");
-        same(assembled, unassembled, what);
+        const auto after = ResourceMaterializer::TableReuse();
+        require(after.unassembled == before.unassembled + 1u, "unbound table resolution: the " + what + " resolution was not counted as unassembled");
+        require(after.structural == before.structural + (flat && structural ? 1u : 0u), "unbound table resolution: the " + what + " resolution was " + (flat && structural ? "not " : "") + "resolved from the tables' structure alone");
+        if (flat && structural) structurallySame(assembled, unassembled, what);
+        else same(assembled, unassembled, what);
         return std::make_pair(std::move(assembled), unassembled);
     };
     const auto reasons = [](const ResolvedImageTables& resolved) {
@@ -8963,6 +8989,103 @@ void verifyUnboundTableResolution() {
         require(zero != mixedAssembled.poison.end(), "unbound table resolution: the zero sampler of the outside code was not refused over budget");
     }
 
+    ShaderInfo flatInfo = mixedInfo;
+    flatInfo.images[4].table = 0u;
+    flatInfo.images[5].table = 1u;
+    flatInfo.images[4].packed = false;
+    flatInfo.runtimeImageModes[4] = ResourceMaterializer::RuntimeImageModes(flatInfo.images[4]);
+    {
+        ShaderInfo packed;
+        packed.images = {mixedInfo.images[4]};
+        packed.images[0].table = 0u;
+        packed.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(packed.images[0]));
+        ResourceSnapshot packedTables;
+        packedTables.tables.tables.push_back(column({texture(1u, TableFormat32UInt), texture(2u, TableFormat32UInt)}, {0u, 1u, 0u}, 0x10000000u));
+        const auto before = ResourceMaterializer::TableReuse().structuralFallbacks[4];
+        static_cast<void>(compare(packed, packedTables, MemoKey + 9u, "packed"));
+        require(!structural || ResourceMaterializer::TableReuse().structuralFallbacks[4] == before + 1u, "unbound table resolution: a packed table image was not walked");
+    }
+    const auto flatPair = compare(flatInfo, mixed, MemoKey + 4u, "flat", true);
+    const auto& flatUnassembled = flatPair.second;
+    require(holds(flatPair.first, Reason::Inactive) != 0 && holds(flatPair.first, Reason::Unmapped) == 0 && reasons(flatPair.first).size() >= 6u, "unbound table resolution: the flat case does not give Inactive poison without Unmapped poison among its reasons");
+    static_cast<void>(compare(flatInfo, mixed, 0u, "flat unkeyed", true));
+    {
+        auto unmapped = mixed;
+        unmapped.tables.tables[1].fault = Abi::PoisonCode(static_cast<std::uint32_t>(Reason::Unmapped));
+        const auto pair = compare(flatInfo, unmapped, MemoKey + 5u, "flat unmapped table", true);
+        require(holds(pair.first, Reason::Unmapped) != 0 && holds(pair.second, Reason::Unmapped) == (structural ? 1 : holds(pair.first, Reason::Unmapped)), "unbound table resolution: an Unmapped table fault did not give the expected Unmapped records");
+        auto entry = mixed;
+        {
+            auto codes = entry.tables.tables[4].codes.Copy();
+            codes[17] = Abi::PoisonCode(static_cast<std::uint32_t>(Reason::Unmapped));
+            entry.tables.tables[4].codes = SharedValues<std::uint32_t>(std::move(codes));
+        }
+        const auto sampled = compare(flatInfo, entry, MemoKey + 6u, "flat unmapped sampler entry", true);
+        require(holds(sampled.first, Reason::Unmapped) != 0 && holds(sampled.second, Reason::Unmapped) == (structural ? 1 : holds(sampled.first, Reason::Unmapped)), "unbound table resolution: an Unmapped sampler table entry did not give the expected Unmapped records");
+    }
+    {
+        ShaderInfo info;
+        info.images = {image(IrTextureNumericClass::Float, 0u)};
+        info.images[0].tableOperation = TableOperation::Unsupported;
+        info.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(info.images[0]));
+        ResourceSnapshot clean;
+        clean.tables.tables.push_back(column(imageRecords(8u, 300u), {0u, 1u, 9u, 2u}, 0x10000000u));
+        const auto pair = compare(info, clean, MemoKey + 7u, "faulted past its records", true);
+        require(pair.first.poison.size() == Abi::FirstEntryPoison + 1u && pair.first.poison.back().reason == Reason::UnsupportedOperation && pair.second.poison.size() == (structural ? Abi::FirstEntryPoison : Abi::FirstEntryPoison + 1u), "unbound table resolution: the faulted case kept other poison");
+    }
+    {
+        const auto before = ResourceMaterializer::TableReuse().decodes;
+        static_cast<void>(ResourceMaterializer::ResolveImageTables(flatInfo, mixed, 0u, false));
+        const auto decoded = ResourceMaterializer::TableReuse().decodes - before;
+        require(!structural || verifying || decoded == 0u, "unbound table resolution: a structural resolution decoded " + std::to_string(decoded) + " records");
+        auto allocations = allocationCount;
+        static_cast<void>(ResourceMaterializer::ResolveImageTables(flatInfo, mixed, MemoKey + 4u, true));
+        const auto assembledAllocations = allocationCount - allocations;
+        allocations = allocationCount;
+        static_cast<void>(ResourceMaterializer::ResolveImageTables(flatInfo, mixed, MemoKey + 4u, false));
+        require(verifying || allocationCount - allocations < assembledAllocations, "unbound table resolution: a structural resolution allocated as often as an assembled one");
+    }
+    {
+        const auto bothThrow = [&](const ShaderInfo& info, const ResourceSnapshot& snapshot, const char* expected, std::size_t fallback, const std::string& what) {
+            std::string messages[2];
+            for (const bool assemble : {true, false}) {
+                const auto before = ResourceMaterializer::TableReuse().structuralFallbacks[fallback];
+                try {
+                    static_cast<void>(ResourceMaterializer::ResolveImageTables(info, snapshot, MemoKey, assemble));
+                } catch (const std::exception& error) {
+                    messages[assemble ? 0 : 1] = error.what();
+                }
+                require(messages[assemble ? 0 : 1].find(expected) != std::string::npos, "unbound table resolution: the " + what + " " + (assemble ? "assembled" : "unassembled") + " resolution did not fail with '" + expected + "' but with '" + messages[assemble ? 0 : 1] + "'");
+                require(assemble || !structural || ResourceMaterializer::TableReuse().structuralFallbacks[fallback] == before + 1u, "unbound table resolution: the " + what + " resolution did not count its walk");
+            }
+            require(messages[0] == messages[1], "unbound table resolution: the " + what + " resolutions failed differently");
+        };
+        ShaderInfo two;
+        two.images = {image(IrTextureNumericClass::Float, 0u), image(IrTextureNumericClass::Float, 1u)};
+        for (const auto& resource : two.images) two.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(resource));
+        ResourceSnapshot past;
+        past.tables.tables.push_back(column(imageRecords(4u, 400u), {0u, 1u, 7u, 2u}, 0x10000000u));
+        past.tables.tables.push_back(column(imageRecords(10u, 500u), {0u, 9u}, 0x20000000u));
+        bothThrow(two, past, "SharedValues::at", 3u, "code past its records");
+        auto pastAll = past;
+        pastAll.tables.tables[0].codes = SharedValues<std::uint32_t>(std::vector<std::uint32_t>{0u, 12u});
+        pastAll.tables.tables[0].keys = 2u;
+        bothThrow(two, pastAll, "dense scratch map key is out of range", 3u, "code past every table's records");
+        auto viewed = past;
+        viewed.tables.tables[0].codes = SharedValues<std::uint32_t>(std::vector<std::uint32_t>{0u, 3u});
+        viewed.tables.tables[0].keys = 2u;
+        viewed.tables.tables[0].resourceViews.push_back({0u, SharedValues<DescriptorValue>(imageRecords(2u, 600u)), {}});
+        bothThrow(two, viewed, "SharedValues::at", 3u, "code past its view's records");
+        auto truncated = mixed;
+        truncated.tables.tables[0].keys += 1u;
+        bothThrow(flatInfo, truncated, "truncated map", 1u, "flat truncated");
+        ShaderInfo one;
+        one.images = {image(IrTextureNumericClass::Float, 0u)};
+        one.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(one.images[0]));
+        ResourceSnapshot narrow;
+        narrow.tables.tables.push_back(column({DescriptorValue{{0x1234u, 0x5678u, 0x9au, 0xbcu}, 4u, 0xfu}}, {0u, 0u}, 0x10000000u));
+        bothThrow(one, narrow, "eight dwords", 4u, "four-dword image record");
+    }
     {
         constexpr std::uint32_t Keys = Abi::MaxKeys;
         constexpr std::uint32_t Distinct = 40000u;
@@ -8979,7 +9102,7 @@ void verifyUnboundTableResolution() {
         for (std::uint32_t key = 0; key < Keys; ++key) codes[key] = key % Distinct;
         ResourceSnapshot snapshot;
         snapshot.tables.tables = {column(first, codes, 0x10000000u), column(second, codes, 0x20000000u)};
-        const auto budget = compare(info, snapshot, MemoKey + 1u, "element budget");
+        const auto budget = compare(info, snapshot, MemoKey + 1u, "element budget", true);
         const auto& assembled = budget.first;
         const auto overBudget = std::ranges::count_if(assembled.poison, [](const ImageTablePoisonRecord& record) { return record.reason == Reason::Budget; });
         require(assembled.elements.size() == Abi::ImageElementBudget && overBudget == 70000 - static_cast<std::int64_t>(Abi::ImageElementBudget), "unbound table resolution: the element budget case kept " + std::to_string(assembled.elements.size()) + " elements and refused " + std::to_string(overBudget) + " records");
@@ -9000,7 +9123,7 @@ void verifyUnboundTableResolution() {
         constexpr std::uint32_t Fitting = Abi::MaxMapWords - Abi::HeaderWords - Abi::TableWords - Abi::ImageRecordWords - 1u;
         {
             const auto fitting = boundary(Fitting);
-            const auto full = compare(fitting.first, fitting.second, 0u, "full map");
+            const auto full = compare(fitting.first, fitting.second, 0u, "full map", true);
             require(full.first.map.size() == Abi::MaxMapWords, "unbound table resolution: the full map case does not fill the map budget");
         }
         {
@@ -9063,6 +9186,15 @@ void verifyUnboundTableResolution() {
         hit = false;
         require(ResourceMaterializer::ResolveImageTablesShared(mixedInfo, mixed, SecondKey, &hit, true) == boundFirst && hit, "unbound table resolution: a bound resolution was not reused");
         require(ResourceMaterializer::TableReuse().resolutionsShared == shared + 2u, "unbound table resolution: the reused resolutions were not counted");
+        constexpr std::uint64_t FlatKey = MemoKey + 8u;
+        hit = false;
+        const auto flatFirst = ResourceMaterializer::ResolveImageTablesShared(flatInfo, mixed, FlatKey, &hit, false);
+        require(flatFirst->structural == structural && !hit, "unbound table resolution: the first flat resolution was reused or not resolved structurally");
+        hit = false;
+        const auto flatAgain = ResourceMaterializer::ResolveImageTablesShared(flatInfo, mixed, FlatKey, &hit, false);
+        require(structural ? flatAgain != flatFirst && !hit : flatAgain == flatFirst && hit, "unbound table resolution: the memo " + std::string(structural ? "held a structural resolution" : "did not reuse a walked one"));
+        const auto flatBound = ResourceMaterializer::ResolveImageTablesShared(flatInfo, mixed, FlatKey, nullptr, true);
+        require(flatBound->assembled && !flatBound->structural && flatBound->map == flatPair.first.map, "unbound table resolution: a bound flat resolution after a structural one lost its map");
     }
 
     {
@@ -9081,6 +9213,22 @@ void verifyUnboundTableResolution() {
         }
         for (auto& thread : threads) thread.join();
         require(wrong.load() == 0u, "unbound table resolution: " + std::to_string(wrong.load()) + " of 100 unassembled resolutions on four threads differ");
+        threads.clear();
+        for (std::uint32_t thread = 0; thread < 4u; ++thread) {
+            threads.emplace_back([&] {
+                for (std::uint32_t call = 0; call < 25u; ++call) {
+                    try {
+                        const auto unassembled = ResourceMaterializer::ResolveImageTables(flatInfo, mixed, MemoKey + 4u, false);
+                        if (structural) structurallySame(flatPair.first, unassembled, "threaded flat");
+                        else same(flatPair.first, unassembled, "threaded flat");
+                    } catch (...) {
+                        wrong.fetch_add(1u);
+                    }
+                }
+            });
+        }
+        for (auto& thread : threads) thread.join();
+        require(wrong.load() == 0u, "unbound table resolution: " + std::to_string(wrong.load()) + " of 100 flat unassembled resolutions on four threads differ");
     }
 
     {
@@ -9097,6 +9245,10 @@ void verifyUnboundTableResolution() {
                 BindingAllocationResult refused;
                 builder.Populate(refused, compiled, plan, 0u, empty, {}, &mixedUnassembled);
             }, "made without its map and elements", "unbound table resolution: a table binding accepted an unassembled resolution");
+            expectFailure([&] {
+                BindingAllocationResult refused;
+                builder.Populate(refused, compiled, plan, 0u, empty, {}, &flatUnassembled);
+            }, "made without its map and elements", "unbound table resolution: a table binding accepted a structural resolution");
         }
     }
 
@@ -9124,10 +9276,25 @@ void verifyUnboundTableResolution() {
             require(compiled.result && compiled.result->bindlessHeap == bindless && (TableBinding(*compiled.result, DescriptorRole::ImageTable) == nullptr) == bindless, "unbound table resolution: the " + what + " compile did not select the expected bindings");
             const auto unassembled = after.unassembled - before.unassembled;
             require(bindless && skipping ? unassembled != 0u : unassembled == 0u, "unbound table resolution: the " + what + " compile made " + std::to_string(unassembled) + " unassembled resolutions");
+            std::uint64_t walked = 0;
+            for (std::size_t reason = 0; reason < after.structuralFallbacks.size(); ++reason) walked += after.structuralFallbacks[reason] - before.structuralFallbacks[reason];
+            require(walked == 0u && after.structural - before.structural == (structural ? unassembled : 0u), "unbound table resolution: the " + what + " compile's unassembled resolutions were not all resolved structurally (" + std::to_string(walked) + " walked)");
             const auto& snapshot = compiled.capture->snapshot;
             const auto expected = ResourceMaterializer::ResolveImageTables(compiled.capture->plan->info, snapshot, 0u, true);
             const auto& result = *compiled.result;
-            require(!expected.map.empty() && result.imageTablePoison.size() == expected.poison.size() && result.imageTablePoison.size() > Abi::FirstEntryPoison, "unbound table resolution: the " + what + " result holds " + std::to_string(result.imageTablePoison.size()) + " poison records, expected " + std::to_string(expected.poison.size()));
+            require(!expected.map.empty() && expected.poison.size() > Abi::FirstEntryPoison, "unbound table resolution: the " + what + " case has no entry poison to keep or drop");
+            if (bindless && structural) {
+                std::vector<ImageTablePoisonRecord> kept;
+                for (const auto reason : {Reason::Unmapped, Reason::Inactive}) {
+                    const auto found = std::ranges::find_if(expected.poison, [reason](const ImageTablePoisonRecord& record) { return record.reason == reason; });
+                    if (found != expected.poison.end()) kept.push_back(*found);
+                }
+                require(result.imageTablePoison.size() == kept.size(), "unbound table resolution: the " + what + " result holds " + std::to_string(result.imageTablePoison.size()) + " poison records, expected " + std::to_string(kept.size()));
+                for (std::size_t record = 0; record < kept.size(); ++record) require(result.imageTablePoison[record].reason == static_cast<std::uint32_t>(kept[record].reason), "unbound table resolution: the " + what + " result kept the wrong poison record");
+                require(result.imageTableFaults == 0u && result.imageTableReadRanges.empty() && result.imageTableRanges == snapshot.tables.ranges && !result.imageTableRanges.empty() && result.imageTableShader == snapshot.tables.shader, "unbound table resolution: the " + what + " result kept its faults or read ranges, or lost its table ranges");
+                return;
+            }
+            require(result.imageTablePoison.size() == expected.poison.size(), "unbound table resolution: the " + what + " result holds " + std::to_string(result.imageTablePoison.size()) + " poison records, expected " + std::to_string(expected.poison.size()));
             for (std::size_t record = 0; record < expected.poison.size(); ++record) {
                 const auto& poison = result.imageTablePoison[record];
                 const auto& want = expected.poison[record];
