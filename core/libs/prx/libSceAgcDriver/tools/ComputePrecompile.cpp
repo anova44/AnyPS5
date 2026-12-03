@@ -251,10 +251,17 @@ int Run(const Options& options) {
 }
 
 int main(int argc, char** argv) {
+    int status = 1;
     try {
-        return Run(Parse(argc, argv));
+        status = Run(Parse(argc, argv));
     } catch (const std::exception& error) {
         std::fprintf(stderr, "agc_compute_precompile: %s\n", error.what());
-        return 1;
     }
+    try {
+        Prewarm::StopDiagnosticOutput();
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "agc_compute_precompile: %s\n", error.what());
+        if (status == 0) status = 1;
+    }
+    return status;
 }

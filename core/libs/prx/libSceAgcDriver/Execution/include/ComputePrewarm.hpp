@@ -47,6 +47,7 @@ enum class Mode { Game, Precompile };
 [[nodiscard]] std::shared_ptr<Run> Start(VulkanDevice& device, Mode mode = Mode::Game);
 void WaitIdle();
 void Flush();
+void StopDiagnosticOutput();
 
 struct Counters {
     std::uint64_t predicted = 0;

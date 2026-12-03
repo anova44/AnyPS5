@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/ComputePrewarm.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PrewarmGate.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/HostMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
@@ -975,6 +976,10 @@ void WaitIdle() {
 
 void Flush() {
     Service::Instance().Flush();
+}
+
+void StopDiagnosticOutput() {
+    StopProfileOutput_nid_no_patch();
 }
 
 Counters Totals() {
