@@ -3388,7 +3388,7 @@ bool VulkanDevice::HasReadyComputePipeline(const ShaderRecompiler::RecompileResu
     const std::array<Graphics::CompiledShader, 1> shaders{{{ShaderRecompiler::ShaderStage::Compute, &shader, 0}}};
     const auto key = ComputePipelineKey::Of(shader, Graphics::PushConstantStages(shaders) != 0);
     std::lock_guard pipelines(state->computePipelinesMutex);
-    return !key.identity.Empty() && state->computePipelines.contains(key);
+    return !key.identity.Empty() && (state->computePipelines.contains(key) || state->computePipelinesPrewarmed.contains(key));
 }
 
 namespace {
