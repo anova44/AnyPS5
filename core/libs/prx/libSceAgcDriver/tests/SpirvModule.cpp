@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <initializer_list>
 #include <iterator>
@@ -13,6 +14,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <string_view>
 #include <spirv/unified1/spirv.hpp>
 #include <utility>
 #include <vector>
@@ -331,6 +333,11 @@ std::vector<std::uint32_t> foldedSwitchModule(std::uint32_t deadSum, std::array<
     };
 }
 
+bool switchedOn(const char* name) {
+    const char* text = std::getenv(name);
+    return text == nullptr || std::string_view(text) != "0";
+}
+
 void checkFoldedSwitch(const std::vector<std::uint32_t>& words, std::uint32_t deadSum, const char* what) {
     const auto specialized = ShaderRecompiler::SpecializeSpirv(words);
     const auto counts = opcodeCounts(specialized);
@@ -344,7 +351,11 @@ void checkFoldedSwitch(const std::vector<std::uint32_t>& words, std::uint32_t de
     }
     const std::string context = std::string(" (") + what + ")";
     check(!counts.contains(spv::OpUnreachable), ("blocks the folded switch left unreachable were kept" + context).c_str());
-    check(counts.at(spv::OpLabel) == 3u, ("the specialized function does not have exactly its three live blocks" + context).c_str());
+    if (switchedOn("APS5_SPIRV_CFG_CLEANUP")) {
+        check(counts.at(spv::OpLabel) == 1u, ("the three live blocks of the specialized function were not merged into one" + context).c_str());
+    } else {
+        check(counts.at(spv::OpLabel) == 3u, ("the specialized function does not have exactly its three live blocks" + context).c_str());
+    }
     check(storesFolded && constants.contains(14u), ("the folded product the live case stores is missing" + context).c_str());
     check(!constants.contains(deadSum), ("a folded constant without uses was kept" + context).c_str());
 }
@@ -1656,6 +1667,306 @@ void testDeadValuesAreNotDecodedWithoutCopies() {
     check(specialized == expected && countOf(specialized, spv::OpCompositeExtract) == 0u, "a dead value that ends before its operands was kept or changed the specialized module");
 }
 
+std::vector<std::uint32_t> emptyArmModule(bool armTargetsMerge, std::uint32_t& entry, std::uint32_t& arm) {
+    NumberingFixture f;
+    const auto zero = f.U32(0u);
+    const auto output = f.Output(f.typePrivatePtr);
+    entry = f.Begin();
+    const auto lane = f.Value(spv::OpLoad, f.typeU32, {f.lane});
+    const auto condition = f.Value(spv::OpINotEqual, f.typeBool, {lane, zero});
+    const auto then = f.module.AllocateId();
+    arm = f.module.AllocateId();
+    const auto merge = f.module.AllocateId();
+    f.module.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlMaskNone);
+    if (armTargetsMerge) {
+        f.module.AddFunction(spv::OpBranchConditional, condition, arm, merge);
+        f.module.AddFunction(spv::OpLabel, arm);
+        f.module.AddFunction(spv::OpBranch, merge);
+        f.module.AddFunction(spv::OpLabel, merge);
+        f.Store(output, f.Value(spv::OpPhi, f.typeU32, {f.U32(2u), entry, f.U32(3u), arm}));
+        return f.End();
+    }
+    f.module.AddFunction(spv::OpBranchConditional, condition, then, arm);
+    f.module.AddFunction(spv::OpLabel, then);
+    const auto sum = f.Value(spv::OpIAdd, f.typeU32, {lane, f.U32(1u)});
+    f.module.AddFunction(spv::OpBranch, merge);
+    f.module.AddFunction(spv::OpLabel, arm);
+    f.module.AddFunction(spv::OpBranch, merge);
+    f.module.AddFunction(spv::OpLabel, merge);
+    f.Store(output, f.Value(spv::OpPhi, f.typeU32, {sum, then, f.U32(2u), arm}));
+    return f.End();
+}
+
+void testEmptyArmsAreSpliced() {
+    std::uint32_t entry = 0;
+    std::uint32_t arm = 0;
+    const auto specialized = SpecializeSpirv(emptyArmModule(false, entry, arm));
+    const auto phis = instructionsOf(specialized, spv::OpPhi);
+    const auto branches = instructionsOf(specialized, spv::OpBranchConditional);
+    bool armLabelKept = false;
+    for (const auto& label : instructionsOf(specialized, spv::OpLabel)) armLabelKept |= label[1] == arm;
+    if (!switchedOn("APS5_SPIRV_CFG_CLEANUP")) {
+        check(armLabelKept && countOf(specialized, spv::OpLabel) == 4u && phis.size() == 1u && phis[0].size() == 7u && (phis[0][4] == arm || phis[0][6] == arm), "without block cleanup an empty selection arm was spliced");
+        return;
+    }
+    check(countOf(specialized, spv::OpLabel) == 3u, "an empty selection arm that only branches to the merge block was kept");
+    check(!armLabelKept, "the label of a spliced empty arm was kept");
+    check(phis.size() == 1u && phis[0].size() == 7u && phis[0][6] == entry, "the merge phi does not name the selection header for the spliced arm");
+    check(branches.size() == 1u && (branches[0][2] == phis[0][4] || branches[0][3] == phis[0][4]) && (branches[0][2] != arm && branches[0][3] != arm), "the selection header still branches to the spliced arm");
+}
+
+void testPhiPredecessorsStayDistinct() {
+    std::uint32_t entry = 0;
+    std::uint32_t arm = 0;
+    const auto specialized = SpecializeSpirv(emptyArmModule(true, entry, arm));
+    bool armLabelKept = false;
+    for (const auto& label : instructionsOf(specialized, spv::OpLabel)) armLabelKept |= label[1] == arm;
+    const auto phis = instructionsOf(specialized, spv::OpPhi);
+    check(armLabelKept && countOf(specialized, spv::OpLabel) == 3u, "an empty arm whose header already branches to the merge was spliced into a phi with two values from one block");
+    check(phis.size() == 1u && phis[0].size() == 7u && phis[0][4] == entry && phis[0][6] == arm, "the merge phi of a kept empty arm changed its predecessors");
+}
+
+std::vector<std::uint32_t> emptyThenModule(std::uint32_t version, bool maximal, std::uint32_t& arm) {
+    NumberingFixture f;
+    const auto output = f.Output(f.typePrivatePtr);
+    f.Begin();
+    if (maximal) {
+        f.module.EmitExtension("SPV_KHR_maximal_reconvergence");
+        f.module.AddExecutionMode(f.mainId, spv::ExecutionModeMaximallyReconvergesKHR);
+    }
+    const auto lane = f.Value(spv::OpLoad, f.typeU32, {f.lane});
+    const auto condition = f.Value(spv::OpIEqual, f.typeBool, {lane, f.U32(0u)});
+    arm = f.module.AllocateId();
+    const auto merge = f.module.AllocateId();
+    f.module.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlMaskNone);
+    f.module.AddFunction(spv::OpBranchConditional, condition, arm, merge);
+    f.module.AddFunction(spv::OpLabel, arm);
+    f.module.AddFunction(spv::OpBranch, merge);
+    f.module.AddFunction(spv::OpLabel, merge);
+    f.Store(output, lane);
+    auto words = f.End();
+    words[1] = version;
+    return words;
+}
+
+void testSplicedArmsKeepDistinctTargets() {
+    struct Case {
+        std::uint32_t version;
+        bool maximal;
+        bool splices;
+        const char* what;
+    };
+    const bool cleanup = switchedOn("APS5_SPIRV_CFG_CLEANUP");
+    const std::array cases{
+        Case{0x00010500u, false, cleanup, "SPIR-V 1.5"},
+        Case{0x00010600u, false, false, "SPIR-V 1.6"},
+        Case{0x00010500u, true, false, "SPIR-V 1.5 with MaximallyReconvergesKHR"},
+    };
+    for (const auto& item : cases) {
+        std::uint32_t arm = 0;
+        const auto specialized = SpecializeSpirv(emptyThenModule(item.version, item.maximal, arm));
+        const auto branches = instructionsOf(specialized, spv::OpBranchConditional);
+        bool armLabelKept = false;
+        for (const auto& label : instructionsOf(specialized, spv::OpLabel)) armLabelKept |= label[1] == arm;
+        const std::string context = std::string(" (") + item.what + ")";
+        check(!item.splices || !armLabelKept, ("an empty arm whose selection header also branches to the merge was kept" + context).c_str());
+        check(item.splices || (armLabelKept && branches.size() == 1u && branches[0][2] != branches[0][3]), ("an empty arm was spliced into a conditional branch whose true and false labels are the same" + context).c_str());
+        check(SpecializeSpirv(specialized) == specialized, ("specializing a module with a kept or spliced empty arm again changed it" + context).c_str());
+    }
+}
+
+std::vector<std::uint32_t> straightLineModule(std::uint32_t& output, std::uint32_t& sum) {
+    NumberingFixture f;
+    output = f.Output(f.typePrivatePtr);
+    f.Begin();
+    const auto lane = f.Value(spv::OpLoad, f.typeU32, {f.lane});
+    const std::array blocks{f.module.AllocateId(), f.module.AllocateId(), f.module.AllocateId()};
+    f.module.AddFunction(spv::OpBranch, blocks[0]);
+    f.module.AddFunction(spv::OpLabel, blocks[0]);
+    sum = f.Value(spv::OpIAdd, f.typeU32, {lane, f.U32(1u)});
+    f.module.AddFunction(spv::OpBranch, blocks[1]);
+    f.module.AddFunction(spv::OpLabel, blocks[1]);
+    f.Store(output, sum);
+    f.module.AddFunction(spv::OpBranch, blocks[2]);
+    f.module.AddFunction(spv::OpLabel, blocks[2]);
+    return f.End();
+}
+
+void testStraightLineBlocksMerge() {
+    std::uint32_t output = 0;
+    std::uint32_t sum = 0;
+    const auto specialized = SpecializeSpirv(straightLineModule(output, sum));
+    if (!switchedOn("APS5_SPIRV_CFG_CLEANUP")) check(countOf(specialized, spv::OpLabel) == 4u && countOf(specialized, spv::OpBranch) == 3u, "without block cleanup a chain of blocks that each have one predecessor was merged");
+    else check(countOf(specialized, spv::OpLabel) == 1u && countOf(specialized, spv::OpBranch) == 0u, "a chain of blocks that each have one predecessor was not merged into one block");
+    check(storedValue(specialized, output) == sum && countOf(specialized, spv::OpIAdd) == 1u, "merging straight-line blocks lost or changed their instructions");
+}
+
+std::vector<std::uint32_t> structuralBlocksModule(std::vector<std::uint32_t>& kept) {
+    NumberingFixture f;
+    const auto zero = f.U32(0u);
+    const auto output = f.Output(f.typePrivatePtr);
+    const auto entry = f.Begin();
+    const auto lane = f.Value(spv::OpLoad, f.typeU32, {f.lane});
+    const auto condition = f.Value(spv::OpINotEqual, f.typeBool, {lane, zero});
+    const auto inner = f.Value(spv::OpULessThan, f.typeBool, {lane, f.U32(10u)});
+    const auto then = f.module.AllocateId();
+    const auto nested = f.module.AllocateId();
+    const auto innerMerge = f.module.AllocateId();
+    const auto outerMerge = f.module.AllocateId();
+    const auto header = f.module.AllocateId();
+    const auto body = f.module.AllocateId();
+    const auto continueTarget = f.module.AllocateId();
+    const auto loopMerge = f.module.AllocateId();
+    kept = {entry, then, nested, innerMerge, outerMerge, header, body, continueTarget, loopMerge};
+    f.module.AddFunction(spv::OpSelectionMerge, outerMerge, spv::SelectionControlMaskNone);
+    f.module.AddFunction(spv::OpBranchConditional, condition, then, outerMerge);
+    f.module.AddFunction(spv::OpLabel, then);
+    f.module.AddFunction(spv::OpSelectionMerge, innerMerge, spv::SelectionControlMaskNone);
+    f.module.AddFunction(spv::OpBranchConditional, inner, nested, innerMerge);
+    f.module.AddFunction(spv::OpLabel, nested);
+    f.Store(output, lane);
+    f.module.AddFunction(spv::OpBranch, innerMerge);
+    f.module.AddFunction(spv::OpLabel, innerMerge);
+    f.module.AddFunction(spv::OpBranch, outerMerge);
+    f.module.AddFunction(spv::OpLabel, outerMerge);
+    f.module.AddFunction(spv::OpBranch, header);
+    f.module.AddFunction(spv::OpLabel, header);
+    f.module.AddFunction(spv::OpLoopMerge, loopMerge, continueTarget, spv::LoopControlMaskNone);
+    f.module.AddFunction(spv::OpBranch, body);
+    f.module.AddFunction(spv::OpLabel, body);
+    f.Store(output, zero);
+    f.module.AddFunction(spv::OpBranchConditional, condition, continueTarget, loopMerge);
+    f.module.AddFunction(spv::OpLabel, continueTarget);
+    f.module.AddFunction(spv::OpBranch, header);
+    f.module.AddFunction(spv::OpLabel, loopMerge);
+    return f.End();
+}
+
+void testStructuralBlocksStay() {
+    std::vector<std::uint32_t> kept;
+    const auto specialized = SpecializeSpirv(structuralBlocksModule(kept));
+    std::set<std::uint32_t> labels;
+    for (const auto& label : instructionsOf(specialized, spv::OpLabel)) labels.insert(label[1]);
+    check(labels == std::set<std::uint32_t>(kept.begin(), kept.end()), "block cleanup removed or merged a merge block, a continue target, a loop header or its body");
+    check(countOf(specialized, spv::OpLoopMerge) == 1u && countOf(specialized, spv::OpSelectionMerge) == 2u, "block cleanup lost a merge instruction");
+}
+
+std::vector<std::uint32_t> identicalFunctionsModule() {
+    auto words = computeModule(60u, {
+        spirvOp(4, spv::OpConstant), 2u, 20u, 7u,
+        spirvOp(4, spv::OpConstant), 2u, 21u, 7u,
+        spirvOp(3, spv::OpTypeFunction), 22u, 2u,
+        spirvOp(3, spv::OpDecorate), 45u, spv::DecorationRelaxedPrecision,
+    }, {
+        spirvOp(4, spv::OpFunctionCall), 2u, 12u, 30u,
+        spirvOp(4, spv::OpFunctionCall), 2u, 13u, 31u,
+        spirvOp(4, spv::OpFunctionCall), 2u, 14u, 40u,
+        spirvOp(5, spv::OpIAdd), 2u, 15u, 12u, 13u,
+        spirvOp(5, spv::OpIAdd), 2u, 16u, 15u, 14u,
+        spirvOp(3, spv::OpStore), 9u, 16u,
+    });
+    for (const auto& [function, label, loaded, sum, constant] : std::array<std::array<std::uint32_t, 5>, 3>{{{30u, 32u, 33u, 34u, 20u}, {31u, 35u, 36u, 37u, 21u}, {40u, 43u, 44u, 45u, 20u}}}) {
+        for (const auto word : {spirvOp(5, spv::OpFunction), 2u, function, 0u, 22u, spirvOp(2, spv::OpLabel), label, spirvOp(4, spv::OpLoad), 2u, loaded, 9u,
+                 spirvOp(5, spv::OpIAdd), 2u, sum, loaded, constant, spirvOp(2, spv::OpReturnValue), sum, spirvOp(1, spv::OpFunctionEnd)}) words.push_back(word);
+    }
+    return words;
+}
+
+void testIdenticalFunctionsMerge() {
+    const auto specialized = SpecializeSpirv(identicalFunctionsModule());
+    std::set<std::uint32_t> functions;
+    for (const auto& function : instructionsOf(specialized, spv::OpFunction)) functions.insert(function[2]);
+    const auto calls = instructionsOf(specialized, spv::OpFunctionCall);
+    if (!switchedOn("APS5_SPIRV_CFG_CLEANUP")) {
+        check(functions == std::set<std::uint32_t>{10u, 30u, 31u, 40u} && calls.size() == 3u && calls[0][3] == 30u && calls[1][3] == 31u && calls[2][3] == 40u, "without block cleanup identical functions were merged");
+        return;
+    }
+    check(functions == std::set<std::uint32_t>{10u, 30u, 40u}, "functions that differ only in constants of one value and their ids were not merged, or a function with a decorated result was merged");
+    check(calls.size() == 3u && calls[0][3] == 30u && calls[1][3] == 30u && calls[2][3] == 40u, "a call to a merged function does not call the kept function");
+    check(countOf(specialized, spv::OpIAdd) == 4u, "merging functions changed their bodies");
+}
+
+void testCleanupIsStable() {
+    std::uint32_t first = 0;
+    std::uint32_t second = 0;
+    std::vector<std::uint32_t> kept;
+    const std::vector<std::vector<std::uint32_t>> modules{
+        emptyArmModule(false, first, second), emptyArmModule(true, first, second), straightLineModule(first, second), structuralBlocksModule(kept), identicalFunctionsModule(),
+    };
+    for (const auto& module : modules) {
+        const auto once = SpecializeSpirv(module);
+        check(SpecializeSpirv(module) == once, "two cleanups of one module gave different words");
+        check(SpecializeSpirv(once) == once, "cleaning a cleaned module again changed it");
+    }
+}
+
+std::vector<std::uint32_t> forwardingCasesModule(std::uint32_t cases, std::uint32_t& merge) {
+    NumberingFixture f;
+    const auto output = f.Output(f.typePrivatePtr);
+    f.Begin();
+    const auto lane = f.Value(spv::OpLoad, f.typeU32, {f.lane});
+    merge = f.module.AllocateId();
+    std::vector<std::uint32_t> labels(cases);
+    for (auto& label : labels) label = f.module.AllocateId();
+    std::vector<std::uint32_t> words{lane, merge};
+    for (std::uint32_t index = 0; index < cases; ++index) {
+        words.push_back(index);
+        words.push_back(labels[index]);
+    }
+    f.module.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlMaskNone);
+    f.module.AddFunction(spv::OpSwitch, std::span<const std::uint32_t>(words));
+    for (const auto label : labels) {
+        f.module.AddFunction(spv::OpLabel, label);
+        f.module.AddFunction(spv::OpBranch, merge);
+    }
+    f.module.AddFunction(spv::OpLabel, merge);
+    f.Store(output, lane);
+    return f.End();
+}
+
+void testForwardingCasesAreSpliced() {
+    constexpr std::uint32_t cases = 48;
+    std::uint32_t merge = 0;
+    const auto specialized = SpecializeSpirv(forwardingCasesModule(cases, merge));
+    const auto switches = instructionsOf(specialized, spv::OpSwitch);
+    check(SpecializeSpirv(specialized) == specialized, "specializing a switch whose empty cases were spliced again changed it");
+    if (!switchedOn("APS5_SPIRV_CFG_CLEANUP")) {
+        check(countOf(specialized, spv::OpLabel) == cases + 2u, "without block cleanup the empty cases of a switch were spliced");
+        return;
+    }
+    bool direct = switches.size() == 1u && switches[0].size() == 3u + 2u * cases;
+    for (std::size_t index = 4; direct && index < switches[0].size(); index += 2u) direct = switches[0][index] == merge;
+    check(direct && countOf(specialized, spv::OpLabel) == 2u, "the empty cases of a switch that only branch to its merge block were not all spliced");
+}
+
+std::vector<std::uint32_t> longChainModule(std::uint32_t blocks, std::uint32_t& output, std::uint32_t& sum) {
+    NumberingFixture f;
+    output = f.Output(f.typePrivatePtr);
+    f.Begin();
+    sum = f.Value(spv::OpLoad, f.typeU32, {f.lane});
+    for (std::uint32_t block = 0; block < blocks; ++block) {
+        const auto next = f.module.AllocateId();
+        f.module.AddFunction(spv::OpBranch, next);
+        f.module.AddFunction(spv::OpLabel, next);
+        if (block % 64u == 0u) sum = f.Value(spv::OpIAdd, f.typeU32, {sum, f.U32(block + 1u)});
+    }
+    f.Store(output, sum);
+    return f.End();
+}
+
+void testLongChainsMergeIntoOneBlock() {
+    constexpr std::uint32_t blocks = 640;
+    std::uint32_t output = 0;
+    std::uint32_t sum = 0;
+    const auto specialized = SpecializeSpirv(longChainModule(blocks, output, sum));
+    check(storedValue(specialized, output) == sum && countOf(specialized, spv::OpIAdd) == blocks / 64u, "merging a long chain of blocks lost or changed its instructions");
+    if (!switchedOn("APS5_SPIRV_CFG_CLEANUP")) {
+        check(countOf(specialized, spv::OpLabel) == blocks + 1u, "without block cleanup a long chain of blocks was merged");
+        return;
+    }
+    check(countOf(specialized, spv::OpLabel) == 1u && countOf(specialized, spv::OpBranch) == 0u, "a long chain of blocks that each have one predecessor was not merged into one block");
+}
+
 int main() {
     testNormalizedConstantsIgnoreDeadValuesAndDeclarationOrder();
     testNormalizedIdsStayBelowTheInputBound();
@@ -1702,6 +2013,15 @@ int main() {
     testNumberingIsStableAndDeterministic();
     testConditionsFoldedAfterNumberingArePruned();
     testDeadValuesAreNotDecodedWithoutCopies();
+    testEmptyArmsAreSpliced();
+    testPhiPredecessorsStayDistinct();
+    testSplicedArmsKeepDistinctTargets();
+    testStraightLineBlocksMerge();
+    testStructuralBlocksStay();
+    testIdenticalFunctionsMerge();
+    testCleanupIsStable();
+    testForwardingCasesAreSpliced();
+    testLongChainsMergeIntoOneBlock();
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;

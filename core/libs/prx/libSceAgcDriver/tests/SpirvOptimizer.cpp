@@ -786,6 +786,52 @@ OpFunctionEnd
     }
 }
 
+void testEmptyArmBesideItsMergeStaysValid(bool maximal = false) {
+    std::string source = R"(OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %index %output
+OpExecutionMode %main LocalSize 8 1 1
+OpDecorate %index BuiltIn LocalInvocationIndex
+%void = OpTypeVoid
+%bool = OpTypeBool
+%uint = OpTypeInt 32 0
+%input = OpTypePointer Input %uint
+%private = OpTypePointer Private %uint
+%function = OpTypeFunction %void
+%zero = OpConstant %uint 0
+%index = OpVariable %input Input
+%output = OpVariable %private Private
+%main = OpFunction %void None %function
+%entry = OpLabel
+%lane = OpLoad %uint %index
+%condition = OpIEqual %bool %lane %zero
+OpSelectionMerge %merge None
+OpBranchConditional %condition %then %merge
+%then = OpLabel
+OpBranch %merge
+%merge = OpLabel
+OpStore %output %lane
+OpReturn
+OpFunctionEnd
+)";
+    if (maximal) {
+        source.insert(source.find("OpMemoryModel"), "OpExtension \"SPV_KHR_maximal_reconvergence\"\n");
+        source.insert(source.find("OpDecorate"), "OpExecutionMode %main MaximallyReconvergesKHR\n");
+    }
+    const std::string variant = maximal ? "SPIR-V 1.4 MaximallyReconvergesKHR" : "SPIR-V 1.6";
+    try {
+        auto words = assemble(source);
+        const auto version = maximal ? 0x00010400u : Spirv16;
+        words[1] = version;
+        static_cast<void>(ShaderRecompiler::ValidateAndOptimizeSpirv(words, Vulkan13, version, false, false));
+        const auto specialized = ShaderRecompiler::SpecializeSpirv(words);
+        static_cast<void>(ShaderRecompiler::ValidateAndOptimizeSpirv(specialized, Vulkan13, version, false, false));
+        check(ShaderRecompiler::SpecializeSpirv(specialized) == specialized, variant + " empty arm beside its merge specialization is not stable");
+    } catch (const std::exception& error) {
+        check(false, "specialized " + variant + " empty arm beside its merge: " + error.what());
+    }
+}
+
 void testLongControlFlow(bool optimizationEnabled, bool large) {
     const char* mode = std::getenv("APS5_SPIRV_OPT");
     const bool full = mode != nullptr && std::string(mode) == "full";
@@ -1196,6 +1242,117 @@ OpFunctionEnd
         }
     }
 }
+
+void testBlockCleanupKeepsModulesValid() {
+    struct Case {
+        const char* name;
+        std::string source;
+        spv::Op op;
+        std::size_t count;
+        std::size_t uncleaned;
+    };
+    const bool cleanup = switchedOn("APS5_SPIRV_CFG_CLEANUP");
+    const std::vector<Case> cases{
+        {"a spliced empty arm", numberingModuleHeader("") + R"(%main = OpFunction %void None %function
+%entry = OpLabel
+%lane = OpLoad %uint %index
+%condition = OpINotEqual %bool %lane %zero
+OpSelectionMerge %merge None
+OpBranchConditional %condition %then %else
+%then = OpLabel
+%sum = OpIAdd %uint %lane %one
+OpBranch %merge
+%else = OpLabel
+OpBranch %merge
+%merge = OpLabel
+%value = OpPhi %uint %sum %then %two %else
+OpStore %first %value
+OpReturn
+OpFunctionEnd
+)", spv::OpLabel, 3u, 4u},
+        {"a straight-line chain", numberingModuleHeader("") + R"(%main = OpFunction %void None %function
+%entry = OpLabel
+%lane = OpLoad %uint %index
+OpBranch %b0
+%b0 = OpLabel
+%sum = OpIAdd %uint %lane %one
+OpBranch %b1
+%b1 = OpLabel
+OpStore %first %sum
+OpBranch %b2
+%b2 = OpLabel
+OpReturn
+OpFunctionEnd
+)", spv::OpLabel, 1u, 4u},
+        {"merge blocks and continue targets", numberingModuleHeader("") + R"(%main = OpFunction %void None %function
+%entry = OpLabel
+%lane = OpLoad %uint %index
+%condition = OpINotEqual %bool %lane %zero
+%inner = OpULessThan %bool %lane %ten
+OpSelectionMerge %outerMerge None
+OpBranchConditional %condition %then %outerMerge
+%then = OpLabel
+OpSelectionMerge %innerMerge None
+OpBranchConditional %inner %nested %innerMerge
+%nested = OpLabel
+OpStore %first %lane
+OpBranch %innerMerge
+%innerMerge = OpLabel
+OpBranch %outerMerge
+%outerMerge = OpLabel
+OpBranch %header
+%header = OpLabel
+OpLoopMerge %loopMerge %continue None
+OpBranch %body
+%body = OpLabel
+OpStore %first %zero
+OpBranchConditional %condition %continue %loopMerge
+%continue = OpLabel
+OpBranch %header
+%loopMerge = OpLabel
+OpReturn
+OpFunctionEnd
+)", spv::OpLabel, 9u, 9u},
+        {"identical functions", numberingModuleHeader("") + R"(%uintFunction = OpTypeFunction %uint
+%seven = OpConstant %uint 7
+%sevenAgain = OpConstant %uint 7
+%helperA = OpFunction %uint None %uintFunction
+%a = OpLabel
+%aLoad = OpLoad %uint %first
+%aSum = OpIAdd %uint %aLoad %seven
+OpReturnValue %aSum
+OpFunctionEnd
+%helperB = OpFunction %uint None %uintFunction
+%b = OpLabel
+%bLoad = OpLoad %uint %first
+%bSum = OpIAdd %uint %bLoad %sevenAgain
+OpReturnValue %bSum
+OpFunctionEnd
+%main = OpFunction %void None %function
+%entry = OpLabel
+%callA = OpFunctionCall %uint %helperA
+%callB = OpFunctionCall %uint %helperB
+%total = OpIAdd %uint %callA %callB
+OpStore %second %total
+OpReturn
+OpFunctionEnd
+)", spv::OpFunction, 2u, 3u},
+    };
+    for (const auto& item : cases) {
+        const std::string label = std::string("block cleanup of ") + item.name;
+        const auto expected = cleanup ? item.count : item.uncleaned;
+        try {
+            const auto words = assemble(item.source);
+            static_cast<void>(ShaderRecompiler::ValidateAndOptimizeSpirv(words, Vulkan11, Spirv13, false, false));
+            const auto specialized = ShaderRecompiler::SpecializeSpirv(words);
+            static_cast<void>(ShaderRecompiler::ValidateAndOptimizeSpirv(specialized, Vulkan11, Spirv13, false, false));
+            check(opcodeCount(specialized, item.op) == expected, label + ": kept " + std::to_string(opcodeCount(specialized, item.op)) + " instructions where " + std::to_string(expected) + " were expected");
+            check(ShaderRecompiler::SpecializeSpirv(specialized) == specialized, label + ": specialization is not stable");
+        } catch (const std::exception& error) {
+            check(false, label + ": " + error.what());
+        }
+    }
+}
 }
 
 int main() {
@@ -1205,6 +1362,8 @@ int main() {
     testLargeFunctionArray();
     testSpecializedSelectionExitSpirv16();
     testSpecializedSelectionExitSpirv16(true);
+    testEmptyArmBesideItsMergeStaysValid();
+    testEmptyArmBesideItsMergeStaysValid(true);
     testInvalidInputIsRejected();
     testSpecializedSelectionExit();
     testSpecializedDeadContinue();
@@ -1217,6 +1376,7 @@ int main() {
     testSpecializedPrivateCompositeTableLoad();
     testBallotsMergedIntoOneBlockShareOneBallot(optimizationEnabled);
     testValueNumberingKeepsModulesValid();
+    testBlockCleanupKeepsModulesValid();
     if (failures != 0) {
         std::fprintf(stderr, "%d optimizer check(s) failed\n", failures);
         return 1;
