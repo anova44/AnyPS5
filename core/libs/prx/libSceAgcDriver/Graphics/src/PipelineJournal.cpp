@@ -1417,7 +1417,7 @@ private:
             try {
                 auto journal = Journal::Instance().Load();
                 const auto graphicsLimit = configured("APS5_PIPELINE_JOURNAL_ENTRIES", 4096u);
-                const auto computeLimit = configured("APS5_PIPELINE_JOURNAL_COMPUTE_ENTRIES", 1024u);
+                const auto computeLimit = configured("APS5_PIPELINE_JOURNAL_COMPUTE_ENTRIES", 4096u);
                 const auto compute = static_cast<std::uint64_t>(std::ranges::count_if(journal.entries, [](const LoadedEntry& entry) { return entry.kind == ComputeRecord; }));
                 const auto graphics = journal.entries.size() - compute;
                 auto graphicsLeft = graphics > graphicsLimit ? graphics - graphicsLimit : 0u;
