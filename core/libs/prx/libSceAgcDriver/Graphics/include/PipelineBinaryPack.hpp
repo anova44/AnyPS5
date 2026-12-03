@@ -105,6 +105,8 @@ private:
     OpenSummary openLocked(bool exclusive);
     void scanLocked(std::uint64_t from, std::uint64_t size, bool exclusive, OpenSummary& summary);
     void catchUp();
+    bool refresh();
+    [[nodiscard]] std::optional<Entry> lookup(const Identity& identity, const Key& pipelineKey) const;
     [[nodiscard]] std::optional<std::uint64_t> fileSize() const;
 
     std::filesystem::path path;

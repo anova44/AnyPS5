@@ -227,9 +227,29 @@ void Pack::catchUp() {
         valid = headerValid;
         known = validBytes;
     }
-    if (!valid || !size.has_value() || *size <= known) return;
+    if (!size.has_value()) return;
+    if (!valid) {
+        if (*size != 0u) static_cast<void>(openLocked(false));
+        return;
+    }
+    if (*size <= known) return;
     OpenSummary ignored;
     scanLocked(known, *size, false, ignored);
+}
+
+bool Pack::refresh() {
+    std::unique_lock appendLock(appendMutex, std::try_to_lock);
+    if (!appendLock.owns_lock()) return false;
+    const auto before = Bytes();
+    catchUp();
+    return Bytes() != before;
+}
+
+std::optional<Pack::Entry> Pack::lookup(const Identity& identity, const Key& pipelineKey) const {
+    std::shared_lock lock(indexMutex);
+    const auto found = index.find({identity, pipelineKey});
+    if (found == index.end()) return std::nullopt;
+    return found->second;
 }
 
 OpenSummary Pack::openLocked(bool exclusive) {
@@ -318,13 +338,10 @@ void Pack::scanLocked(std::uint64_t from, std::uint64_t size, bool exclusive, Op
 }
 
 std::optional<Record> Pack::Find(const Identity& identity, const Key& pipelineKey) {
-    Entry entry;
-    {
-        std::shared_lock lock(indexMutex);
-        const auto found = index.find({identity, pipelineKey});
-        if (found == index.end()) return std::nullopt;
-        entry = found->second;
-    }
+    auto indexed = lookup(identity, pipelineKey);
+    if (!indexed.has_value() && refresh()) indexed = lookup(identity, pipelineKey);
+    if (!indexed.has_value()) return std::nullopt;
+    const auto entry = *indexed;
     std::vector<std::byte> payload(static_cast<std::size_t>(entry.payloadBytes));
     bool read = false;
     {

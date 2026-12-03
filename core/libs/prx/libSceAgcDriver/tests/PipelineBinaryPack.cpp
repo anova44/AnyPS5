@@ -295,6 +295,25 @@ void OpenWhileLocked(const std::filesystem::path& directory) {
     std::puts("pipeline binary pack open: a whole pack is scanned without its lock file, which is taken only to cut an unfinished record");
 }
 
+void FindAfterAnotherWriter(const std::filesystem::path& directory) {
+    const auto path = directory / "shared.pack";
+    const auto global = KeyOf(10u, 32u);
+    Binaries::Pack reader(path, global, Unlimited);
+    Require(reader.Open().records == 0u, "a pack that does not exist yet opened with records");
+    Binaries::Pack writer(path, global, Unlimited);
+    static_cast<void>(writer.Open());
+    Require(writer.Append(Sample(0, global), false) == Binaries::AppendOutcome::Written, "the other writer's first record was not written");
+    Require(reader.Find(Sample(0, global).identity, Sample(0, global).pipelineKey) == Sample(0, global), "a record another writer put in a pack that did not exist at the open was not found");
+    Require(writer.Append(Sample(1, global), false) == Binaries::AppendOutcome::Written, "the other writer's second record was not written");
+    auto lockPath = path;
+    lockPath += ".lock";
+    const AgcDriver::Graphics::JournalFileLock held(lockPath);
+    Require(held.Held(), "the test could not take the pack's lock file");
+    Require(reader.Find(Sample(1, global).identity, Sample(1, global).pipelineKey) == Sample(1, global) && reader.Records() == 2u, "a record another writer appended after this pack's last scan was not found, so its pipeline would be compiled again");
+    Require(!reader.Find(Sample(2, global).identity, Sample(2, global).pipelineKey).has_value(), "a record no writer appended was found");
+    std::puts("pipeline binary pack lookup: a miss first indexes what another writer appended since the last scan, without the lock file");
+}
+
 int main() {
     try {
         const auto directory = std::filesystem::temp_directory_path() / ("aps5-pipeline-binary-pack-" + std::to_string(std::random_device{}()));
@@ -314,6 +333,7 @@ int main() {
         IndexLookup(directory);
         ForeignFilesAndCap(directory);
         OpenWhileLocked(directory);
+        FindAfterAnotherWriter(directory);
         std::puts("pipeline binary pack tests passed");
         return 0;
     } catch (const std::exception& error) {
