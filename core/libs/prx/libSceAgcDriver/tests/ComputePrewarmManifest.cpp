@@ -211,7 +211,7 @@ void WriterThread(const std::filesystem::path& directory) {
 
 int RunSelf(const std::filesystem::path& self, const std::filesystem::path& file, const char* tag) {
 #ifdef _WIN32
-    return _wsystem((L"\"" + self.native() + L"\" --append \"" + file.native() + L"\" " + std::filesystem::path(tag).native()).c_str());
+    return _wsystem((L"\"\"" + self.native() + L"\" --append \"" + file.native() + L"\" " + std::filesystem::path(tag).native() + L"\"").c_str());
 #else
     return std::system(("\"" + self.string() + "\" --append \"" + file.string() + "\" " + tag).c_str());
 #endif
