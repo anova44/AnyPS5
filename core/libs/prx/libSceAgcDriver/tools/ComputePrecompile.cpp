@@ -207,6 +207,7 @@ int Run(const Options& options) {
             } else {
                 std::printf("%llu programs prepared, %llu failed, %llu made for another target; %.1f s\n", static_cast<unsigned long long>(summary.programsPrepared), static_cast<unsigned long long>(summary.programsFailed), static_cast<unsigned long long>(summary.programsOtherTarget), std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
                 PrintCounters("pipelines", summary.counters);
+                if (const auto binaries = device.PipelineBinaryTotals()) std::printf("pipeline binaries: %llu made from stored binaries, %llu appended (%.1f MiB), %llu not stored, %llu write failures; %llu pipelines, %.1f MiB in the pack\n", static_cast<unsigned long long>(binaries->hits), static_cast<unsigned long long>(binaries->appended), static_cast<double>(binaries->appendedBytes) / 1048576.0, static_cast<unsigned long long>(binaries->unstored), static_cast<unsigned long long>(binaries->writeFailures), static_cast<unsigned long long>(binaries->records), static_cast<double>(binaries->packBytes) / 1048576.0);
                 if (summary.programsFailed != 0u || summary.counters.failed != 0u) status = 1;
             }
         }

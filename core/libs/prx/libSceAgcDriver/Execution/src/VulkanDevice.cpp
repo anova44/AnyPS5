@@ -377,7 +377,7 @@ bool CoreVulkanCapability(std::uint32_t capability) {
     }
 }
 
-void CreateComputePipeline(VkDevice device, PFN_vkCreateComputePipelines create, VkPipelineCache cache, VkShaderModule module, VkPipelineLayout layout, VkPipelineCreateFlags flags, VkPipelineShaderStageCreateFlags stageFlags, const VkSpecializationInfo* specialization, std::uint32_t subgroupSize, VkPipeline* pipeline, Graphics::PipelineCacheSynchronization* synchronization = nullptr) {
+void CreateComputePipeline(VkDevice device, PFN_vkCreateComputePipelines create, VkPipelineCache cache, VkShaderModule module, VkPipelineLayout layout, VkPipelineCreateFlags flags, VkPipelineShaderStageCreateFlags stageFlags, const VkSpecializationInfo* specialization, std::uint32_t subgroupSize, VkPipeline* pipeline, Graphics::PipelineCacheSynchronization* synchronization = nullptr, Graphics::PipelineBinaries::Store* binaries = nullptr, const std::optional<Graphics::PipelineBinaries::Identity>& identity = std::nullopt) {
     VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     info.flags = flags;
     info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -390,9 +390,21 @@ void CreateComputePipeline(VkDevice device, PFN_vkCreateComputePipelines create,
     subgroup.requiredSubgroupSize = subgroupSize;
     if (subgroupSize != 0) info.stage.pNext = &subgroup;
     info.layout = layout;
-    auto cacheLock = synchronization != nullptr ? synchronization->LockForPipelineUse() : Graphics::PipelineCacheSynchronization::PipelineUseLock{};
-    check(create(device, cache, 1, &info, nullptr, pipeline), "vkCreateComputePipelines");
+    if (binaries != nullptr && identity.has_value()) {
+        *pipeline = binaries->CreateCompute(info, *identity);
+    } else {
+        auto cacheLock = synchronization != nullptr ? synchronization->LockForPipelineUse() : Graphics::PipelineCacheSynchronization::PipelineUseLock{};
+        check(create(device, cache, 1, &info, nullptr, pipeline), "vkCreateComputePipelines");
+    }
     PerformanceCounters::CountPipeline();
+}
+
+std::optional<Graphics::PipelineBinaries::Identity> PipelineBinaryIdentity(const ShaderRecompiler::RecompileResult& shader, std::initializer_list<std::uint64_t> variant) {
+    const auto identity = Graphics::DescribedPipelineIdentity(shader);
+    if (identity.Empty()) return std::nullopt;
+    std::uint64_t hash = 0xcbf29ce484222325ull;
+    for (const auto value : variant) hash = (hash ^ value) * 0x100000001b3ull;
+    return Graphics::PipelineBinaries::Identity{identity.low, identity.high, hash};
 }
 
 #ifdef _WIN32
@@ -750,6 +762,8 @@ struct VulkanDevice::State {
     bool pushDescriptors = false;
     bool depthUploadImage = false;
     bool maintenance5 = false;
+    bool pipelineBinaries = false;
+    VulkanDevice::PipelineBinaryStoreState pipelineBinaryState = VulkanDevice::PipelineBinaryStoreState::NotRequested;
     bool fillModeNonSolid = false;
     bool wideLines = false;
     std::uint32_t srgbDecodeFormats = 0;
@@ -884,6 +898,7 @@ struct VulkanDevice::State {
     std::unique_ptr<Graphics::PlaceholderImages> placeholderImages;
     std::unique_ptr<Graphics::TextureCache> textureCache;
     std::unique_ptr<Graphics::PipelineCache> pipelineCache;
+    std::unique_ptr<Graphics::PipelineBinaries::Store> pipelineBinaryStore;
     std::unique_ptr<Graphics::DescriptorCache> descriptorCache;
     std::unique_ptr<Graphics::VertexInputCache> vertexInputs;
     Graphics::VertexBufferFormats vertexFormats;
@@ -1425,6 +1440,7 @@ struct VulkanDevice::State {
             scaler.reset();
             hdrScaler.reset();
             pipelineCache.reset();
+            pipelineBinaryStore.reset();
             context.bufferPool.reset();
             bufferPool.reset();
             const auto destroyFence = reinterpret_cast<PFN_vkDestroyFence>(deviceProc(device, "vkDestroyFence"));
@@ -2721,6 +2737,39 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, b
         pipelineFeatures.pNext = byteFeatures.pNext;
         byteFeatures.pNext = &pipelineFeatures;
     }
+    VkPhysicalDevicePipelineBinaryFeaturesKHR pipelineBinaryFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_FEATURES_KHR};
+    if (!compileOnly && Graphics::PipelineBinaries::Requested()) {
+        const char* unavailable = nullptr;
+        VkPhysicalDevicePipelineBinaryPropertiesKHR pipelineBinaryProperties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_PROPERTIES_KHR};
+        if (!hasExtension(VK_KHR_PIPELINE_BINARY_EXTENSION_NAME)) {
+            unavailable = "the device lacks VK_KHR_pipeline_binary";
+        } else if (!state->maintenance5) {
+            unavailable = "VK_KHR_pipeline_binary needs VK_KHR_maintenance5, which the device enables only with graphics pipeline libraries";
+        } else if (state->pipelineExecutableInfo) {
+            unavailable = "APS5_PIPELINE_STATS captures pipeline statistics, which a pipeline made from binaries may not have";
+        } else {
+            VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &pipelineBinaryFeatures};
+            state->InstanceFunction<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2")(selected, &features);
+            VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &pipelineBinaryProperties};
+            state->InstanceFunction<PFN_vkGetPhysicalDeviceProperties2>("vkGetPhysicalDeviceProperties2")(selected, &properties);
+            if (pipelineBinaryFeatures.pipelineBinaries != VK_TRUE) unavailable = "the device does not support the pipelineBinaries feature";
+        }
+        if (unavailable == nullptr) {
+            state->pipelineBinaries = true;
+            deviceExtensions.push_back(VK_KHR_PIPELINE_BINARY_EXTENSION_NAME);
+            deviceInfo.enabledExtensionCount = static_cast<std::uint32_t>(deviceExtensions.size());
+            deviceInfo.ppEnabledExtensionNames = deviceExtensions.data();
+            pipelineBinaryFeatures = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_FEATURES_KHR};
+            pipelineBinaryFeatures.pipelineBinaries = VK_TRUE;
+            pipelineBinaryFeatures.pNext = byteFeatures.pNext;
+            byteFeatures.pNext = &pipelineBinaryFeatures;
+            const auto yes = [](VkBool32 value) { return value == VK_TRUE ? "yes" : "no"; };
+            std::fprintf(stderr, "[pipeline-binaries] VK_KHR_pipeline_binary enabled (internal cache %s, its control %s, internal cache preferred %s, compressed data %s)\n", yes(pipelineBinaryProperties.pipelineBinaryInternalCache), yes(pipelineBinaryProperties.pipelineBinaryInternalCacheControl), yes(pipelineBinaryProperties.pipelineBinaryPrefersInternalCache), yes(pipelineBinaryProperties.pipelineBinaryCompressedData));
+        } else {
+            state->pipelineBinaryState = PipelineBinaryStoreState::Unsupported;
+            std::fprintf(stderr, "[pipeline-binaries] APS5_PIPELINE_BINARY_STORE is set but the store is off: %s; compute pipelines stay in the pipeline cache\n", unavailable);
+        }
+    }
     VkPhysicalDeviceFaultFeaturesEXT faultFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT};
     if (hasExtension(VK_EXT_DEVICE_FAULT_EXTENSION_NAME)) {
         VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &faultFeatures};
@@ -2998,6 +3047,23 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, b
     }
     static const bool headlessPipelineCache = std::getenv("APS5_HEADLESS_PIPELINE_CACHE") != nullptr;
     state->pipelineCache = std::make_unique<Graphics::PipelineCache>(graphicsContext(), state->properties, window != nullptr || compileOnly || headlessPipelineCache || state->precompile);
+    if (state->pipelineBinaries) {
+        const auto path = Graphics::PipelineBinaries::DefaultPath();
+        if (path.empty()) {
+            state->pipelineBinaryState = PipelineBinaryStoreState::Unsupported;
+            std::fprintf(stderr, "[pipeline-binaries] APS5_PIPELINE_BINARY_STORE is set but the store is off: the shader disk cache is off, so there is no version folder to keep it in\n");
+        } else {
+            try {
+                state->pipelineBinaryStore = std::make_unique<Graphics::PipelineBinaries::Store>(state->device, state->deviceProc, path);
+                state->pipelineBinaryState = PipelineBinaryStoreState::Running;
+            } catch (const std::bad_alloc&) {
+                throw;
+            } catch (const std::exception& error) {
+                state->pipelineBinaryState = PipelineBinaryStoreState::Failed;
+                std::fprintf(stderr, "[pipeline-binaries] the store is off: %s; compute pipelines stay in the pipeline cache\n", error.what());
+            }
+        }
+    }
     if (!compileOnly) {
         std::unique_lock gpuLock(GuestMemory::GpuMutex(), std::defer_lock);
         if (!GuestMemory::GpuMutex().HeldByThisThread()) gpuLock.lock();
@@ -3209,6 +3275,15 @@ std::uint64_t VulkanDevice::ComputePipelinesCreated() const {
 
 std::uint64_t VulkanDevice::ComputeCompilesAtUse() const {
     return state->computeCompilesAtUse.load(std::memory_order_relaxed);
+}
+
+VulkanDevice::PipelineBinaryStoreState VulkanDevice::PipelineBinaryStoreStatus() const {
+    return state->pipelineBinaryState;
+}
+
+std::optional<Graphics::PipelineBinaries::Totals> VulkanDevice::PipelineBinaryTotals() const {
+    if (state->pipelineBinaryStore == nullptr) return std::nullopt;
+    return state->pipelineBinaryStore->Snapshot();
 }
 
 VulkanDevice::PrewarmOutcome VulkanDevice::PrewarmComputePipeline(const ShaderRecompiler::RecompileResult& shader, std::uint64_t programAddress, std::function<void()> boost) {
@@ -7233,7 +7308,8 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
         std::fprintf(stderr, "[big-pipeline] creating program 0x%llx: %zu SPIR-V words, %zu specialization constants (hash %016llx), subgroup %u\n", static_cast<unsigned long long>(programAddress), shader.spirv.size(), shader.specialization.size(), static_cast<unsigned long long>(localSpecHash), static_cast<unsigned>(subgroupSize));
     }
     if (profile && shader.spirv.size() > 100000) AgcDriver::ProfilePrint_nid_no_patch("[dispatch] creating a pipeline for %zu SPIR-V words (program 0x%llx)\n", shader.spirv.size(), static_cast<unsigned long long>(programAddress));
-    CreateComputePipeline(state->device, state->DeviceFunction<PFN_vkCreateComputePipelines>("vkCreateComputePipelines"), context.pipelineCache, objects->module, objects->layout, pipelineFlags, stageFlags, specialization.Info(), subgroupSize, &objects->pipeline, context.pipelineCacheSynchronization);
+    auto* binaries = state->probingFloatControls ? nullptr : state->pipelineBinaryStore.get();
+    CreateComputePipeline(state->device, state->DeviceFunction<PFN_vkCreateComputePipelines>("vkCreateComputePipelines"), context.pipelineCache, objects->module, objects->layout, pipelineFlags, stageFlags, specialization.Info(), subgroupSize, &objects->pipeline, context.pipelineCacheSynchronization, binaries, binaries != nullptr ? PipelineBinaryIdentity(shader, {0u, pushStages}) : std::nullopt);
     objects->destroyModule(objects->device, objects->module, nullptr);
     objects->module = VK_NULL_HANDLE;
     if (!state->probingFloatControls) {
@@ -7264,7 +7340,8 @@ VkPipeline VulkanDevice::specializedComputePipeline(const Graphics::Context& con
     VkPipeline pipeline = VK_NULL_HANDLE;
     try {
         const AtUseComputeCompile compiling(state->computeCompilesAtUse);
-        CreateComputePipeline(state->device, state->DeviceFunction<PFN_vkCreateComputePipelines>("vkCreateComputePipelines"), context.pipelineCache, module, objects.layout, computePipelineFlags(), computeStageFlags(shader), specialization.Info(), computeSubgroupSize(shader), &pipeline, context.pipelineCacheSynchronization);
+        auto* binaries = state->pipelineBinaryStore.get();
+        CreateComputePipeline(state->device, state->DeviceFunction<PFN_vkCreateComputePipelines>("vkCreateComputePipelines"), context.pipelineCache, module, objects.layout, computePipelineFlags(), computeStageFlags(shader), specialization.Info(), computeSubgroupSize(shader), &pipeline, context.pipelineCacheSynchronization, binaries, binaries != nullptr ? PipelineBinaryIdentity(shader, {1u, base[0], base[1], base[2], storePages ? 1u : 0u}) : std::nullopt);
     } catch (...) {
         objects.destroyModule(objects.device, module, nullptr);
         throw;
