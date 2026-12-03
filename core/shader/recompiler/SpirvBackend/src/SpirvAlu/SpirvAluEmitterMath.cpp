@@ -2163,7 +2163,13 @@ std::uint32_t EmitShiftRightArithmetic32(SpirvEmitterState& state, std::uint32_t
     return EmitNative<spv::OpShiftRightArithmetic, IrType::U32>(state, arg0, arg1);
 }
 
+static bool WholeWaveLaneMask(SpirvEmitterState& state, std::uint32_t mask) {
+    return state.program.Resources().stage == IrShaderStage::Compute && state.laneCount == 1u && state.laneHalf == 0u && !state.spannedWave && !state.splitSubgroup && state.hostSubgroupSize == state.program.WaveSize() && !state.module.InHelperFunction() && mask == ConstantU32(state, state.program.WaveSize() - 1u);
+}
+
 std::uint32_t EmitBitwiseAnd32(SpirvEmitterState& state, std::uint32_t arg0, std::uint32_t arg1) {
+    if (state.laneIdValue != 0u && arg0 == state.laneIdValue && WholeWaveLaneMask(state, arg1)) return arg0;
+    if (state.laneIdValue != 0u && arg1 == state.laneIdValue && WholeWaveLaneMask(state, arg0)) return arg1;
     return EmitNative<spv::OpBitwiseAnd, IrType::U32>(state, arg0, arg1);
 }
 

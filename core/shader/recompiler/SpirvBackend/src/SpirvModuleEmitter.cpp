@@ -2199,7 +2199,12 @@ void EmitProgram(SpirvEmitterState& state) {
         EmitReturnReleasingScratch(state);
     } else {
         StructuredFunctionState functionState;
+        if (state.laneIdOnce && state.subgroupLocalInvocationIdVariable != 0u && !HostSubgroupSingleLane(state)) {
+            state.laneIdValue = state.module.AllocateId();
+            state.module.AddFunction(spv::OpLoad, TypeU32(state), state.laneIdValue, state.subgroupLocalInvocationIdVariable);
+        }
         EmitControlFlow(ctx, functionState, program);
+        state.laneIdValue = 0u;
     }
     state.module.AddFunction(spv::OpFunctionEnd);
     if (state.pixelGuestFunc != 0u) EmitPixelEntryPoint(state);

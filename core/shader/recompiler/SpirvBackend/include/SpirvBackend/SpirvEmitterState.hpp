@@ -359,6 +359,8 @@ struct SpirvEmitterState {
     std::uint32_t alphaCoverageVariable = 0;
     std::uint32_t exportedCoverageVariable = 0;
     std::uint32_t subgroupLocalInvocationIdVariable = 0;
+    bool laneIdOnce = false;
+    std::uint32_t laneIdValue = 0;
     std::uint32_t subgroupIdVariable = 0;
     std::uint32_t perVertexVariable = 0;
     std::uint32_t barycentricReciprocalWVariable = 0;

@@ -25,4 +25,6 @@ if(BUILD_TESTING)
     agc_add_emitter_switch_tests(without_peepholes "APS5_SPIRV_EMIT_PEEPHOLES=0"
             buffer_load_store buffer_descriptor_runtime scalar_buffer_runtime_word3 buffer_atomics buffer_unaligned_base
             image_table runtime_images fault_check_dedup wave32_exec_lane_bits)
+    agc_add_emitter_switch_tests(lane_id_reloaded "APS5_SPIRV_LANE_ID_ONCE=0"
+            wave32_exec_lane_bits exec_host_lanes wave_uniform read_lane write_lane dpp8 global_load_addtid buffer_load_store wave32_subgroup)
 endif()

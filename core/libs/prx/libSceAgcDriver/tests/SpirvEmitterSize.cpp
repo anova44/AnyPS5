@@ -44,6 +44,7 @@ SpirvTarget Target() {
 
 struct Counts {
     std::size_t words = 0;
+    std::size_t laneLoads = 0;
     std::map<std::uint32_t, std::size_t> opcodes;
 
     std::size_t Of(spv::Op opcode) const {
@@ -56,10 +57,14 @@ Counts Count(std::span<const std::uint32_t> words) {
     Check(words.size() >= 5 && words[0] == spv::MagicNumber, "spirv emitter size: missing SPIR-V module");
     Counts counts;
     counts.words = words.size();
+    std::uint32_t lane = 0u;
     for (std::size_t offset = 5; offset < words.size();) {
         const auto count = words[offset] >> spv::WordCountShift;
         Check(count != 0 && count <= words.size() - offset, "spirv emitter size: malformed SPIR-V instruction");
-        ++counts.opcodes[words[offset] & spv::OpCodeMask];
+        const auto opcode = words[offset] & spv::OpCodeMask;
+        ++counts.opcodes[opcode];
+        if (opcode == spv::OpDecorate && count == 4u && words[offset + 2] == spv::DecorationBuiltIn && words[offset + 3] == spv::BuiltInSubgroupLocalInvocationId) lane = words[offset + 1];
+        if (opcode == spv::OpLoad && count >= 4u && lane != 0u && words[offset + 3] == lane) ++counts.laneLoads;
         offset += count;
     }
     return counts;
@@ -121,6 +126,26 @@ void HoistedBufferTerms() {
     std::printf("hoisted buffer terms: %s\n", Words(on, off).c_str());
 }
 
+void LaneIdOnce() {
+    std::vector<std::uint32_t> code;
+    for (std::uint32_t mask = 0; mask < 3u; ++mask) {
+        code.push_back(0xd5010000u | (10u + mask));
+        code.push_back(0x00000300u | (0x81u << 9u) | ((4u + mask) << 18u));
+    }
+    for (std::uint32_t store = 0; store < 3u; ++store) Mubuf(code, 28u, false, store * 4u, 0u, 10u + store, 8u);
+    code.push_back(0xbf810000u);
+    const auto [on, off] = Both("APS5_SPIRV_LANE_ID_ONCE", code);
+    Check(on.laneLoads == 1u, "lane id once: the subgroup invocation id was loaded " + std::to_string(on.laneLoads) + " times, expected once ahead of the first block");
+    if (SpirvValueNumbering()) {
+        Check(off.laneLoads == on.laneLoads, "lane id once: with the switch at 0 and value numbering on, the lane id was loaded " + std::to_string(off.laneLoads) + " times, expected the dominated reloads numbered as the first load");
+    } else {
+        Check(off.laneLoads > on.laneLoads, "lane id once: with the switch at 0 the lane id was loaded " + std::to_string(off.laneLoads) + " times, expected one load per use");
+    }
+    Check(on.Of(spv::OpBitwiseAnd) < off.Of(spv::OpBitwiseAnd), "lane id once: lane masks of a wave32 program on a 32-wide subgroup still masked the lane id with 31 (" + std::to_string(on.Of(spv::OpBitwiseAnd)) + " ands, " + std::to_string(off.Of(spv::OpBitwiseAnd)) + " with the switch at 0)");
+    Check(on.words < off.words, "lane id once: the module did not shrink (" + Words(on, off) + ")");
+    std::printf("lane id once: %s\n", Words(on, off).c_str());
+}
+
 void EmitPeepholes() {
     std::vector<std::uint32_t> code;
     for (std::uint32_t load = 0; load < 3u; ++load) Mubuf(code, 12u, false, load * 4u, 0u, 10u + load, 4u);
@@ -141,6 +166,7 @@ int main() {
     try {
         HoistedBufferTerms();
         EmitPeepholes();
+        LaneIdOnce();
         std::puts("spirv emitter size tests passed");
         return 0;
     } catch (const std::exception& error) {
