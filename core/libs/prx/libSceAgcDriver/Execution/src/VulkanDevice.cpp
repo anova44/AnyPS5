@@ -3514,7 +3514,7 @@ void VulkanDevice::PrepareForReplacement() {
     require(state->recorder != nullptr && Graphics::Recorder::Active() == state->recorder.get(), "device replacement requires its active recorder");
     state->journalReplayPending.store(false, std::memory_order_release);
     if (state->prewarm != nullptr) {
-        state->prewarm->Stop();
+        state->prewarm->StopForReplacement();
         state->prewarm.reset();
     }
     if (state->journalReplay != nullptr) {

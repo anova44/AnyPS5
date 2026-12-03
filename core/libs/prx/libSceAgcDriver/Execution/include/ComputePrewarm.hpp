@@ -35,6 +35,7 @@ class Run {
 public:
     virtual ~Run() = default;
     virtual void Stop() = 0;
+    virtual void StopForReplacement() = 0;
 };
 
 enum class Mode { Game, Precompile };

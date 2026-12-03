@@ -361,6 +361,21 @@ public:
         predicting = true;
     }
 
+    std::size_t PutBack(std::vector<Job> jobs) {
+        std::size_t queued = 0;
+        {
+            std::lock_guard lock(mutex);
+            for (auto& job : jobs) {
+                if (currentPipelines.contains({job.record->key, Manifest::SpecializationHash(job.record->classes, job.record->constants)})) continue;
+                ready.push_back(std::move(job));
+                ++queued;
+            }
+            std::ranges::stable_sort(ready, {}, [](const Job& job) { return job.record->sequence; });
+        }
+        changed.notify_all();
+        return queued;
+    }
+
     std::vector<std::pair<Manifest::ProgramRecord, std::uint64_t>> PredictedRequests() {
         auto contents = Manifest::Read(path, true);
         std::lock_guard lock(mutex);
@@ -517,6 +532,16 @@ public:
         service.changed.notify_all();
     }
 
+    void StopForReplacement() override {
+        Stop();
+        std::vector<Job> jobs;
+        {
+            std::lock_guard lock(service.mutex);
+            jobs.swap(built);
+        }
+        if (const auto queued = service.PutBack(std::move(jobs)); queued != 0u) std::fprintf(stderr, "[prewarm] %zu pipelines prewarmed on a device that is being replaced are queued again for its replacement\n", queued);
+    }
+
 private:
     void work() {
         const auto boost = mode == Mode::Game ? boostForThisThread() : std::function<void()>{};
@@ -550,17 +575,18 @@ private:
                     service.changed.wait_for(lock, std::chrono::seconds(1));
                 }
             }
-            execute(job, boost);
+            const bool kept = execute(job, boost);
             {
                 std::lock_guard lock(service.mutex);
                 service.reserved -= estimate;
                 --service.running;
+                if (kept) built.push_back(std::move(job));
             }
             service.changed.notify_all();
         }
     }
 
-    void execute(const Job& job, const std::function<void()>& boost) {
+    bool execute(const Job& job, const std::function<void()>& boost) {
         auto& counters = service.counters;
         const auto& record = *job.record;
         try {
@@ -573,11 +599,11 @@ private:
             const auto materialized = ShaderRecompiler::MaterializeRecordedSpecialization(request, *job.program->handle, recorded);
             switch (materialized.refusal) {
                 case ShaderRecompiler::RecordedRefusal::None: break;
-                case ShaderRecompiler::RecordedRefusal::SpecializationIds: counters.refusedIds.fetch_add(1, std::memory_order_relaxed); return;
-                case ShaderRecompiler::RecordedRefusal::BindingShape: counters.refusedShape.fetch_add(1, std::memory_order_relaxed); return;
-                case ShaderRecompiler::RecordedRefusal::PushConstants: counters.refusedPush.fetch_add(1, std::memory_order_relaxed); return;
-                case ShaderRecompiler::RecordedRefusal::Classes: counters.refusedClasses.fetch_add(1, std::memory_order_relaxed); return;
-                case ShaderRecompiler::RecordedRefusal::NotCompute: counters.failed.fetch_add(1, std::memory_order_relaxed); return;
+                case ShaderRecompiler::RecordedRefusal::SpecializationIds: counters.refusedIds.fetch_add(1, std::memory_order_relaxed); return false;
+                case ShaderRecompiler::RecordedRefusal::BindingShape: counters.refusedShape.fetch_add(1, std::memory_order_relaxed); return false;
+                case ShaderRecompiler::RecordedRefusal::PushConstants: counters.refusedPush.fetch_add(1, std::memory_order_relaxed); return false;
+                case ShaderRecompiler::RecordedRefusal::Classes: counters.refusedClasses.fetch_add(1, std::memory_order_relaxed); return false;
+                case ShaderRecompiler::RecordedRefusal::NotCompute: counters.failed.fetch_add(1, std::memory_order_relaxed); return false;
             }
             const auto& shader = *materialized.result;
             const auto started = std::chrono::steady_clock::now();
@@ -588,14 +614,14 @@ private:
             if (outcome == VulkanDevice::PrewarmOutcome::Built) {
                 counters.built.fetch_add(1, std::memory_order_relaxed);
                 if (shader.spirv.size() > GiantWords) std::fprintf(stderr, "[prewarm] built %zu SPIR-V words in %.0f ms (program 0x%llx, sequence %llu)\n", shader.spirv.size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count(), static_cast<unsigned long long>(job.program->codeAddress), static_cast<unsigned long long>(record.sequence));
-            } else if (outcome == VulkanDevice::PrewarmOutcome::Present) {
-                counters.present.fetch_add(1, std::memory_order_relaxed);
-            } else {
-                counters.failed.fetch_add(1, std::memory_order_relaxed);
+                return true;
             }
+            if (outcome == VulkanDevice::PrewarmOutcome::Present) counters.present.fetch_add(1, std::memory_order_relaxed);
+            else counters.failed.fetch_add(1, std::memory_order_relaxed);
         } catch (const std::exception& error) {
             if (counters.failed.fetch_add(1, std::memory_order_relaxed) < 4) std::fprintf(stderr, "[prewarm] a predicted pipeline of program 0x%llx failed: %s\n", static_cast<unsigned long long>(job.program->codeAddress), error.what());
         }
+        return false;
     }
 
     void report() {
@@ -621,6 +647,7 @@ private:
     Mode mode;
     bool stopping = false;
     bool stopped = false;
+    std::vector<Job> built;
     std::vector<std::thread> workers;
     std::thread reporter;
     std::mutex reportMutex;

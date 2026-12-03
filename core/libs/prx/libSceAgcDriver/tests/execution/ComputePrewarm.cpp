@@ -36,6 +36,7 @@
 #include <future>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <set>
@@ -338,6 +339,36 @@ void PredictTest(bool current) {
     std::puts("compute prewarm prediction: an earlier version's record is built in the background, below normal priority only while the driver compiles it, and used by the dispatch");
 }
 
+void ReplacementTest() {
+    Block compute(BlockBytes);
+    auto first = OpenVulkanTestDevice();
+    Require(first != nullptr, "the device without a window could not be opened");
+    ComputeProgram program(*first, compute);
+    const auto atUse = ShaderRecompiler::Recompile(program.request);
+    Require(atUse.moduleSpecialization != nullptr, "the dispatch's result does not name the constants its module was specialized with");
+    const auto earlier = ShaderRecompiler::ShaderDiskCache::SourceVersion() ^ 0x5a5a5a5a5a5a5a5aull;
+    const std::vector<Manifest::Record> records{Manifest::Encode(Manifest::VersionRecord{earlier, Manifest::OriginRecorded, 0}), Manifest::Encode(PipelineRecordOf(program, atUse, earlier))};
+    Require(Manifest::Append(Manifest::DefaultPath(), records), "the manifest could not be written");
+    first->WaitForPipelineJournalReplay();
+    const auto handle = ShaderRecompiler::PrepareShader(program.request);
+    AgcDriver::ComputePrewarm::Offer(program.request, handle);
+    AgcDriver::ComputePrewarm::WaitIdle();
+    Require(AgcDriver::ComputePrewarm::Totals().built == 1u && first->ComputePipelinesCreated() == 1u, "the device that is replaced did not prewarm the predicted pipeline");
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        first->PrepareForReplacement();
+    }
+    const auto second = OpenVulkanTestDevice();
+    Require(second != nullptr, "the replacement device could not be opened");
+    second->WaitForPipelineJournalReplay();
+    AgcDriver::ComputePrewarm::WaitIdle();
+    const auto rebuilt = AgcDriver::ComputePrewarm::Totals();
+    Require(rebuilt.built == 2u && second->ComputePipelinesCreated() == 1u, "the pipeline prewarmed on the replaced device was not prewarmed again on its replacement: " + std::to_string(rebuilt.built) + " built, " + std::to_string(second->ComputePipelinesCreated()) + " created on the replacement");
+    Dispatch(*second, program, atUse, compute, "the dispatch on the replacement device");
+    Require(second->ComputePipelinesCreated() == 1u && AgcDriver::ComputePrewarm::Totals().used == 1u, "the dispatch on the replacement did not use the pipeline prewarmed again");
+    std::puts("compute prewarm replacement: a pipeline prewarmed on a device that is replaced is prewarmed again on its replacement");
+}
+
 void ImportTest(const std::filesystem::path& directory) {
     Block compute(BlockBytes);
     const auto device = OpenVulkanTestDevice();
@@ -600,6 +631,7 @@ int main(int argc, char** argv) {
         else if (mode == "--milestones") MilestoneTest();
         else if (mode == "--precompile-until-present") PrecompileUntilPresentTest();
         else if (mode == "--busy-process") BusyProcessTest(directory);
+        else if (mode == "--replacement") ReplacementTest();
         else AdoptionTest();
         return 0;
     } catch (const std::exception& error) {
