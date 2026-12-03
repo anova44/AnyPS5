@@ -879,6 +879,7 @@ struct VulkanDevice::State {
     std::set<ComputePipelineKey> computePipelinesFailed;
     std::map<ComputePipelineKey, std::shared_ptr<const PrewarmedComputePipeline>> computePipelinesPrewarmed;
     std::map<ComputePipelineKey, PrewarmingComputePipeline> computePipelinesPrewarming;
+    std::set<ComputePipelineKey> computePipelinesPrewarmFailed;
     std::atomic<std::uint64_t> computeCompilesAtUse{0};
     std::shared_ptr<ComputePrewarm::Run> prewarm;
     std::mutex prebuiltGraphicsKeysMutex;
@@ -3327,6 +3328,8 @@ VulkanDevice::PrewarmOutcome VulkanDevice::PrewarmComputePipeline(const ShaderRe
         if (built != nullptr && !state->computePipelines.contains(key) && !state->computePipelinesBuilding.contains(key)) {
             state->computePipelinesPrewarmed.emplace(key, std::move(built));
             kept = true;
+        } else if (error != nullptr) {
+            state->computePipelinesPrewarmFailed.insert(key);
         }
     }
     done.set_value();
@@ -3471,7 +3474,7 @@ bool VulkanDevice::AwaitComputePipelineAhead(const ShaderRecompiler::RecompileRe
             else if (const auto warming = state->computePipelinesPrewarming.find(key); warming != state->computePipelinesPrewarming.end()) {
                 prewarming = warming->second.done;
                 boost = warming->second.boost;
-            } else if (!state->computePipelinesQueued.contains(key)) return true;
+            } else if (!state->computePipelinesQueued.contains(key)) return !state->computePipelinesPrewarmFailed.contains(key);
         }
         if (building.valid()) {
             if (building.wait_until(deadline) == std::future_status::timeout) return false;
@@ -3500,6 +3503,7 @@ VulkanDevice::PipelineAhead VulkanDevice::ComputePipelineAhead(const ShaderRecom
     if (state->computePipelines.contains(key) || state->computePipelinesPrewarmed.contains(key)) return PipelineAhead::Built;
     if (state->computePipelinesFailed.contains(key)) return PipelineAhead::Unavailable;
     if (state->computePipelinesBuilding.contains(key) || state->computePipelinesQueued.contains(key) || state->computePipelinesPrewarming.contains(key)) return PipelineAhead::Building;
+    state->computePipelinesPrewarmFailed.erase(key);
     state->computePipelinesQueued.insert(key);
     return PipelineAhead::Start;
 }

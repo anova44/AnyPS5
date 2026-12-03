@@ -281,6 +281,32 @@ void AwaitPrewarmingTest() {
     std::puts("compute prewarm await: the ahead wait waits for a prewarm in flight within its deadline, and the dispatch then takes the prewarmed pipeline");
 }
 
+void PrewarmFailureTest() {
+    using Ahead = AgcDriver::VulkanDevice::PipelineAhead;
+    Block compute(BlockBytes);
+    const auto device = OpenVulkanTestDevice();
+    Require(device != nullptr, "the device could not be opened");
+    ComputeProgram program(*device, compute);
+    const auto handle = ShaderRecompiler::PrepareShader(program.request);
+    const auto atUse = ShaderRecompiler::Recompile(program.request);
+    auto unbuildable = *Materialize(program, *handle, atUse);
+    unbuildable.fullSubgroups = true;
+    unbuildable.hostSubgroupSize = 16u;
+    bool failed = false;
+    try {
+        static_cast<void>(device->PrewarmComputePipeline(unbuildable, program.Address()));
+    } catch (const std::exception&) {
+        failed = true;
+    }
+    Require(failed, "the prewarm of a pipeline that needs full subgroups of 16 lanes did not fail");
+    Require(!device->HasComputePipeline(unbuildable), "a failed prewarm left its pipeline found");
+    Require(!device->AwaitComputePipelineAhead(unbuildable, std::chrono::steady_clock::now() + std::chrono::milliseconds(50)), "a dispatch ahead whose prewarm failed was told its pipeline is settled, so it would build the pipeline at use on its own thread");
+    Require(device->ComputePipelineAhead(unbuildable) == Ahead::Start, "a dispatch ahead after a failed prewarm was not told to start the ahead build");
+    device->AbandonComputePipelineAhead(unbuildable);
+    Require(device->AwaitComputePipelineAhead(unbuildable, std::chrono::steady_clock::now()), "an ahead build that failed after the prewarm did is not settled");
+    std::puts("compute prewarm failure: a dispatch ahead of a prewarm that failed is deferred to an ahead build of its own instead of building at use");
+}
+
 std::set<std::uint32_t> ProcessThreads(bool belowNormalOnly) {
     std::set<std::uint32_t> threads;
 #ifdef _WIN32
@@ -624,6 +650,7 @@ int main(int argc, char** argv) {
         const std::string mode = argc >= 2 ? argv[1] : "";
         if (mode == "--refused-at-use") RefusedAtUseTest();
         else if (mode == "--await-prewarming") AwaitPrewarmingTest();
+        else if (mode == "--prewarm-failure") PrewarmFailureTest();
         else if (mode == "--predict") PredictTest(false);
         else if (mode == "--predict-current") PredictTest(true);
         else if (mode == "--import") ImportTest(directory);
