@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/ComputePrewarm.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PrewarmGate.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/HostMemory.hpp"
@@ -198,7 +199,7 @@ public:
             std::lock_guard lock(mutex);
             variantKeys[variantId] = key;
             if (!offered.insert(key).second) return;
-            writeProgram = currentPrograms.insert(key).second;
+            writeProgram = !precompiling && currentPrograms.insert(key).second;
             predict = predicting && predictions.contains(key);
         }
         if (!writeProgram && !predict) return;
@@ -298,6 +299,29 @@ public:
         return totals;
     }
 
+    void SetPrecompile() {
+        std::lock_guard lock(mutex);
+        precompiling = true;
+        predicting = true;
+    }
+
+    std::vector<std::pair<Manifest::ProgramRecord, std::uint64_t>> PredictedRequests() {
+        auto contents = Manifest::Read(path, true);
+        std::lock_guard lock(mutex);
+        std::map<std::uint64_t, std::size_t> rank;
+        for (const auto version : predictedVersions) rank.emplace(version, rank.size());
+        std::map<ProgramKey, std::pair<std::size_t, Manifest::ProgramRecord*>> best;
+        for (auto& record : contents.programs) {
+            const auto found = rank.find(record.sourceVersion);
+            if (found == rank.end() || record.request.empty() || !predictions.contains(record.key)) continue;
+            auto& slot = best[record.key];
+            if (slot.second == nullptr || found->second < slot.first) slot = {found->second, &record};
+        }
+        std::vector<std::pair<Manifest::ProgramRecord, std::uint64_t>> requests;
+        for (const auto& [key, slot] : best) requests.emplace_back(std::move(*slot.second), predictions.at(key).size());
+        return requests;
+    }
+
     Atomics counters;
     mutable std::mutex mutex;
     std::condition_variable changed;
@@ -376,6 +400,7 @@ private:
 
     bool enabled = false;
     bool predicting = false;
+    bool precompiling = false;
     std::filesystem::path path;
     std::uint64_t version = 0;
     std::once_flag loadOnce;
@@ -607,13 +632,12 @@ void NoteUnused(std::uint64_t pipelines, std::uint64_t giants) {
     std::fprintf(stderr, "[prewarm] %llu prewarmed pipelines were never used (%llu of them over %llu words)\n", static_cast<unsigned long long>(pipelines), static_cast<unsigned long long>(giants), static_cast<unsigned long long>(GiantWords));
 }
 
-std::shared_ptr<Run> Start(VulkanDevice& device, Mode mode) {
+namespace {
+
+std::shared_ptr<Run> startRun(VulkanDevice& device, Mode mode, std::uint32_t threads, const PrewarmGate& gate) {
     try {
         auto& service = Service::Instance();
-        if (!service.Enabled()) return nullptr;
-        const auto threads = static_cast<std::uint32_t>(std::min<std::uint64_t>(configured("APS5_PREWARM_THREADS", 2u), 64u));
-        if (threads == 0u) return nullptr;
-        const auto gate = gateFor(mode);
+        if (!service.Enabled() || threads == 0u) return nullptr;
         service.EnsureLoaded();
         std::shared_ptr<RunImpl> run;
         {
@@ -648,6 +672,73 @@ std::shared_ptr<Run> Start(VulkanDevice& device, Mode mode) {
         std::fprintf(stderr, "[prewarm] not started: %s\n", error.what());
         return nullptr;
     }
+}
+
+}
+
+std::shared_ptr<Run> Start(VulkanDevice& device, Mode mode) {
+    try {
+        if (!Service::Instance().Enabled()) return nullptr;
+        const auto threads = static_cast<std::uint32_t>(std::min<std::uint64_t>(configured("APS5_PREWARM_THREADS", 2u), 64u));
+        return startRun(device, mode, threads, gateFor(mode));
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "[prewarm] not started: %s\n", error.what());
+        return nullptr;
+    }
+}
+
+PrecompileSummary Precompile(VulkanDevice& device, const PrecompileOptions& options) {
+    auto& service = Service::Instance();
+    if (!service.Enabled()) throw std::runtime_error("AGC prewarm: the shader cache is off, so there is no manifest to precompile from");
+    service.SetPrecompile();
+    service.EnsureLoaded();
+    auto requests = service.PredictedRequests();
+    PrecompileSummary summary;
+    summary.programs = requests.size();
+    for (const auto& [record, predictions] : requests) summary.predictions += predictions;
+    if (options.listOnly) {
+        summary.counters = Totals();
+        return summary;
+    }
+    auto gate = gateFor(Mode::Precompile);
+    if (options.reserveBytes.has_value()) gate.reserveBytes = *options.reserveBytes;
+    const auto threads = std::max<std::uint32_t>(options.threads, 1u);
+    auto run = startRun(device, Mode::Precompile, threads, gate);
+    if (run == nullptr) throw std::runtime_error("AGC prewarm: another prewarm is running in this process");
+    std::atomic<std::size_t> next{0};
+    std::atomic<std::uint64_t> prepared{0};
+    std::atomic<std::uint64_t> failed{0};
+    std::atomic<std::uint64_t> otherTarget{0};
+    const auto prepare = [&] {
+        for (;;) {
+            const auto index = next.fetch_add(1, std::memory_order_relaxed);
+            if (index >= requests.size()) return;
+            const auto& [record, predictions] = requests[index];
+            try {
+                auto deserialized = std::make_unique<ShaderRecompiler::DeserializedRequest>(ShaderRecompiler::RequestSerializer{}.Deserialize(record.request));
+                auto& request = deserialized->request;
+                request.target = device.ComputeTarget(request.context.waveSize);
+                if (KeyOf(request) != record.key) {
+                    otherTarget.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                static_cast<void>(DriverDetail::PrepareShaderWithDiagnostics(request));
+                prepared.fetch_add(1, std::memory_order_relaxed);
+            } catch (const std::exception& error) {
+                if (failed.fetch_add(1, std::memory_order_relaxed) < 4) std::fprintf(stderr, "[prewarm] program %016llx could not be prepared: %s\n", static_cast<unsigned long long>(record.key.codeHash), error.what());
+            }
+        }
+    };
+    std::vector<std::thread> preparers;
+    for (std::uint32_t index = 0; index < threads; ++index) preparers.push_back(Libc::StartHostThread(prepare));
+    for (auto& preparer : preparers) preparer.join();
+    WaitIdle();
+    run->Stop();
+    summary.programsPrepared = prepared.load(std::memory_order_relaxed);
+    summary.programsFailed = failed.load(std::memory_order_relaxed);
+    summary.programsOtherTarget = otherTarget.load(std::memory_order_relaxed);
+    summary.counters = Totals();
+    return summary;
 }
 
 void WaitIdle() {

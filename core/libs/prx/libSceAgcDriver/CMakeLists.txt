@@ -1158,6 +1158,29 @@ target_link_libraries(agc_compute_pipeline_replay PRIVATE libSceAgcDriver libc)
 set_target_properties(agc_compute_pipeline_replay PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_compute_pipeline_replay)
 
+add_executable(agc_compute_precompile EXCLUDE_FROM_ALL tools/ComputePrecompile.cpp)
+target_include_directories(agc_compute_precompile PRIVATE
+        ${LIBS_INCLUDE_DIR}
+        $<TARGET_PROPERTY:shader_recompiler_agc_driver,INTERFACE_INCLUDE_DIRECTORIES>
+        ${CMAKE_SOURCE_DIR}/core/shader/recompiler
+        ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
+        ${ANYPS5_SPIRV_HEADERS_INCLUDE_DIR}
+)
+target_link_libraries(agc_compute_precompile PRIVATE libSceAgcDriver libc)
+set_target_properties(agc_compute_precompile PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_compute_precompile)
+if(MINGW)
+    get_filename_component(precompileCompilerDirectory "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    add_custom_command(TARGET agc_compute_precompile POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${precompileCompilerDirectory}/libgcc_s_seh-1.dll"
+            "${precompileCompilerDirectory}/libstdc++-6.dll"
+            "${precompileCompilerDirectory}/libwinpthread-1.dll"
+            "$<TARGET_FILE_DIR:agc_compute_precompile>"
+            VERBATIM
+    )
+endif()
+
 add_library(agc_oracle_support STATIC tools/OracleCodeObject.cpp tools/OracleDispatch.cpp)
 target_include_directories(agc_oracle_support PUBLIC
         ${LIBS_INCLUDE_DIR}

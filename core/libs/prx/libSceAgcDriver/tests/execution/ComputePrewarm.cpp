@@ -341,6 +341,54 @@ void ImportTest(const std::filesystem::path& directory) {
     std::puts("compute prewarm import: a version folder's journal and cache entries give the recorded pipeline and its program's request");
 }
 
+std::filesystem::path PipelineCacheFile() {
+    char version[17];
+    std::snprintf(version, sizeof(version), "%016llx", static_cast<unsigned long long>(ShaderRecompiler::ShaderDiskCache::SourceVersion()));
+    std::error_code error;
+    for (std::filesystem::directory_iterator item(ShaderRecompiler::ShaderDiskCache::EntryDirectory(), error), end; !error && item != end; item.increment(error)) {
+        const auto name = item->path().filename().string();
+        if (name.starts_with("vk-pipelines-") && name.ends_with(".bin")) return item->path();
+    }
+    return {};
+}
+
+void PrecompileTest() {
+    Block compute(BlockBytes);
+    std::uintmax_t before = 0;
+    {
+        AgcDriver::VulkanDevice device(AgcDriver::VulkanDevice::Precompile{});
+        ComputeProgram program(device, compute);
+        const auto atUse = ShaderRecompiler::Recompile(program.request);
+        Require(atUse.moduleSpecialization != nullptr, "the dispatch's result does not name the constants its module was specialized with");
+        const auto earlier = ShaderRecompiler::ShaderDiskCache::SourceVersion() ^ 0x5a5a5a5a5a5a5a5aull;
+        Manifest::ProgramRecord request;
+        request.sourceVersion = earlier;
+        request.key = AgcDriver::ComputePrewarm::KeyOf(program.request);
+        request.waveSize = program.request.context.waveSize;
+        request.flags = Manifest::ProgramHasRequest;
+        request.request = ShaderRecompiler::RequestSerializer{}.Serialize(program.request);
+        const std::vector<Manifest::Record> records{Manifest::Encode(Manifest::VersionRecord{earlier, Manifest::OriginRecorded, 0}), Manifest::Encode(request), Manifest::Encode(PipelineRecordOf(program, atUse, earlier))};
+        Require(Manifest::Append(Manifest::DefaultPath(), records), "the manifest could not be written");
+        device.SavePipelineCache();
+        const auto file = PipelineCacheFile();
+        std::error_code error;
+        if (!file.empty()) before = std::filesystem::file_size(file, error);
+        const auto listed = AgcDriver::ComputePrewarm::Precompile(device, {2u, std::nullopt, true});
+        Require(listed.programs == 1u && listed.predictions == 1u, "the precompile list does not name the one recorded program and pipeline");
+        const auto summary = AgcDriver::ComputePrewarm::Precompile(device, {2u, std::uint64_t{0}, false});
+        Require(summary.programsPrepared == 1u && summary.programsFailed == 0u && summary.programsOtherTarget == 0u, "the recorded program was not prepared from its request");
+        Require(summary.counters.built == 1u && summary.counters.failed == 0u && summary.counters.refusedIds + summary.counters.refusedShape + summary.counters.refusedPush == 0u && device.ComputePipelinesCreated() == 1u, "the precompile did not build the recorded pipeline: " + std::to_string(summary.counters.built) + " built, " + std::to_string(summary.counters.failed) + " failed");
+        AgcDriver::ComputePrewarm::Flush();
+        Require(std::ranges::none_of(Manifest::Read(Manifest::DefaultPath()).pipelines, [](const Manifest::PipelineRecord& record) { return record.sourceVersion == ShaderRecompiler::ShaderDiskCache::SourceVersion(); }), "the precompile recorded a pipeline no dispatch used");
+    }
+    const auto file = PipelineCacheFile();
+    std::error_code error;
+    Require(!file.empty() && std::filesystem::exists(file, error), "the precompile device did not save the version's pipeline cache");
+    constexpr std::uintmax_t EmptyCacheBytes = 24u + 32u;
+    if (before > EmptyCacheBytes) Require(std::filesystem::file_size(file, error) > before, "the precompile device did not save the pipeline it built into the version's pipeline cache");
+    std::puts("compute prewarm precompile: a recorded program and pipeline are built into the pipeline cache without a dispatch");
+}
+
 void SetEnvironment(const char* name, const std::string& value) {
 #ifdef _WIN32
     _putenv_s(name, value.c_str());
@@ -381,6 +429,7 @@ int main(int argc, char** argv) {
         else if (mode == "--predict") PredictTest(false);
         else if (mode == "--predict-current") PredictTest(true);
         else if (mode == "--import") ImportTest(directory);
+        else if (mode == "--precompile") PrecompileTest();
         else AdoptionTest();
         return 0;
     } catch (const std::exception& error) {

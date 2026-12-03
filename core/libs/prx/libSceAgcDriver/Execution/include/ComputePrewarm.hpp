@@ -65,6 +65,23 @@ struct Counters {
 
 [[nodiscard]] Counters Totals();
 
+struct PrecompileOptions {
+    std::uint32_t threads = 6;
+    std::optional<std::uint64_t> reserveBytes;
+    bool listOnly = false;
+};
+
+struct PrecompileSummary {
+    std::uint64_t programs = 0;
+    std::uint64_t programsPrepared = 0;
+    std::uint64_t programsFailed = 0;
+    std::uint64_t programsOtherTarget = 0;
+    std::uint64_t predictions = 0;
+    Counters counters;
+};
+
+[[nodiscard]] PrecompileSummary Precompile(VulkanDevice& device, const PrecompileOptions& options);
+
 struct ImportSummary {
     std::uint64_t sourceVersion = 0;
     std::uint64_t journalPipelines = 0;
