@@ -1,0 +1,667 @@
+#include "prx/libSceAgcDriver/Execution/include/ComputePrewarm.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PrewarmGate.hpp"
+#include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/HostMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
+#include "prx/libc/include/HostThread.hpp"
+#include "CacheKey.hpp"
+#include "ControlFlow/RequestSerializer.hpp"
+#include "ShaderDiskCache.hpp"
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+#ifdef __APPLE__
+#include <pthread.h>
+#include <sys/qos.h>
+#endif
+
+namespace AgcDriver::ComputePrewarm {
+
+namespace {
+
+namespace Manifest = Graphics::PrewarmManifest;
+
+constexpr std::uint64_t GiantWords = 500000u;
+
+std::uint64_t configured(const char* name, std::uint64_t fallback) {
+    const char* text = std::getenv(name);
+    if (text == nullptr || *text == '\0') return fallback;
+    char* end = nullptr;
+    errno = 0;
+    const auto value = std::strtoull(text, &end, 10);
+    if (end == text || *end != '\0' || std::strchr(text, '-') != nullptr || errno == ERANGE) throw std::runtime_error(std::string("AGC prewarm: ") + name + " must be a whole number");
+    return value;
+}
+
+bool otherVersionFolders(const std::filesystem::path& root, std::uint64_t version) {
+    char own[17];
+    std::snprintf(own, sizeof(own), "%016llx", static_cast<unsigned long long>(version));
+    std::error_code error;
+    for (std::filesystem::directory_iterator entry(root, error), end; !error && entry != end; entry.increment(error)) {
+        const auto name = entry->path().filename().string();
+        std::error_code entryError;
+        if (name.size() != 16u || name == own || name.find_first_not_of("0123456789abcdef") != std::string::npos) continue;
+        if (std::filesystem::exists(entry->path() / "pipelines.journal", entryError)) return true;
+    }
+    return false;
+}
+
+std::uint64_t interfaceHash(std::span<const std::uint64_t> words) {
+    std::uint64_t hash = 0xcbf29ce484222325ull;
+    for (const auto word : words) hash = (hash ^ word) * 0x100000001b3ull;
+    return hash;
+}
+
+struct OwnedRequest {
+    ShaderRecompiler::RecompileRequest request{};
+    std::vector<std::uint32_t> code;
+    std::vector<std::byte> header;
+    std::vector<std::uint32_t> userData;
+    std::vector<std::uint32_t> fallbacks;
+    std::vector<std::uint32_t> splitState;
+    std::vector<std::vector<std::byte>> regionBytes;
+    std::vector<ShaderRecompiler::MemoryRegion> regions;
+    std::vector<std::uint32_t> capabilities;
+    std::vector<std::string> extensionStorage;
+    std::vector<std::string_view> extensions;
+};
+
+std::shared_ptr<OwnedRequest> own(const ShaderRecompiler::RecompileRequest& source) {
+    auto owned = std::make_shared<OwnedRequest>();
+    owned->request = source;
+    owned->request.graphics.reset();
+    owned->code.assign(source.shader.code.begin(), source.shader.code.end());
+    owned->header.assign(source.shader.header.begin(), source.shader.header.end());
+    owned->userData.assign(source.context.userData.begin(), source.context.userData.end());
+    owned->fallbacks.assign(source.context.linkedCallFallbacks.begin(), source.context.linkedCallFallbacks.end());
+    owned->splitState.assign(source.context.splitState.begin(), source.context.splitState.end());
+    owned->regionBytes.reserve(source.context.memory.size());
+    owned->regions.reserve(source.context.memory.size());
+    for (const auto& region : source.context.memory) {
+        const auto& bytes = owned->regionBytes.emplace_back(region.bytes.begin(), region.bytes.end());
+        owned->regions.push_back({region.guestAddress, bytes});
+    }
+    owned->capabilities.assign(source.target.supportedCapabilities.begin(), source.target.supportedCapabilities.end());
+    owned->extensionStorage.assign(source.target.supportedExtensions.begin(), source.target.supportedExtensions.end());
+    for (const auto& extension : owned->extensionStorage) owned->extensions.push_back(extension);
+    owned->request.shader.code = owned->code;
+    owned->request.shader.header = owned->header;
+    owned->request.context.userData = owned->userData;
+    owned->request.context.linkedCallFallbacks = owned->fallbacks;
+    owned->request.context.splitState = owned->splitState;
+    owned->request.context.memory = std::span<const ShaderRecompiler::MemoryRegion>(owned->regions);
+    owned->request.target.supportedCapabilities = owned->capabilities;
+    owned->request.target.supportedExtensions = owned->extensions;
+    return owned;
+}
+
+struct ProgramState {
+    ProgramKey key;
+    std::shared_ptr<const ShaderRecompiler::SourceHandle> handle;
+    std::shared_ptr<OwnedRequest> owned;
+    std::uint64_t codeAddress = 0;
+};
+
+struct Job {
+    std::shared_ptr<ProgramState> program;
+    std::shared_ptr<const Manifest::PipelineRecord> record;
+};
+
+struct Atomics {
+    std::atomic<std::uint64_t> predicted{0};
+    std::atomic<std::uint64_t> built{0};
+    std::atomic<std::uint64_t> present{0};
+    std::atomic<std::uint64_t> used{0};
+    std::atomic<std::uint64_t> refusedIds{0};
+    std::atomic<std::uint64_t> refusedShape{0};
+    std::atomic<std::uint64_t> refusedPush{0};
+    std::atomic<std::uint64_t> failed{0};
+    std::atomic<std::uint64_t> refusedAtUse{0};
+    std::atomic<std::uint64_t> unattributed{0};
+    std::atomic<std::uint64_t> memoryHeld{0};
+    std::atomic<std::uint64_t> recordedPipelines{0};
+    std::atomic<std::uint64_t> recordedPrograms{0};
+    std::atomic<std::uint64_t> unused{0};
+    std::atomic<std::uint64_t> offerFailures{0};
+    std::atomic<std::uint64_t> lowestFree{0};
+};
+
+void lowerThisThread() {
+#ifdef _WIN32
+    if (!SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL)) std::fprintf(stderr, "[prewarm] worker priority not lowered (error %lu)\n", GetLastError());
+#elif defined(__APPLE__)
+    if (const int error = pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0); error != 0) std::fprintf(stderr, "[prewarm] worker priority not lowered (error %d)\n", error);
+#endif
+}
+
+std::function<void()> boostForThisThread() {
+#ifdef _WIN32
+    const HANDLE opened = OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, FALSE, GetCurrentThreadId());
+    if (opened == nullptr) return {};
+    const std::shared_ptr<void> handle(opened, [](void* value) { CloseHandle(static_cast<HANDLE>(value)); });
+    return [handle] { SetThreadPriority(static_cast<HANDLE>(handle.get()), THREAD_PRIORITY_NORMAL); };
+#else
+    return {};
+#endif
+}
+
+class RunImpl;
+
+class Service {
+public:
+    static Service& Instance() {
+        static auto* service = new Service;
+        return *service;
+    }
+
+    [[nodiscard]] bool Enabled() const { return enabled; }
+
+    void EnsureLoaded() {
+        std::call_once(loadOnce, [&] {
+            try {
+                load();
+            } catch (const std::exception& error) {
+                std::fprintf(stderr, "[prewarm] cannot read %s: %s; recording only\n", path.string().c_str(), error.what());
+            }
+        });
+    }
+
+    void Offer(const ShaderRecompiler::RecompileRequest& request, const std::shared_ptr<const ShaderRecompiler::SourceHandle>& handle) {
+        EnsureLoaded();
+        const auto key = KeyOf(request);
+        const auto variantId = ShaderRecompiler::GetPreparedArtifact(*handle).variantId;
+        bool writeProgram = false;
+        bool predict = false;
+        {
+            std::lock_guard lock(mutex);
+            variantKeys[variantId] = key;
+            if (!offered.insert(key).second) return;
+            writeProgram = currentPrograms.insert(key).second;
+            predict = predicting && predictions.contains(key);
+        }
+        if (!writeProgram && !predict) return;
+        auto owned = own(request);
+        if (writeProgram) {
+            counters.recordedPrograms.fetch_add(1, std::memory_order_relaxed);
+            writer().Enqueue([owned, key, version = version] {
+                Manifest::ProgramRecord record;
+                record.sourceVersion = version;
+                record.key = key;
+                record.waveSize = owned->request.context.waveSize;
+                record.flags = Manifest::ProgramHasRequest;
+                record.request = ShaderRecompiler::RequestSerializer{}.Serialize(owned->request);
+                return std::optional<Manifest::Record>(Manifest::Encode(record));
+            });
+        }
+        if (!predict) return;
+        std::lock_guard lock(mutex);
+        const auto found = predictions.find(key);
+        if (found == predictions.end()) return;
+        auto program = std::make_shared<ProgramState>();
+        program->key = key;
+        program->handle = handle;
+        program->owned = std::move(owned);
+        program->codeAddress = request.shader.codeAddress;
+        for (const auto& record : found->second) ready.push_back({program, record});
+        counters.predicted.fetch_add(found->second.size(), std::memory_order_relaxed);
+        predictions.erase(found);
+        std::ranges::stable_sort(ready, {}, [](const Job& job) { return job.record->sequence; });
+        changed.notify_all();
+    }
+
+    void RecordUse(const ShaderRecompiler::RecompileResult& shader) {
+        std::optional<ProgramKey> key;
+        {
+            std::lock_guard lock(mutex);
+            if (const auto found = variantKeys.find(shader.variantId); found != variantKeys.end()) key = found->second;
+        }
+        if (!key.has_value() || (shader.moduleSpecialization == nullptr && shader.specializationId != 0u)) {
+            counters.unattributed.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        auto record = std::make_shared<Manifest::PipelineRecord>();
+        record->sourceVersion = version;
+        record->key = *key;
+        record->spirvWords = shader.spirv.size();
+        record->identity = Graphics::DescribedPipelineIdentity(shader);
+        record->pushBytes = static_cast<std::uint32_t>(shader.pushConstants.size());
+        record->hostSubgroupSize = shader.hostSubgroupSize;
+        record->flags = (shader.moduleSpecialization != nullptr ? Manifest::PipelineSpecialized : 0u) | (shader.fullSubgroups ? Manifest::PipelineFullSubgroups : 0u) | (shader.dispatchThreadLimit ? Manifest::PipelineDispatchThreadLimit : 0u) | (shader.bindlessHeap ? Manifest::PipelineBindlessHeap : 0u) | (shader.bdaWrites ? Manifest::PipelineBdaWrites : 0u) | (shader.imageTableShader != 0u ? Manifest::PipelineImageTableShader : 0u) | (shader.splitStateLanes != 0u ? Manifest::PipelineSplitState : 0u);
+        record->scratchPoolSlotDwords = shader.scratchPoolSlotDwords;
+        record->workgroupMemoryDwords = shader.workgroupMemoryDwords;
+        if (shader.moduleSpecialization != nullptr) {
+            record->classes = shader.moduleSpecialization->classes;
+            record->constants = shader.moduleSpecialization->constants;
+        }
+        record->bindings = ShaderRecompiler::RecordedBindingsOf(shader);
+        const auto hash = Manifest::PipelineRecordHash(*record);
+        {
+            std::lock_guard lock(mutex);
+            if (!recordHashes.insert(hash).second) return;
+            record->sequence = nextSequence++;
+            currentPipelines.insert({record->key, Manifest::SpecializationHash(record->classes, record->constants)});
+        }
+        counters.recordedPipelines.fetch_add(1, std::memory_order_relaxed);
+        writer().Enqueue([record] { return std::optional<Manifest::Record>(Manifest::Encode(*record)); });
+    }
+
+    void Flush() {
+        if (auto* existing = writerInstance.load(std::memory_order_acquire); existing != nullptr) existing->Flush();
+    }
+
+    Counters Totals() const {
+        Counters totals;
+        totals.predicted = counters.predicted.load(std::memory_order_relaxed);
+        totals.built = counters.built.load(std::memory_order_relaxed);
+        totals.present = counters.present.load(std::memory_order_relaxed);
+        totals.used = counters.used.load(std::memory_order_relaxed);
+        totals.refusedIds = counters.refusedIds.load(std::memory_order_relaxed);
+        totals.refusedShape = counters.refusedShape.load(std::memory_order_relaxed);
+        totals.refusedPush = counters.refusedPush.load(std::memory_order_relaxed);
+        totals.failed = counters.failed.load(std::memory_order_relaxed);
+        totals.refusedAtUse = counters.refusedAtUse.load(std::memory_order_relaxed);
+        totals.unattributed = counters.unattributed.load(std::memory_order_relaxed);
+        totals.memoryHeld = counters.memoryHeld.load(std::memory_order_relaxed);
+        totals.recordedPipelines = counters.recordedPipelines.load(std::memory_order_relaxed);
+        totals.recordedPrograms = counters.recordedPrograms.load(std::memory_order_relaxed);
+        totals.unused = counters.unused.load(std::memory_order_relaxed);
+        std::lock_guard lock(mutex);
+        std::uint64_t waiting = 0;
+        for (const auto& [key, records] : predictions) waiting += records.size();
+        totals.waiting = waiting;
+        totals.queued = ready.size();
+        totals.running = running;
+        totals.reservedBytes = reserved;
+        totals.lowestFreeBytes = counters.lowestFree.load(std::memory_order_relaxed);
+        return totals;
+    }
+
+    Atomics counters;
+    mutable std::mutex mutex;
+    std::condition_variable changed;
+    std::vector<Job> ready;
+    std::size_t running = 0;
+    std::uint64_t reserved = 0;
+    RunImpl* bound = nullptr;
+    std::uint64_t predictedPrograms = 0;
+    std::uint64_t predictedPipelines = 0;
+    std::vector<std::uint64_t> predictedVersions;
+    bool earlierFolders = false;
+
+private:
+    Service() {
+        try {
+            enabled = Manifest::Enabled();
+            if (!enabled) return;
+            path = Manifest::DefaultPath();
+            version = ShaderRecompiler::ShaderDiskCache::SourceVersion();
+            predicting = configured("APS5_PREWARM_THREADS", 2u) != 0u;
+        } catch (const std::exception& error) {
+            enabled = false;
+            std::fprintf(stderr, "[prewarm] the compute prewarm is off: %s\n", error.what());
+        }
+    }
+
+    Manifest::Writer& writer() {
+        std::call_once(writerOnce, [&] { writerInstance.store(new Manifest::Writer(path), std::memory_order_release); });
+        return *writerInstance.load(std::memory_order_acquire);
+    }
+
+    void load() {
+        const auto contents = Manifest::Read(path, false);
+        const auto kept = Manifest::KeptVersions();
+        std::lock_guard lock(mutex);
+        std::uint64_t sequence = 0;
+        for (const auto& record : contents.pipelines) {
+            if (record.sourceVersion != version) continue;
+            currentPipelines.insert({record.key, Manifest::SpecializationHash(record.classes, record.constants)});
+            recordHashes.insert(Manifest::PipelineRecordHash(record));
+            sequence = std::max(sequence, record.sequence);
+        }
+        nextSequence = sequence + 1u;
+        for (const auto& record : contents.programs) {
+            if (record.sourceVersion == version) currentPrograms.insert(record.key);
+        }
+        std::map<std::uint64_t, std::size_t> rank;
+        for (const auto earlier : contents.versionOrder) {
+            if (earlier == version) continue;
+            if (rank.size() == kept) break;
+            rank.emplace(earlier, rank.size());
+            predictedVersions.push_back(earlier);
+        }
+        struct Best {
+            std::size_t rank;
+            std::shared_ptr<const Manifest::PipelineRecord> record;
+        };
+        std::map<ProgramKey, std::map<std::uint64_t, Best>> best;
+        for (const auto& record : contents.pipelines) {
+            const auto found = rank.find(record.sourceVersion);
+            if (found == rank.end()) continue;
+            const auto specialization = Manifest::SpecializationHash(record.classes, record.constants);
+            if (currentPipelines.contains({record.key, specialization})) continue;
+            auto& slot = best[record.key][specialization];
+            if (slot.record == nullptr || found->second < slot.rank || (found->second == slot.rank && record.sequence < slot.record->sequence)) slot = {found->second, std::make_shared<const Manifest::PipelineRecord>(record)};
+        }
+        for (auto& [key, records] : best) {
+            auto& list = predictions[key];
+            for (auto& [specialization, entry] : records) list.push_back(std::move(entry.record));
+            std::ranges::sort(list, {}, [](const std::shared_ptr<const Manifest::PipelineRecord>& record) { return record->sequence; });
+            predictedPipelines += list.size();
+        }
+        predictedPrograms = predictions.size();
+        earlierFolders = predictedVersions.empty() && otherVersionFolders(path.parent_path(), version);
+    }
+
+    bool enabled = false;
+    bool predicting = false;
+    std::filesystem::path path;
+    std::uint64_t version = 0;
+    std::once_flag loadOnce;
+    std::once_flag writerOnce;
+    std::atomic<Manifest::Writer*> writerInstance{nullptr};
+    std::unordered_map<std::uint64_t, ProgramKey> variantKeys;
+    std::set<ProgramKey> offered;
+    std::set<ProgramKey> currentPrograms;
+    std::set<std::pair<ProgramKey, std::uint64_t>> currentPipelines;
+    std::set<std::uint64_t> recordHashes;
+    std::map<ProgramKey, std::vector<std::shared_ptr<const Manifest::PipelineRecord>>> predictions;
+    std::uint64_t nextSequence = 1;
+};
+
+std::string describe(const Counters& counters) {
+    char line[768];
+    std::snprintf(line, sizeof(line), "[prewarm] predicted %llu, waiting for their program %llu, queued %llu, running %llu, built %llu, used %llu, unused %llu, present %llu; skipped: %llu specialization ids, %llu binding shape, %llu push constants, %llu failed; refused at use %llu; unattributed results %llu; memory held back %llu times, lowest free %llu MiB, reserved %llu MiB",
+                  static_cast<unsigned long long>(counters.predicted), static_cast<unsigned long long>(counters.waiting), static_cast<unsigned long long>(counters.queued), static_cast<unsigned long long>(counters.running), static_cast<unsigned long long>(counters.built), static_cast<unsigned long long>(counters.used), static_cast<unsigned long long>(counters.unused), static_cast<unsigned long long>(counters.present),
+                  static_cast<unsigned long long>(counters.refusedIds), static_cast<unsigned long long>(counters.refusedShape), static_cast<unsigned long long>(counters.refusedPush), static_cast<unsigned long long>(counters.failed), static_cast<unsigned long long>(counters.refusedAtUse), static_cast<unsigned long long>(counters.unattributed), static_cast<unsigned long long>(counters.memoryHeld), static_cast<unsigned long long>(counters.lowestFreeBytes >> 20u), static_cast<unsigned long long>(counters.reservedBytes >> 20u));
+    return line;
+}
+
+class RunImpl final : public Run {
+public:
+    RunImpl(Service& service, VulkanDevice& device, PrewarmGate gate, std::uint32_t threads, Mode mode) : service(service), device(device), gate(gate), mode(mode) {
+        workers.reserve(threads);
+        for (std::uint32_t index = 0; index < threads; ++index) workers.push_back(Libc::StartHostThread([this] { work(); }));
+        reporter = Libc::StartHostThread([this] { report(); });
+    }
+
+    ~RunImpl() override { Stop(); }
+
+    void Stop() override {
+        {
+            std::lock_guard lock(service.mutex);
+            if (stopped) return;
+            stopping = true;
+        }
+        service.changed.notify_all();
+        {
+            std::lock_guard lock(reportMutex);
+        }
+        reportWake.notify_all();
+        for (auto& worker : workers) {
+            if (worker.joinable()) worker.join();
+        }
+        if (reporter.joinable()) reporter.join();
+        std::lock_guard lock(service.mutex);
+        stopped = true;
+        if (service.bound == this) service.bound = nullptr;
+        service.changed.notify_all();
+    }
+
+private:
+    void work() {
+        if (mode == Mode::Game) lowerThisThread();
+        const auto boost = mode == Mode::Game ? boostForThisThread() : std::function<void()>{};
+        for (;;) {
+            Job job;
+            std::uint64_t estimate = 0;
+            {
+                std::unique_lock lock(service.mutex);
+                for (;;) {
+                    if (stopping) return;
+                    if (!service.ready.empty()) {
+                        std::vector<std::uint64_t> words;
+                        words.reserve(service.ready.size());
+                        for (const auto& candidate : service.ready) words.push_back(candidate.record->spirvWords);
+                        const auto available = Graphics::HostMemoryNow().available;
+                        if (available != 0u) {
+                            const auto lowest = service.counters.lowestFree.load(std::memory_order_relaxed);
+                            if (lowest == 0u || available < lowest) service.counters.lowestFree.store(available, std::memory_order_relaxed);
+                        }
+                        const auto selected = gate.Select(words, available, service.reserved, device.ComputeCompilesAtUse() != 0u, service.running);
+                        if (selected.has_value()) {
+                            job = std::move(service.ready[*selected]);
+                            service.ready.erase(service.ready.begin() + static_cast<std::ptrdiff_t>(*selected));
+                            estimate = gate.Estimate(words[*selected]);
+                            service.reserved += estimate;
+                            ++service.running;
+                            break;
+                        }
+                        service.counters.memoryHeld.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    service.changed.wait_for(lock, std::chrono::seconds(1));
+                }
+            }
+            execute(job, boost);
+            if (mode == Mode::Game) lowerThisThread();
+            {
+                std::lock_guard lock(service.mutex);
+                service.reserved -= estimate;
+                --service.running;
+            }
+            service.changed.notify_all();
+        }
+    }
+
+    void execute(const Job& job, const std::function<void()>& boost) {
+        auto& counters = service.counters;
+        const auto& record = *job.record;
+        try {
+            auto request = job.program->owned->request;
+            request.target = device.ComputeTarget(request.context.waveSize);
+            ShaderRecompiler::RecordedSpecialization recorded;
+            if (record.Specialized()) recorded.module = std::make_shared<const ShaderRecompiler::ModuleSpecialization>(ShaderRecompiler::ModuleSpecialization{record.classes, record.constants});
+            recorded.bindings = record.bindings;
+            recorded.pushConstantBytes = record.pushBytes;
+            const auto materialized = ShaderRecompiler::MaterializeRecordedSpecialization(request, *job.program->handle, recorded);
+            switch (materialized.refusal) {
+                case ShaderRecompiler::RecordedRefusal::None: break;
+                case ShaderRecompiler::RecordedRefusal::SpecializationIds: counters.refusedIds.fetch_add(1, std::memory_order_relaxed); return;
+                case ShaderRecompiler::RecordedRefusal::BindingShape: counters.refusedShape.fetch_add(1, std::memory_order_relaxed); return;
+                case ShaderRecompiler::RecordedRefusal::PushConstants: counters.refusedPush.fetch_add(1, std::memory_order_relaxed); return;
+                case ShaderRecompiler::RecordedRefusal::NotCompute: counters.failed.fetch_add(1, std::memory_order_relaxed); return;
+            }
+            const auto& shader = *materialized.result;
+            const auto started = std::chrono::steady_clock::now();
+            const auto outcome = device.PrewarmComputePipeline(shader, job.program->codeAddress, boost);
+            if (outcome == VulkanDevice::PrewarmOutcome::Built) {
+                counters.built.fetch_add(1, std::memory_order_relaxed);
+                if (shader.spirv.size() > GiantWords) std::fprintf(stderr, "[prewarm] built %zu SPIR-V words in %.0f ms (program 0x%llx, sequence %llu)\n", shader.spirv.size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count(), static_cast<unsigned long long>(job.program->codeAddress), static_cast<unsigned long long>(record.sequence));
+            } else if (outcome == VulkanDevice::PrewarmOutcome::Present) {
+                counters.present.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                counters.failed.fetch_add(1, std::memory_order_relaxed);
+            }
+        } catch (const std::exception& error) {
+            if (counters.failed.fetch_add(1, std::memory_order_relaxed) < 4) std::fprintf(stderr, "[prewarm] a predicted pipeline of program 0x%llx failed: %s\n", static_cast<unsigned long long>(job.program->codeAddress), error.what());
+        }
+    }
+
+    void report() {
+        std::string last;
+        std::unique_lock lock(reportMutex);
+        for (;;) {
+            const bool stop = reportWake.wait_for(lock, std::chrono::seconds(10), [&] {
+                std::lock_guard serviceLock(service.mutex);
+                return stopping;
+            });
+            const auto line = describe(service.Totals());
+            if (line != last) {
+                std::fprintf(stderr, "%s\n", line.c_str());
+                last = line;
+            }
+            if (stop) return;
+        }
+    }
+
+    Service& service;
+    VulkanDevice& device;
+    PrewarmGate gate;
+    Mode mode;
+    bool stopping = false;
+    bool stopped = false;
+    std::vector<std::thread> workers;
+    std::thread reporter;
+    std::mutex reportMutex;
+    std::condition_variable reportWake;
+};
+
+PrewarmGate gateFor(Mode mode) {
+    PrewarmGate gate;
+    gate.reserveBytes = configured("APS5_PREWARM_RESERVE_MB", 2048u) << 20u;
+    gate.giantBytes = configured("APS5_PREWARM_GIANT_MB", 1536u) << 20u;
+    gate.smallBytes = configured("APS5_PREWARM_SMALL_MB", 256u) << 20u;
+    gate.giantWords = GiantWords;
+    gate.alwaysOne = mode == Mode::Precompile;
+    return gate;
+}
+
+}
+
+ProgramKey KeyOf(const ShaderRecompiler::RecompileRequest& request) {
+    std::vector<std::uint64_t> words;
+    ShaderRecompiler::RecompileCacheKey::BuildInterface(request, words);
+    ProgramKey key;
+    key.codeHash = ShaderRecompiler::RecompileCacheKey::HashCode(request.shader.code);
+    key.codeWords = static_cast<std::uint32_t>(request.shader.code.size());
+    key.stage = static_cast<std::uint32_t>(request.shader.stage);
+    key.interfaceHash = interfaceHash(std::span<const std::uint64_t>(words).subspan(std::min<std::size_t>(2u, words.size())));
+    return key;
+}
+
+std::optional<ProgramKey> KeyOfWords(std::span<const std::uint64_t> requestWords) {
+    if (requestWords.size() < 4u || requestWords[2] > 0xffffffffull || requestWords[1] > 0xffffffffull) return std::nullopt;
+    ProgramKey key;
+    key.stage = static_cast<std::uint32_t>(requestWords[1]);
+    key.codeWords = static_cast<std::uint32_t>(requestWords[2]);
+    key.codeHash = requestWords[3];
+    key.interfaceHash = interfaceHash(requestWords.subspan(4u));
+    return key;
+}
+
+void Offer(const ShaderRecompiler::RecompileRequest& request, const std::shared_ptr<const ShaderRecompiler::SourceHandle>& handle) {
+    try {
+        auto& service = Service::Instance();
+        if (!service.Enabled() || request.shader.stage != ShaderRecompiler::ShaderStage::Compute || handle == nullptr || handle->artifact == nullptr) return;
+        service.Offer(request, handle);
+    } catch (const std::exception& error) {
+        if (Service::Instance().counters.offerFailures.fetch_add(1, std::memory_order_relaxed) < 4) std::fprintf(stderr, "[prewarm] a compute program could not be offered: %s\n", error.what());
+    } catch (...) {
+        Service::Instance().counters.offerFailures.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void RecordUse(const ShaderRecompiler::RecompileResult& shader) {
+    try {
+        auto& service = Service::Instance();
+        if (!service.Enabled()) return;
+        service.RecordUse(shader);
+    } catch (const std::exception& error) {
+        if (Service::Instance().counters.offerFailures.fetch_add(1, std::memory_order_relaxed) < 4) std::fprintf(stderr, "[prewarm] a compute pipeline could not be recorded: %s\n", error.what());
+    } catch (...) {
+        Service::Instance().counters.offerFailures.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void NoteUsed() {
+    Service::Instance().counters.used.fetch_add(1, std::memory_order_relaxed);
+}
+
+void NoteRefusedAtUse() {
+    Service::Instance().counters.refusedAtUse.fetch_add(1, std::memory_order_relaxed);
+}
+
+void NoteUnused(std::uint64_t pipelines, std::uint64_t giants) {
+    Service::Instance().counters.unused.fetch_add(pipelines, std::memory_order_relaxed);
+    std::fprintf(stderr, "[prewarm] %llu prewarmed pipelines were never used (%llu of them over %llu words)\n", static_cast<unsigned long long>(pipelines), static_cast<unsigned long long>(giants), static_cast<unsigned long long>(GiantWords));
+}
+
+std::shared_ptr<Run> Start(VulkanDevice& device, Mode mode) {
+    try {
+        auto& service = Service::Instance();
+        if (!service.Enabled()) return nullptr;
+        const auto threads = static_cast<std::uint32_t>(std::min<std::uint64_t>(configured("APS5_PREWARM_THREADS", 2u), 64u));
+        if (threads == 0u) return nullptr;
+        const auto gate = gateFor(mode);
+        service.EnsureLoaded();
+        std::shared_ptr<RunImpl> run;
+        {
+            std::lock_guard lock(service.mutex);
+            if (service.bound != nullptr) return nullptr;
+            if (mode == Mode::Game && service.predictedPipelines == 0u && service.ready.empty()) {
+                if (service.earlierFolders) std::fprintf(stderr, "[prewarm] no compute pipelines to predict: the manifest holds no earlier version; agc_compute_precompile --import-only imports earlier shader cache folders\n");
+                return nullptr;
+            }
+        }
+        run = std::make_shared<RunImpl>(service, device, gate, threads, mode);
+        {
+            std::lock_guard lock(service.mutex);
+            if (service.bound != nullptr) {
+                run.reset();
+                return nullptr;
+            }
+            service.bound = run.get();
+            if (mode == Mode::Game) {
+                std::string versions;
+                for (const auto version : service.predictedVersions) {
+                    char text[24];
+                    std::snprintf(text, sizeof(text), "%s%016llx", versions.empty() ? "" : ", ", static_cast<unsigned long long>(version));
+                    versions += text;
+                }
+                std::fprintf(stderr, "[prewarm] %llu compute pipelines of %llu programs predicted from source versions %s; %u workers, %llu MiB kept free\n", static_cast<unsigned long long>(service.predictedPipelines), static_cast<unsigned long long>(service.predictedPrograms), versions.c_str(), threads, static_cast<unsigned long long>(gate.reserveBytes >> 20u));
+            }
+        }
+        service.changed.notify_all();
+        return run;
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "[prewarm] not started: %s\n", error.what());
+        return nullptr;
+    }
+}
+
+void WaitIdle() {
+    auto& service = Service::Instance();
+    std::unique_lock lock(service.mutex);
+    service.changed.wait(lock, [&] { return (service.ready.empty() || service.bound == nullptr) && service.running == 0u; });
+}
+
+void Flush() {
+    Service::Instance().Flush();
+}
+
+Counters Totals() {
+    return Service::Instance().Totals();
+}
+
+}

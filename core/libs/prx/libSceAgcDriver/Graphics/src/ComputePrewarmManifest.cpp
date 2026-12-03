@@ -311,7 +311,7 @@ std::optional<VersionRecord> DecodeVersion(std::span<const std::byte> payload) {
     return record;
 }
 
-std::optional<ProgramRecord> DecodeProgram(std::span<const std::byte> payload) {
+std::optional<ProgramRecord> DecodeProgram(std::span<const std::byte> payload, bool withRequest) {
     Reader8 reader(payload);
     ProgramRecord record;
     record.sourceVersion = reader.U64();
@@ -326,6 +326,7 @@ std::optional<ProgramRecord> DecodeProgram(std::span<const std::byte> payload) {
         return record;
     }
     if (ZSTD_getFrameContentSize(frame.data(), frame.size()) != requestBytes) return std::nullopt;
+    if (!withRequest) return record;
     record.request.resize(static_cast<std::size_t>(requestBytes));
     const auto expanded = ZSTD_decompress(record.request.data(), record.request.size(), frame.data(), frame.size());
     if (ZSTD_isError(expanded) || expanded != requestBytes) return std::nullopt;
@@ -373,7 +374,7 @@ std::vector<std::byte> NewFileHeader() {
     return header;
 }
 
-Contents Parse(std::span<const std::byte> file) {
+Contents Parse(std::span<const std::byte> file, bool withRequests) {
     Contents contents;
     contents.fileBytes = file.size();
     if (!headerValid(file)) return contents;
@@ -398,7 +399,7 @@ Contents Parse(std::span<const std::byte> file) {
             version = record->sourceVersion;
             contents.versions.push_back(*record);
         } else if (header.kind == ProgramKind) {
-            auto record = DecodeProgram(payload);
+            auto record = DecodeProgram(payload, withRequests);
             if (!record) break;
             version = record->sourceVersion;
             contents.programs.push_back(std::move(*record));
@@ -445,13 +446,13 @@ std::uint32_t KeptVersions() {
     return static_cast<std::uint32_t>(std::min<std::uint64_t>(configured("APS5_PREWARM_VERSIONS", 3u), 64u));
 }
 
-Contents Read(const std::filesystem::path& path) {
+Contents Read(const std::filesystem::path& path, bool withRequests) {
     std::vector<std::byte> bytes;
     const JournalFileLock lock(lockPath(path));
     std::error_code error;
     if (!std::filesystem::exists(path, error)) return {};
     if (!ShaderRecompiler::ReadWholeFile(path, bytes)) return {};
-    auto contents = Parse(bytes);
+    auto contents = Parse(bytes, withRequests);
     if (contents.headerValid) {
         std::lock_guard stateLock(fileStatesMutex());
         fileStates()[path] = {true, contents.validBytes};
@@ -475,7 +476,7 @@ bool Compact(const std::filesystem::path& path, std::uint64_t currentVersion, st
     if (!lock.Held()) return false;
     std::vector<std::byte> bytes;
     if (!ShaderRecompiler::ReadWholeFile(path, bytes)) return false;
-    const auto contents = Parse(bytes);
+    const auto contents = Parse(bytes, false);
     if (!contents.headerValid) return false;
     std::set<std::uint64_t> kept{currentVersion};
     std::uint32_t others = 0;

@@ -102,16 +102,16 @@ struct Contents {
 [[nodiscard]] Record Encode(const ProgramRecord& record);
 [[nodiscard]] Record Encode(const PipelineRecord& record);
 [[nodiscard]] std::optional<VersionRecord> DecodeVersion(std::span<const std::byte> payload);
-[[nodiscard]] std::optional<ProgramRecord> DecodeProgram(std::span<const std::byte> payload);
+[[nodiscard]] std::optional<ProgramRecord> DecodeProgram(std::span<const std::byte> payload, bool withRequest = true);
 [[nodiscard]] std::optional<PipelineRecord> DecodePipeline(std::span<const std::byte> payload);
 
 [[nodiscard]] std::vector<std::byte> NewFileHeader();
-[[nodiscard]] Contents Parse(std::span<const std::byte> file);
+[[nodiscard]] Contents Parse(std::span<const std::byte> file, bool withRequests = true);
 
 [[nodiscard]] std::filesystem::path DefaultPath();
 [[nodiscard]] bool Enabled();
 
-[[nodiscard]] Contents Read(const std::filesystem::path& path);
+[[nodiscard]] Contents Read(const std::filesystem::path& path, bool withRequests = true);
 bool Append(const std::filesystem::path& path, std::span<const Record> records);
 bool Compact(const std::filesystem::path& path, std::uint64_t currentVersion, std::uint32_t keepVersions);
 [[nodiscard]] std::uint64_t MaxBytes();

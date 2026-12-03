@@ -1,0 +1,351 @@
+#include "prx/libSceAgcDriver/Execution/include/ComputePrewarm.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ComputePrewarmManifest.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
+#include "../NarrowConstantStoreFixture.hpp"
+#include "Optimization/ResourceProgram.hpp"
+#include "Recompiler.hpp"
+#include "ShaderDiskCache.hpp"
+#include "VulkanTestDevice.hpp"
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <future>
+#include <iostream>
+#include <random>
+#include <span>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace AgcDriver {
+
+struct VulkanDeviceTestAccess {
+    static Graphics::Context ContextOf(const VulkanDevice& device) { return device.graphicsContext(); }
+};
+
+}
+
+namespace {
+
+using AgcDriver::Graphics::Require;
+namespace Manifest = AgcDriver::Graphics::PrewarmManifest;
+
+constexpr std::size_t BlockBytes = 65536;
+
+class Block {
+public:
+    explicit Block(std::size_t bytes) : bytes(bytes), watched(AgcDriver::GuestMemory::WriteWatched()) {
+#ifdef _WIN32
+        if (watched) {
+            data = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(bytes, BlockBytes));
+            GuestArena::GuestArenaCommit_nid_postfix(data, bytes, PAGE_READWRITE, bytes);
+        } else {
+            data = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        }
+#else
+        if (watched) {
+            void* raw = mmap(nullptr, bytes + BlockBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            Require(raw != MAP_FAILED, "cannot map the guest block");
+            const auto begin = reinterpret_cast<std::uintptr_t>(raw);
+            const auto aligned = (begin + BlockBytes - 1) & ~(static_cast<std::uintptr_t>(BlockBytes) - 1);
+            if (aligned != begin) munmap(raw, aligned - begin);
+            if (aligned + bytes != begin + bytes + BlockBytes) munmap(reinterpret_cast<void*>(aligned + bytes), begin + BlockBytes - aligned);
+            data = reinterpret_cast<std::uint8_t*>(aligned);
+            GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(data, bytes);
+        } else {
+            data = static_cast<std::uint8_t*>(std::aligned_alloc(BlockBytes, bytes));
+        }
+#endif
+        Require(data != nullptr, "cannot allocate the guest block");
+        GuestAllocations::Mutation mutation;
+        mutation.Add(data, bytes, true, true, true);
+    }
+
+    ~Block() {
+        AgcDriver::Graphics::StorageTexture::FlushPending(Address(), bytes, nullptr, "test release");
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Remove(data);
+        }
+#ifdef _WIN32
+        if (watched) {
+            GuestArena::GuestArenaReset_nid_postfix(data, bytes);
+            GuestArena::GuestArenaRelease_nid_postfix(data, bytes);
+        } else {
+            VirtualFree(data, 0, MEM_RELEASE);
+        }
+#else
+        if (watched) {
+            munmap(data, bytes);
+            GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(data, bytes);
+        } else {
+            std::free(data);
+        }
+#endif
+    }
+
+    Block(const Block&) = delete;
+    Block& operator=(const Block&) = delete;
+    std::uint64_t Address() const { return reinterpret_cast<std::uintptr_t>(data); }
+    std::size_t bytes;
+    bool watched;
+    std::uint8_t* data = nullptr;
+};
+
+struct ComputeProgram {
+    std::vector<std::uint32_t> code{NarrowConstantStoreFixture::Code.begin(), NarrowConstantStoreFixture::Code.end()};
+    std::array<std::uint32_t, 2> userData{};
+    std::array<ShaderRecompiler::MemoryRegion, 1> memory{};
+    ShaderRecompiler::RecompileRequest request{};
+
+    ComputeProgram(const AgcDriver::VulkanDevice& device, const Block& block) {
+        using namespace ShaderRecompiler;
+        const auto address = block.Address();
+        userData = {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u)};
+        const std::span<const std::uint32_t> words(code);
+        memory = {{{reinterpret_cast<std::uintptr_t>(words.data()), std::as_bytes(words)}}};
+        const ShaderComputeStageInfo compute{{NarrowConstantStoreFixture::Threads, 1, 1}, 0, {false, false, false}, false, 1, {}};
+        request = RecompileRequest{
+            {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(words.data()), words, 0, {}},
+            {32u, 0, userData, compute, std::nullopt, std::nullopt, memory},
+            device.ComputeTarget(32u), {0, 0, 0, 128}, std::nullopt, true,
+        };
+    }
+
+    std::uint64_t Address() const { return reinterpret_cast<std::uintptr_t>(code.data()); }
+};
+
+void ExpectConstantStore(const Block& block, const char* what) {
+    using namespace NarrowConstantStoreFixture;
+    for (std::size_t offset = 0; offset < Threads * LaneBytes; ++offset) {
+        const auto expected = ExpectedLane[offset % LaneBytes];
+        Require(block.data[offset] == expected, std::string(what) + ": byte " + std::to_string(offset) + " is " + std::to_string(block.data[offset]) + ", expected " + std::to_string(expected));
+    }
+}
+
+void Dispatch(AgcDriver::VulkanDevice& device, const ComputeProgram& program, const ShaderRecompiler::RecompileResult& result, Block& block, const char* what) {
+    std::memset(block.data, NarrowConstantStoreFixture::Fill, block.bytes);
+    device.Dispatch(result, 1, 1, 1, {}, program.Address());
+    device.WaitIdle();
+    ExpectConstantStore(block, what);
+}
+
+ShaderRecompiler::RecordedSpecialization RecordedOf(const ShaderRecompiler::RecompileResult& result) {
+    return {result.moduleSpecialization, ShaderRecompiler::RecordedBindingsOf(result), static_cast<std::uint32_t>(result.pushConstants.size())};
+}
+
+std::shared_ptr<const ShaderRecompiler::RecompileResult> Materialize(const ComputeProgram& program, const ShaderRecompiler::SourceHandle& handle, const ShaderRecompiler::RecompileResult& atUse) {
+    const auto materialized = ShaderRecompiler::MaterializeRecordedSpecialization(program.request, handle, RecordedOf(atUse));
+    Require(materialized.refusal == ShaderRecompiler::RecordedRefusal::None && materialized.result != nullptr, "the dispatch's specialization was refused when materialized from its record");
+    Require(AgcDriver::Graphics::DescribedPipelineIdentity(*materialized.result) == AgcDriver::Graphics::DescribedPipelineIdentity(atUse), "the materialized record has another pipeline identity than the dispatch");
+    return materialized.result;
+}
+
+Manifest::PipelineRecord PipelineRecordOf(const ComputeProgram& program, const ShaderRecompiler::RecompileResult& atUse, std::uint64_t version) {
+    Manifest::PipelineRecord record;
+    record.sourceVersion = version;
+    record.key = AgcDriver::ComputePrewarm::KeyOf(program.request);
+    record.sequence = 1u;
+    record.spirvWords = atUse.spirv.size();
+    record.identity = AgcDriver::Graphics::DescribedPipelineIdentity(atUse);
+    record.pushBytes = static_cast<std::uint32_t>(atUse.pushConstants.size());
+    record.hostSubgroupSize = atUse.hostSubgroupSize;
+    record.flags = atUse.moduleSpecialization != nullptr ? Manifest::PipelineSpecialized : 0u;
+    if (atUse.moduleSpecialization != nullptr) {
+        record.classes = atUse.moduleSpecialization->classes;
+        record.constants = atUse.moduleSpecialization->constants;
+    }
+    record.bindings = ShaderRecompiler::RecordedBindingsOf(atUse);
+    return record;
+}
+
+void AdoptionTest() {
+    Block compute(BlockBytes);
+    const auto device = OpenVulkanTestDevice();
+    Require(device != nullptr, "the device could not be opened");
+    device->WaitForPipelineJournalReplay();
+    ComputeProgram program(*device, compute);
+    const auto handle = ShaderRecompiler::PrepareShader(program.request);
+    AgcDriver::ComputePrewarm::Offer(program.request, handle);
+    const auto atUse = ShaderRecompiler::Recompile(program.request);
+    Require(atUse.moduleSpecialization != nullptr, "the dispatch's result does not name the constants its module was specialized with");
+    const auto prewarmed = Materialize(program, *handle, atUse);
+    AgcDriver::Graphics::FlushPipelineJournal();
+    const auto journal = AgcDriver::Graphics::PipelineJournalTotals().recordedCompute;
+    Require(device->PrewarmComputePipeline(*prewarmed, program.Address()) == AgcDriver::VulkanDevice::PrewarmOutcome::Built, "the prewarm did not build the pipeline");
+    Require(device->ComputePipelinesCreated() == 1u, "the prewarm did not build exactly one pipeline");
+    Require(device->PrewarmComputePipeline(*prewarmed, program.Address()) == AgcDriver::VulkanDevice::PrewarmOutcome::Present, "a second prewarm of the same pipeline was not found present");
+    AgcDriver::Graphics::FlushPipelineJournal();
+    Require(AgcDriver::Graphics::PipelineJournalTotals().recordedCompute == journal, "the prewarm journaled a pipeline no dispatch has used");
+    const auto usedBefore = AgcDriver::ComputePrewarm::Totals().used;
+    Dispatch(*device, program, atUse, compute, "the dispatch through the prewarmed pipeline");
+    Require(device->ComputePipelinesCreated() == 1u, "the dispatch built the pipeline the prewarm had built: " + std::to_string(device->ComputePipelinesCreated()) + " pipelines created");
+    AgcDriver::Graphics::FlushPipelineJournal();
+    Require(AgcDriver::Graphics::PipelineJournalTotals().recordedCompute == journal + 1u, "the first use of the prewarmed pipeline was not journaled");
+    Require(AgcDriver::ComputePrewarm::Totals().used == usedBefore + 1u, "the first use of the prewarmed pipeline was not counted");
+    Dispatch(*device, program, atUse, compute, "a second dispatch");
+    AgcDriver::ComputePrewarm::Flush();
+    const auto key = AgcDriver::ComputePrewarm::KeyOf(program.request);
+    const auto contents = Manifest::Read(Manifest::DefaultPath());
+    std::size_t pipelines = 0;
+    for (const auto& record : contents.pipelines) {
+        if (record.key != key || record.sourceVersion != ShaderRecompiler::ShaderDiskCache::SourceVersion()) continue;
+        ++pipelines;
+        Require(record.Specialized() && record.constants == atUse.moduleSpecialization->constants && record.classes == atUse.moduleSpecialization->classes && record.bindings == ShaderRecompiler::RecordedBindingsOf(atUse) && record.pushBytes == atUse.pushConstants.size() && record.identity == AgcDriver::Graphics::DescribedPipelineIdentity(atUse), "the manifest's pipeline record is not the dispatch's specialization");
+    }
+    const auto programs = std::ranges::count_if(contents.programs, [&](const Manifest::ProgramRecord& record) { return record.key == key && !record.request.empty(); });
+    Require(pipelines == 1u && programs == 1, "the manifest holds " + std::to_string(pipelines) + " pipeline records and " + std::to_string(programs) + " program records for the program, not one of each");
+    std::puts("compute prewarm adoption: a prewarmed pipeline is built once, journaled and recorded at its first use only");
+}
+
+void RefusedAtUseTest() {
+    Block compute(BlockBytes);
+    const auto device = OpenVulkanTestDevice();
+    Require(device != nullptr, "the device could not be opened");
+    device->WaitForPipelineJournalReplay();
+    ComputeProgram program(*device, compute);
+    const auto handle = ShaderRecompiler::PrepareShader(program.request);
+    AgcDriver::ComputePrewarm::Offer(program.request, handle);
+    const auto atUse = ShaderRecompiler::Recompile(program.request);
+    Require(atUse.scratchPoolSlotDwords == 0u, "the fixture already uses a scratch pool");
+    auto changed = *Materialize(program, *handle, atUse);
+    changed.scratchPoolSlotDwords = 64u;
+    Require(AgcDriver::Graphics::DescribedPipelineIdentity(changed) == AgcDriver::Graphics::DescribedPipelineIdentity(atUse), "the changed prewarm result has another identity");
+    Require(device->PrewarmComputePipeline(changed, program.Address()) == AgcDriver::VulkanDevice::PrewarmOutcome::Built && device->ComputePipelinesCreated() == 1u, "the changed prewarm result was not built");
+    const auto before = AgcDriver::ComputePrewarm::Totals();
+    Dispatch(*device, program, atUse, compute, "the dispatch beside a prewarmed pipeline built from other inputs");
+    const auto after = AgcDriver::ComputePrewarm::Totals();
+    Require(device->ComputePipelinesCreated() == 2u, "the dispatch took a prewarmed pipeline built over another pipeline layout");
+    Require(after.refusedAtUse == before.refusedAtUse + 1u && after.used == before.used, "the refused prewarm was not counted as refused at use");
+    std::puts("compute prewarm refused at use: a pipeline whose creation inputs differ from the dispatch's is built again");
+}
+
+void AwaitPrewarmingTest() {
+    using Ahead = AgcDriver::VulkanDevice::PipelineAhead;
+    Block compute(BlockBytes);
+    const auto device = OpenVulkanTestDevice();
+    Require(device != nullptr, "the device could not be opened");
+    device->WaitForPipelineJournalReplay();
+    ComputeProgram program(*device, compute);
+    const auto handle = ShaderRecompiler::PrepareShader(program.request);
+    const auto atUse = ShaderRecompiler::Recompile(program.request);
+    const auto prewarmed = Materialize(program, *handle, atUse);
+    auto* synchronization = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device).pipelineCacheSynchronization;
+    Require(synchronization != nullptr, "the device has no pipeline cache whose creations the test can hold");
+    auto held = synchronization->LockForSnapshot();
+    auto prewarm = std::async(std::launch::async, [&] { return device->PrewarmComputePipeline(*prewarmed, program.Address()); });
+    const auto started = std::chrono::steady_clock::now();
+    while (!device->HasComputePipeline(atUse) && std::chrono::steady_clock::now() - started < std::chrono::seconds(10)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const bool warming = device->HasComputePipeline(atUse);
+    const auto ahead = warming ? device->ComputePipelineAhead(atUse) : Ahead::Unavailable;
+    const bool waited = warming && !device->AwaitComputePipelineAhead(atUse, std::chrono::steady_clock::now() + std::chrono::milliseconds(50));
+    held.unlock();
+    const bool settled = device->AwaitComputePipelineAhead(atUse, std::chrono::steady_clock::now() + std::chrono::seconds(60));
+    const auto outcome = prewarm.get();
+    Require(warming, "the prewarm did not start building while the pipeline cache was held");
+    Require(ahead == Ahead::Building, "a dispatch ahead of a prewarm in flight was not told that its pipeline is building");
+    Require(waited, "the ahead wait returned while the prewarm of its pipeline was still building");
+    Require(settled && outcome == AgcDriver::VulkanDevice::PrewarmOutcome::Built && device->ComputePipelinesCreated() == 1u, "the ahead wait did not end when the prewarm built the pipeline");
+    Require(device->ComputePipelineAhead(atUse) == Ahead::Built && device->AwaitComputePipelineAhead(atUse, std::chrono::steady_clock::now()), "a prewarmed pipeline was not ready to a dispatch ahead");
+    const auto usedBefore = AgcDriver::ComputePrewarm::Totals().used;
+    Dispatch(*device, program, atUse, compute, "the dispatch after waiting ahead for the prewarm");
+    Require(device->ComputePipelinesCreated() == 1u && AgcDriver::ComputePrewarm::Totals().used == usedBefore + 1u, "the dispatch built the pipeline again after waiting ahead for its prewarm: " + std::to_string(device->ComputePipelinesCreated()) + " pipelines created");
+    std::puts("compute prewarm await: the ahead wait waits for a prewarm in flight within its deadline, and the dispatch then takes the prewarmed pipeline");
+}
+
+void PredictTest(bool current) {
+    Block compute(BlockBytes);
+    const auto device = OpenVulkanTestDevice();
+    Require(device != nullptr, "the device could not be opened");
+    ComputeProgram program(*device, compute);
+    const auto atUse = ShaderRecompiler::Recompile(program.request);
+    Require(atUse.moduleSpecialization != nullptr, "the dispatch's result does not name the constants its module was specialized with");
+    const auto version = ShaderRecompiler::ShaderDiskCache::SourceVersion();
+    const auto earlier = current ? version : version ^ 0x5a5a5a5a5a5a5a5aull;
+    const std::vector<Manifest::Record> records{Manifest::Encode(Manifest::VersionRecord{earlier, Manifest::OriginRecorded, 0}), Manifest::Encode(PipelineRecordOf(program, atUse, earlier))};
+    Require(Manifest::Append(Manifest::DefaultPath(), records), "the manifest could not be written");
+    device->WaitForPipelineJournalReplay();
+    const auto handle = ShaderRecompiler::PrepareShader(program.request);
+    AgcDriver::ComputePrewarm::Offer(program.request, handle);
+    AgcDriver::ComputePrewarm::WaitIdle();
+    const auto prewarmed = AgcDriver::ComputePrewarm::Totals();
+    if (current) {
+        Require(prewarmed.predicted == 0u && prewarmed.built == 0u && device->ComputePipelinesCreated() == 0u, "a pipeline the current version already recorded was predicted");
+        Dispatch(*device, program, atUse, compute, "the dispatch without a prediction");
+        Require(device->ComputePipelinesCreated() == 1u && AgcDriver::ComputePrewarm::Totals().used == 0u, "the dispatch did not build its pipeline itself");
+        std::puts("compute prewarm prediction: a pipeline the current version recorded is left to the journal");
+        return;
+    }
+    Require(prewarmed.predicted == 1u && prewarmed.built == 1u && device->ComputePipelinesCreated() == 1u, "an earlier version's record was not prewarmed when its program was offered: " + std::to_string(prewarmed.predicted) + " predicted, " + std::to_string(prewarmed.built) + " built, " + std::to_string(prewarmed.failed) + " failed, " + std::to_string(prewarmed.refusedIds + prewarmed.refusedShape + prewarmed.refusedPush) + " refused");
+    Dispatch(*device, program, atUse, compute, "the dispatch through the predicted pipeline");
+    Require(device->ComputePipelinesCreated() == 1u && AgcDriver::ComputePrewarm::Totals().used == 1u, "the dispatch did not use the predicted pipeline");
+    std::puts("compute prewarm prediction: an earlier version's record is built in the background and used by the dispatch");
+}
+
+void SetEnvironment(const char* name, const std::string& value) {
+#ifdef _WIN32
+    _putenv_s(name, value.c_str());
+#else
+    setenv(name, value.c_str(), 1);
+#endif
+}
+
+}
+
+int main(int argc, char** argv) {
+    try {
+        const auto directory = std::filesystem::temp_directory_path() / ("aps5-compute-prewarm-test-" + std::to_string(std::random_device{}()));
+        std::filesystem::create_directories(directory);
+        SetEnvironment("ANYPS5_NO_SHADER_CACHE", "0");
+        SetEnvironment("ANYPS5_SHADER_CACHE_DIR", directory.string());
+        SetEnvironment("APS5_NO_PIPELINE_JOURNAL", "0");
+        SetEnvironment("APS5_PIPELINE_JOURNAL_THREADS", "0");
+        SetEnvironment("APS5_NO_PREWARM_MANIFEST", "0");
+        SetEnvironment("APS5_PREWARM_THREADS", "2");
+        SetEnvironment("APS5_PREWARM_RESERVE_MB", "0");
+        SetEnvironment("APS5_PREWARM_SMALL_MB", "1");
+        SetEnvironment("APS5_PREWARM_GIANT_MB", "1");
+        struct Cleanup {
+            std::filesystem::path directory;
+            ~Cleanup() {
+                std::error_code error;
+                std::filesystem::remove_all(directory, error);
+            }
+        } cleanup{directory};
+        {
+            const auto device = OpenVulkanTestDevice();
+            if (!device) return VulkanTestSkipped;
+        }
+        const std::string mode = argc >= 2 ? argv[1] : "";
+        if (mode == "--refused-at-use") RefusedAtUseTest();
+        else if (mode == "--await-prewarming") AwaitPrewarmingTest();
+        else if (mode == "--predict") PredictTest(false);
+        else if (mode == "--predict-current") PredictTest(true);
+        else AdoptionTest();
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}

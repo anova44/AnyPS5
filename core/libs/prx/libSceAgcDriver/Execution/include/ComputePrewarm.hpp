@@ -1,0 +1,72 @@
+#ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_COMPUTEPREWARM_HPP
+#define CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_COMPUTEPREWARM_HPP
+
+#include "prx/libSceAgcDriver/Graphics/include/ComputePrewarmManifest.hpp"
+#include "Recompiler.hpp"
+#include "Optimization/ResourceProgram.hpp"
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace AgcDriver {
+
+class VulkanDevice;
+
+namespace ComputePrewarm {
+
+using ProgramKey = Graphics::PrewarmManifest::ProgramKey;
+
+[[nodiscard]] ProgramKey KeyOf(const ShaderRecompiler::RecompileRequest& request);
+[[nodiscard]] std::optional<ProgramKey> KeyOfWords(std::span<const std::uint64_t> requestWords);
+
+void Offer(const ShaderRecompiler::RecompileRequest& request, const std::shared_ptr<const ShaderRecompiler::SourceHandle>& handle);
+void RecordUse(const ShaderRecompiler::RecompileResult& shader);
+void NoteUsed();
+void NoteRefusedAtUse();
+void NoteUnused(std::uint64_t pipelines, std::uint64_t giants);
+
+class Run {
+public:
+    virtual ~Run() = default;
+    virtual void Stop() = 0;
+};
+
+enum class Mode { Game, Precompile };
+
+[[nodiscard]] std::shared_ptr<Run> Start(VulkanDevice& device, Mode mode = Mode::Game);
+void WaitIdle();
+void Flush();
+
+struct Counters {
+    std::uint64_t predicted = 0;
+    std::uint64_t waiting = 0;
+    std::uint64_t queued = 0;
+    std::uint64_t running = 0;
+    std::uint64_t built = 0;
+    std::uint64_t present = 0;
+    std::uint64_t used = 0;
+    std::uint64_t refusedIds = 0;
+    std::uint64_t refusedShape = 0;
+    std::uint64_t refusedPush = 0;
+    std::uint64_t failed = 0;
+    std::uint64_t refusedAtUse = 0;
+    std::uint64_t unattributed = 0;
+    std::uint64_t memoryHeld = 0;
+    std::uint64_t recordedPipelines = 0;
+    std::uint64_t recordedPrograms = 0;
+    std::uint64_t unused = 0;
+    std::uint64_t lowestFreeBytes = 0;
+    std::uint64_t reservedBytes = 0;
+};
+
+[[nodiscard]] Counters Totals();
+
+}
+
+}
+
+#endif

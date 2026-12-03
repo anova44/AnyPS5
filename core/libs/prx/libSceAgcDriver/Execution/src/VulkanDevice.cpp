@@ -17,6 +17,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineLibrary.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DeferredDestruction.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ComputePrewarm.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Float16ConversionProbe.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Float16NanProbe.hpp"
@@ -167,7 +168,7 @@ SpirvShape DescribeSpirvShape(std::span<const std::uint32_t> words) {
 }
 
 std::string ComputePipelineBuildDetails(std::uint64_t program, ComputeBuildOrigin origin, const SpirvShape& shape) {
-    const char* built = origin == ComputeBuildOrigin::Ahead ? "ahead" : origin == ComputeBuildOrigin::JournalReplay ? "journal replay" : "at use";
+    const char* built = origin == ComputeBuildOrigin::Ahead ? "ahead" : origin == ComputeBuildOrigin::JournalReplay ? "journal replay" : origin == ComputeBuildOrigin::Prewarm ? "prewarm" : "at use";
     char text[256];
     std::snprintf(text, sizeof(text), "program 0x%llx, %s; %zu functions, largest %zu words, %zu loops, %zu switches, %zu selections, %zu calls", static_cast<unsigned long long>(program), built, shape.functions, shape.largestFunctionWords, shape.loops, shape.switches, shape.selections, shape.calls);
     return text;
@@ -530,6 +531,42 @@ struct ComputePipelineKey {
     static ComputePipelineKey Of(const ShaderRecompiler::RecompileResult& shader, bool pushConstants) { return {Graphics::DescribedPipelineIdentity(shader), pushConstants}; }
 };
 
+struct PrewarmedComputePipeline {
+    std::shared_ptr<ComputePipelineObjects> objects;
+    std::vector<std::uint32_t> layoutKey;
+    VkShaderStageFlags pushStages = 0;
+    VkPipelineCreateFlags flags = 0;
+    VkPipelineShaderStageCreateFlags stageFlags = 0;
+    std::uint32_t subgroupSize = 0;
+    std::uint32_t scratchPoolSlotDwords = 0;
+    std::uint32_t workgroupMemoryDwords = 0;
+    bool split = false;
+    bool bindlessHeap = false;
+    std::size_t words = 0;
+};
+
+struct PrewarmingComputePipeline {
+    std::shared_future<void> done;
+    std::function<void()> boost;
+};
+
+struct AtUseComputeCompile {
+    explicit AtUseComputeCompile(std::atomic<std::uint64_t>& count) : count(count) { count.fetch_add(1, std::memory_order_relaxed); }
+    ~AtUseComputeCompile() { count.fetch_sub(1, std::memory_order_relaxed); }
+    AtUseComputeCompile(const AtUseComputeCompile&) = delete;
+    AtUseComputeCompile& operator=(const AtUseComputeCompile&) = delete;
+    std::atomic<std::uint64_t>& count;
+};
+
+void NotePrewarmUnused(const std::map<ComputePipelineKey, std::shared_ptr<const PrewarmedComputePipeline>>& prewarmed) {
+    if (prewarmed.empty()) return;
+    std::uint64_t giants = 0;
+    for (const auto& [key, entry] : prewarmed) {
+        if (entry->words > 500000u) ++giants;
+    }
+    ComputePrewarm::NoteUnused(prewarmed.size(), giants);
+}
+
 constexpr std::uint64_t WorkgroupMemoryGranule = 1u << 20u;
 
 struct WorkgroupMemory {
@@ -591,6 +628,7 @@ std::uint64_t ScratchPoolTotalBytes() {
 
 struct VulkanDevice::State {
     bool compileOnly = false;
+    bool precompile = false;
     void* library = nullptr;
     PFN_vkGetInstanceProcAddr instanceProc = nullptr;
     PFN_vkGetDeviceProcAddr deviceProc = nullptr;
@@ -825,6 +863,10 @@ struct VulkanDevice::State {
     std::map<ComputePipelineKey, std::shared_future<std::shared_ptr<ComputePipelineObjects>>> computePipelinesBuilding;
     std::set<ComputePipelineKey> computePipelinesQueued;
     std::set<ComputePipelineKey> computePipelinesFailed;
+    std::map<ComputePipelineKey, std::shared_ptr<const PrewarmedComputePipeline>> computePipelinesPrewarmed;
+    std::map<ComputePipelineKey, PrewarmingComputePipeline> computePipelinesPrewarming;
+    std::atomic<std::uint64_t> computeCompilesAtUse{0};
+    std::shared_ptr<ComputePrewarm::Run> prewarm;
     std::mutex prebuiltGraphicsKeysMutex;
     std::unordered_set<std::uint64_t> prebuiltGraphicsKeys;
     std::unordered_set<std::uint64_t> queuedGraphicsKeys;
@@ -1275,6 +1317,11 @@ struct VulkanDevice::State {
     }
 
     ~State() {
+        if (prewarm != nullptr) {
+            prewarm->Stop();
+            prewarm.reset();
+        }
+        ComputePrewarm::Flush();
         if (journalReplay != nullptr) {
             journalReplay->Cancel();
             journalReplay->Wait();
@@ -1331,10 +1378,13 @@ struct VulkanDevice::State {
             Graphics::ClearStagedMerges(device);
             {
                 std::lock_guard pipelines(computePipelinesMutex);
+                NotePrewarmUnused(computePipelinesPrewarmed);
                 computePipelines.clear();
                 computePipelinesBuilding.clear();
                 computePipelinesQueued.clear();
                 computePipelinesFailed.clear();
+                computePipelinesPrewarmed.clear();
+                computePipelinesPrewarming.clear();
             }
             // Every ShaderResources (kept by the recorder or the resource cache) is gone now, so the
             // sets and samplers they borrowed can go.
@@ -1571,12 +1621,15 @@ ComputePipelineReplayResult VulkanDevice::ReplayComputePipeline(const ComputePip
     return result;
 }
 
-VulkanDevice::VulkanDevice(const PresentationWindow* window) : VulkanDevice(window, false) {}
+VulkanDevice::VulkanDevice(const PresentationWindow* window) : VulkanDevice(window, false, false) {}
 
-VulkanDevice::VulkanDevice(CompileOnly) : VulkanDevice(nullptr, true) {}
+VulkanDevice::VulkanDevice(CompileOnly) : VulkanDevice(nullptr, true, false) {}
 
-VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) : state(std::make_unique<State>()), serial([] { static std::atomic<std::uint64_t> serials{0}; return serials.fetch_add(1, std::memory_order_relaxed) + 1; }()) {
+VulkanDevice::VulkanDevice(Precompile) : VulkanDevice(nullptr, false, true) {}
+
+VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, bool precompile) : state(std::make_unique<State>()), serial([] { static std::atomic<std::uint64_t> serials{0}; return serials.fetch_add(1, std::memory_order_relaxed) + 1; }()) {
     state->compileOnly = compileOnly;
+    state->precompile = precompile;
     const bool hostReport = !compileOnly && ParseHostReportSetting(std::getenv("ANYPS5_HOST_REPORT"));
     APS5_LOG_OUT("VulkanDevice constructor window=%p", static_cast<const void*>(window));
 #ifdef _WIN32
@@ -2944,7 +2997,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
         std::memset(words.data(), 0, words.size());
     }
     static const bool headlessPipelineCache = std::getenv("APS5_HEADLESS_PIPELINE_CACHE") != nullptr;
-    state->pipelineCache = std::make_unique<Graphics::PipelineCache>(graphicsContext(), state->properties, window != nullptr || compileOnly || headlessPipelineCache);
+    state->pipelineCache = std::make_unique<Graphics::PipelineCache>(graphicsContext(), state->properties, window != nullptr || compileOnly || headlessPipelineCache || state->precompile);
     if (!compileOnly) {
         std::unique_lock gpuLock(GuestMemory::GpuMutex(), std::defer_lock);
         if (!GuestMemory::GpuMutex().HeldByThisThread()) gpuLock.lock();
@@ -3109,13 +3162,14 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
     // A device without a window is usually replaced by the window's device before the title draws
     // (Driver::AttachWindow): its replay starts at its first draw or dispatch instead, so the
     // journal is replayed once, on the device the title draws with.
-    state->journalReplayPending.store(!compileOnly, std::memory_order_release);
+    state->journalReplayPending.store(!compileOnly && !state->precompile, std::memory_order_release);
     if (window != nullptr) startJournalReplay();
 }
 
 void VulkanDevice::startJournalReplay() {
     if (!state->journalReplayPending.exchange(false, std::memory_order_acq_rel)) return;
     state->journalReplay = Graphics::StartPipelineJournalReplay(graphicsContext(), Graphics::PipelineJournalDeviceFingerprint(state->properties), {[this](const ShaderRecompiler::RecompileResult& shader, bool pushConstants) { return ReplayComputePipeline(shader, pushConstants); }});
+    state->prewarm = ComputePrewarm::Start(*this);
 }
 
 VulkanDevice::~VulkanDevice() = default;
@@ -3151,6 +3205,58 @@ void VulkanDevice::SavePipelineCache() {
 
 std::uint64_t VulkanDevice::ComputePipelinesCreated() const {
     return state->computePipelinesCreated.load(std::memory_order_relaxed);
+}
+
+std::uint64_t VulkanDevice::ComputeCompilesAtUse() const {
+    return state->computeCompilesAtUse.load(std::memory_order_relaxed);
+}
+
+VulkanDevice::PrewarmOutcome VulkanDevice::PrewarmComputePipeline(const ShaderRecompiler::RecompileResult& shader, std::uint64_t programAddress, std::function<void()> boost) {
+    ShaderRecompiler::RuntimeAbi::RequireVersion(shader.runtimeAbiVersion);
+    if (shader.spirv.size() < 5 || shader.spirv[0] != 0x07230203u) return PrewarmOutcome::Unavailable;
+    const std::array<Graphics::CompiledShader, 1> shaders{{{ShaderRecompiler::ShaderStage::Compute, &shader, 0}}};
+    const auto pushStages = Graphics::PushConstantStages(shaders);
+    const auto key = ComputePipelineKey::Of(shader, pushStages != 0);
+    const auto context = graphicsContext();
+    if (key.identity.Empty() || context.descriptorCache == nullptr || (pushStages != 0 && state->properties.limits.maxPushConstantsSize < Graphics::ComputePushConstantBytes)) return PrewarmOutcome::Unavailable;
+    std::promise<void> done;
+    {
+        std::lock_guard pipelines(state->computePipelinesMutex);
+        if (state->computePipelines.contains(key) || state->computePipelinesBuilding.contains(key) || state->computePipelinesQueued.contains(key) || state->computePipelinesFailed.contains(key) || state->computePipelinesPrewarmed.contains(key) || state->computePipelinesPrewarming.contains(key)) return PrewarmOutcome::Present;
+        state->computePipelinesPrewarming.emplace(key, PrewarmingComputePipeline{done.get_future().share(), std::move(boost)});
+    }
+    std::shared_ptr<PrewarmedComputePipeline> built;
+    std::exception_ptr error;
+    try {
+        const auto layouts = Graphics::DescribeSetLayouts(context, shaders);
+        auto objects = createComputePipeline(context, shader, layouts.layouts.main, layouts.mainKey, pushStages, programAddress, ComputeBuildOrigin::Prewarm);
+        built = std::make_shared<PrewarmedComputePipeline>();
+        built->objects = std::move(objects);
+        built->layoutKey = layouts.mainKey;
+        built->pushStages = pushStages;
+        built->flags = computePipelineFlags();
+        built->stageFlags = computeStageFlags(shader);
+        built->subgroupSize = computeSubgroupSize(shader);
+        built->scratchPoolSlotDwords = shader.scratchPoolSlotDwords;
+        built->workgroupMemoryDwords = shader.workgroupMemoryDwords;
+        built->split = shader.splitStateLanes != 0;
+        built->bindlessHeap = shader.bindlessHeap;
+        built->words = shader.spirv.size();
+    } catch (...) {
+        error = std::current_exception();
+    }
+    bool kept = false;
+    {
+        std::lock_guard pipelines(state->computePipelinesMutex);
+        state->computePipelinesPrewarming.erase(key);
+        if (built != nullptr && !state->computePipelines.contains(key) && !state->computePipelinesBuilding.contains(key)) {
+            state->computePipelinesPrewarmed.emplace(key, std::move(built));
+            kept = true;
+        }
+    }
+    done.set_value();
+    if (error != nullptr) std::rethrow_exception(error);
+    return kept ? PrewarmOutcome::Built : PrewarmOutcome::Present;
 }
 
 bool VulkanDevice::ReplayComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants) {
@@ -3195,7 +3301,7 @@ bool VulkanDevice::HasComputePipeline(const ShaderRecompiler::RecompileResult& s
     const std::array<Graphics::CompiledShader, 1> shaders{{{ShaderRecompiler::ShaderStage::Compute, &shader, 0}}};
     const auto key = ComputePipelineKey::Of(shader, Graphics::PushConstantStages(shaders) != 0);
     std::lock_guard pipelines(state->computePipelinesMutex);
-    return !key.identity.Empty() && (state->computePipelines.contains(key) || state->computePipelinesBuilding.contains(key));
+    return !key.identity.Empty() && (state->computePipelines.contains(key) || state->computePipelinesBuilding.contains(key) || state->computePipelinesPrewarmed.contains(key) || state->computePipelinesPrewarming.contains(key));
 }
 
 namespace {
@@ -3281,14 +3387,25 @@ bool VulkanDevice::AwaitComputePipelineAhead(const ShaderRecompiler::RecompileRe
     if (key.identity.Empty()) return true;
     while (true) {
         std::shared_future<std::shared_ptr<ComputePipelineObjects>> building;
+        std::shared_future<void> prewarming;
+        std::function<void()> boost;
         {
             std::lock_guard pipelines(state->computePipelinesMutex);
-            if (state->computePipelines.contains(key) || state->computePipelinesFailed.contains(key)) return true;
+            if (state->computePipelines.contains(key) || state->computePipelinesFailed.contains(key) || state->computePipelinesPrewarmed.contains(key)) return true;
             if (const auto found = state->computePipelinesBuilding.find(key); found != state->computePipelinesBuilding.end()) building = found->second;
-            else if (!state->computePipelinesQueued.contains(key)) return true;
+            else if (const auto warming = state->computePipelinesPrewarming.find(key); warming != state->computePipelinesPrewarming.end()) {
+                prewarming = warming->second.done;
+                boost = warming->second.boost;
+            } else if (!state->computePipelinesQueued.contains(key)) return true;
         }
         if (building.valid()) {
             if (building.wait_until(deadline) == std::future_status::timeout) return false;
+            continue;
+        }
+        if (prewarming.valid()) {
+            const AtUseComputeCompile waiting(state->computeCompilesAtUse);
+            if (boost) boost();
+            if (prewarming.wait_until(deadline) == std::future_status::timeout) return false;
             continue;
         }
         if (std::chrono::steady_clock::now() >= deadline) return false;
@@ -3305,9 +3422,9 @@ VulkanDevice::PipelineAhead VulkanDevice::ComputePipelineAhead(const ShaderRecom
     const auto key = ComputePipelineKey::Of(shader, pushStages != 0);
     if (key.identity.Empty()) return PipelineAhead::Unavailable;
     std::lock_guard pipelines(state->computePipelinesMutex);
-    if (state->computePipelines.contains(key)) return PipelineAhead::Built;
+    if (state->computePipelines.contains(key) || state->computePipelinesPrewarmed.contains(key)) return PipelineAhead::Built;
     if (state->computePipelinesFailed.contains(key)) return PipelineAhead::Unavailable;
-    if (state->computePipelinesBuilding.contains(key) || state->computePipelinesQueued.contains(key)) return PipelineAhead::Building;
+    if (state->computePipelinesBuilding.contains(key) || state->computePipelinesQueued.contains(key) || state->computePipelinesPrewarming.contains(key)) return PipelineAhead::Building;
     state->computePipelinesQueued.insert(key);
     return PipelineAhead::Start;
 }
@@ -3321,6 +3438,10 @@ void VulkanDevice::PrepareForReplacement() {
     GuestMemory::AssertGpuLockHeld("VulkanDevice::PrepareForReplacement");
     require(state->recorder != nullptr && Graphics::Recorder::Active() == state->recorder.get(), "device replacement requires its active recorder");
     state->journalReplayPending.store(false, std::memory_order_release);
+    if (state->prewarm != nullptr) {
+        state->prewarm->Stop();
+        state->prewarm.reset();
+    }
     if (state->journalReplay != nullptr) {
         state->journalReplay->Cancel();
         state->journalReplay->Wait();
@@ -3339,7 +3460,9 @@ void VulkanDevice::PrepareForReplacement() {
     // the device lives on until the driver stops: destroy them now rather than then.
     Graphics::ClearCachedPipelines(state->device);
     std::lock_guard pipelines(state->computePipelinesMutex);
+    NotePrewarmUnused(state->computePipelinesPrewarmed);
     state->computePipelines.clear();
+    state->computePipelinesPrewarmed.clear();
 }
 
 void VulkanDevice::WaitIdle() {
@@ -7137,6 +7260,7 @@ VkPipeline VulkanDevice::specializedComputePipeline(const Graphics::Context& con
     VkShaderModule module = Graphics::CreateShaderModule(state->DeviceFunction<PFN_vkCreateShaderModule>("vkCreateShaderModule"), state->device, state->graphicsPipelineLibrary, shader.spirv.data(), shader.spirv.size() * sizeof(std::uint32_t), "vkCreateShaderModule");
     VkPipeline pipeline = VK_NULL_HANDLE;
     try {
+        const AtUseComputeCompile compiling(state->computeCompilesAtUse);
         CreateComputePipeline(state->device, state->DeviceFunction<PFN_vkCreateComputePipelines>("vkCreateComputePipelines"), context.pipelineCache, module, objects.layout, computePipelineFlags(), computeStageFlags(shader), specialization.Info(), computeSubgroupSize(shader), &pipeline, context.pipelineCacheSynchronization);
     } catch (...) {
         objects.destroyModule(objects.device, module, nullptr);
@@ -7155,15 +7279,62 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::computePipeline(const Grap
     const auto pipelineKey = ComputePipelineKey::Of(shader, pushStages != 0);
     std::promise<std::shared_ptr<ComputePipelineObjects>> building;
     std::shared_future<std::shared_ptr<ComputePipelineObjects>> other;
-    if (!pipelineKey.identity.Empty()) {
-        std::lock_guard pipelines(state->computePipelinesMutex);
-        if (const auto found = state->computePipelines.find(pipelineKey); found != state->computePipelines.end()) return found->second;
-        if (const auto pending = state->computePipelinesBuilding.find(pipelineKey); pending != state->computePipelinesBuilding.end()) other = pending->second;
-        else state->computePipelinesBuilding.emplace(pipelineKey, building.get_future().share());
+    std::shared_ptr<ComputePipelineObjects> adopted;
+    bool refused = false;
+    const auto matches = [&](const PrewarmedComputePipeline& prewarmed) {
+        return std::ranges::equal(prewarmed.layoutKey, layoutKey) && prewarmed.pushStages == pushStages && prewarmed.flags == computePipelineFlags() && prewarmed.stageFlags == computeStageFlags(shader) && prewarmed.subgroupSize == computeSubgroupSize(shader) && prewarmed.scratchPoolSlotDwords == shader.scratchPoolSlotDwords && prewarmed.workgroupMemoryDwords == shader.workgroupMemoryDwords && prewarmed.split == (shader.splitStateLanes != 0) && prewarmed.bindlessHeap == shader.bindlessHeap && prewarmed.words == shader.spirv.size();
+    };
+    while (!pipelineKey.identity.Empty()) {
+        std::shared_future<void> prewarming;
+        std::function<void()> boost;
+        {
+            std::lock_guard pipelines(state->computePipelinesMutex);
+            if (const auto found = state->computePipelines.find(pipelineKey); found != state->computePipelines.end()) return found->second;
+            if (const auto pending = state->computePipelinesBuilding.find(pipelineKey); pending != state->computePipelinesBuilding.end()) {
+                other = pending->second;
+                break;
+            }
+            if (const auto ready = state->computePipelinesPrewarmed.find(pipelineKey); ready != state->computePipelinesPrewarmed.end()) {
+                const bool same = matches(*ready->second);
+                const auto prewarmed = std::move(ready->second);
+                state->computePipelinesPrewarmed.erase(ready);
+                if (same) {
+                    adopted = state->computePipelines.try_emplace(pipelineKey, prewarmed->objects).first->second;
+                    break;
+                }
+                refused = true;
+                state->computePipelinesBuilding.emplace(pipelineKey, building.get_future().share());
+                break;
+            }
+            const auto warming = state->computePipelinesPrewarming.find(pipelineKey);
+            if (warming == state->computePipelinesPrewarming.end()) {
+                state->computePipelinesBuilding.emplace(pipelineKey, building.get_future().share());
+                break;
+            }
+            prewarming = warming->second.done;
+            boost = warming->second.boost;
+        }
+        const AtUseComputeCompile waiting(state->computeCompilesAtUse);
+        const PipelineWaitClockPause pause;
+        const HostStall::Scope stall(!buildingAhead);
+        if (boost) boost();
+        prewarming.wait();
     }
+    if (adopted != nullptr) {
+        if (!state->probingFloatControls) {
+            if (Graphics::PipelineJournalEnabled()) Graphics::RecordComputePipeline(shader, pushStages != 0);
+            ComputePrewarm::RecordUse(shader);
+            ComputePrewarm::NoteUsed();
+        }
+        return adopted;
+    }
+    if (refused) ComputePrewarm::NoteRefusedAtUse();
     const PipelineWaitClockPause pause;
     const HostStall::Scope stall(!buildingAhead);
-    if (other.valid()) return other.get();
+    if (other.valid()) {
+        const AtUseComputeCompile waiting(state->computeCompilesAtUse);
+        return other.get();
+    }
     const auto finish = [&](std::shared_ptr<ComputePipelineObjects> built, std::exception_ptr error) {
         if (pipelineKey.identity.Empty()) return built;
         {
@@ -7177,8 +7348,12 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::computePipeline(const Grap
     };
     std::shared_ptr<ComputePipelineObjects> objects;
     try {
-        objects = createComputePipeline(context, shader, setLayout, layoutKey, pushStages, programAddress, buildingAhead ? ComputeBuildOrigin::Ahead : ComputeBuildOrigin::AtUse);
+        {
+            const AtUseComputeCompile compiling(state->computeCompilesAtUse);
+            objects = createComputePipeline(context, shader, setLayout, layoutKey, pushStages, programAddress, buildingAhead ? ComputeBuildOrigin::Ahead : ComputeBuildOrigin::AtUse);
+        }
         if (Graphics::PipelineJournalEnabled() && !state->probingFloatControls) Graphics::RecordComputePipeline(shader, pushStages != 0);
+        if (!state->probingFloatControls) ComputePrewarm::RecordUse(shader);
     } catch (...) {
         finish(nullptr, std::current_exception());
         throw;
