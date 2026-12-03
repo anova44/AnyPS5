@@ -40,8 +40,14 @@ struct BufferFields {
 bool BufferDescriptorPresent(const DescriptorValue& descriptor);
 BufferFields BufferSpecializationFields(const DescriptorValue& descriptor);
 
+struct PlaceholderBinding {
+    std::size_t position = 0;
+    PreparedDescriptorBinding binding;
+};
+
 struct DescriptorBindingPlan {
     std::vector<PreparedDescriptorBinding> bindings;
+    std::vector<PlaceholderBinding> placeholders;
     std::vector<PreparedImageMetadata> imageMetadata;
     std::vector<PipelineSpecializationConstant> specialization;
     std::vector<std::uint32_t> runtimeState;

@@ -26,6 +26,10 @@ inline constexpr std::uint32_t ImageComponentBits = 2u;
 inline constexpr std::uint32_t NormalizedImageBase = 65664u;
 inline constexpr std::uint32_t D16TowardZeroBase = 65792u;
 inline constexpr std::uint32_t RectListCullNan = 69632u;
+inline constexpr std::uint32_t NullBufferBase = 69760u;
+inline constexpr std::uint32_t NullImageBase = 69888u;
+inline constexpr std::uint32_t NullImageGuardBase = 70016u;
+inline constexpr std::uint32_t NullSlots = 128u;
 inline constexpr std::uint32_t ImageNormalizedValues = 1u << (4u * ImageComponentBits);
 enum class ImageComponentConstant : std::uint32_t { None, Zero, IntegerOne, FloatOne };
 inline constexpr std::uint32_t VertexBase = 4096u;
@@ -80,6 +84,23 @@ inline constexpr bool IsDispatchSupplied(std::uint32_t id) {
 
 inline constexpr bool IsAtomicLockTable(std::uint32_t id) {
     return id >= AtomicLockTableBase && id < AtomicLockTableBase + AtomicLockTableWords;
+}
+
+inline constexpr bool IsNullBuffer(std::uint32_t id) {
+    return id >= NullBufferBase && id < NullBufferBase + NullSlots;
+}
+
+inline constexpr bool IsNullImage(std::uint32_t id) {
+    return id >= NullImageBase && id < NullImageBase + NullSlots;
+}
+
+inline constexpr bool IsNullImageGuard(std::uint32_t id) {
+    return id >= NullImageGuardBase && id < NullImageGuardBase + NullSlots;
+}
+
+inline bool SharedNullSlots(bool compute) {
+    static const bool enabled = std::getenv("APS5_SHARED_NULL_SLOTS") != nullptr;
+    return compute && enabled;
 }
 
 inline bool RuntimeBufferStride(bool compute) {

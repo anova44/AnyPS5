@@ -1106,6 +1106,8 @@ struct MeshOutputBudget {
 
 [[nodiscard]] RecompileResult Recompile(const RecompileRequest& request);
 [[nodiscard]] std::string SpecializationConstantName(std::uint32_t id);
+[[nodiscard]] bool SpecializationCovers(std::span<const PipelineSpecializationConstant> module, std::span<const PipelineSpecializationConstant> request);
+[[nodiscard]] std::vector<PipelineSpecializationConstant> MergeSpecializations(std::span<const PipelineSpecializationConstant> module, std::span<const PipelineSpecializationConstant> request);
 
 struct ResourceCapture;
 [[nodiscard]] std::shared_ptr<const RecompileResult> Recompile(const RecompileRequest& request, const ResourceCapture& capture, bool* memoHit = nullptr);

@@ -2089,6 +2089,32 @@ void verifySpecializationConstantNames() {
     require(SpecializationConstantName(StorageReadBase + 1u) == "storage-read[1]", "a storage read constant was traced as " + SpecializationConstantName(StorageReadBase + 1u));
     require(SpecializationConstantName(NormalizedImageBase) == "normalized-image[0]", "a normalized image constant was not named");
     require(SpecializationConstantName(D16TowardZeroBase + 2u) == "d16-toward-zero[2]", "a D16 toward-zero constant was traced as " + SpecializationConstantName(D16TowardZeroBase + 2u));
+    require(SpecializationConstantName(NullBufferBase + 4u) == "null-buffer[4]" && SpecializationConstantName(NullImageBase + 2u) == "null-image[2]" && SpecializationConstantName(NullImageGuardBase + 2u) == "null-image-guard[2]", "a null slot constant was traced as " + SpecializationConstantName(NullImageGuardBase + 2u));
+}
+
+void verifyNullSpecializations() {
+    using namespace PipelineSpecialization;
+    using Constants = std::vector<PipelineSpecializationConstant>;
+    const auto word3 = [](std::uint32_t buffer) { return BufferBase + buffer * BufferWords + 1u; };
+    const auto mode = [](std::uint32_t image) { return ImageBase + image * ImageWords; };
+    const Constants absentBuffer{{word3(4), 0u}, {mode(2), 24u}, {NullImageGuardBase + 2u, 0u}, {NullBufferBase + 4u, 1u}};
+    const Constants absentImage{{word3(4), 82436u}, {mode(2), 0u}, {NullImageGuardBase + 2u, 0u}, {NullImageBase + 2u, 1u}};
+    const Constants present{{word3(4), 82436u}, {mode(2), 24u}, {NullImageGuardBase + 2u, 0u}};
+    require(SpecializationCovers(present, absentBuffer), "a module with a buffer's format does not serve the configuration in which that buffer is absent");
+    require(!SpecializationCovers(absentBuffer, present), "a module specialized for an absent buffer serves a present one");
+    require(!SpecializationCovers(present, absentImage), "a module without the null image guard serves an absent image whose mode differs");
+    const auto merged = MergeSpecializations(absentBuffer, absentImage);
+    require(merged == Constants{{word3(4), 82436u}, {mode(2), 24u}, {NullImageGuardBase + 2u, 1u}}, "an absent buffer and an absent image did not merge into the present values with the image guarded");
+    require(SpecializationCovers(merged, absentBuffer) && SpecializationCovers(merged, absentImage) && SpecializationCovers(merged, present), "the merged module does not serve both configurations with an absent slot and the present one");
+    const Constants absentBoth{{word3(4), 0u}, {mode(2), 0u}, {NullImageGuardBase + 2u, 0u}, {NullBufferBase + 4u, 1u}, {NullImageBase + 2u, 1u}};
+    require(SpecializationCovers(merged, absentBoth), "the merged module does not serve the configuration with both slots absent");
+    require(MergeSpecializations(absentBoth, absentBuffer) == Constants{{word3(4), 0u}, {mode(2), 24u}, {NullImageGuardBase + 2u, 1u}, {NullBufferBase + 4u, 1u}}, "a buffer absent in both configurations did not stay absent in their merge");
+    const Constants otherFormat{{word3(4), 53764u}, {mode(2), 0u}, {NullImageGuardBase + 2u, 0u}, {NullImageBase + 2u, 1u}};
+    require(!SpecializationCovers(merged, otherFormat) && MergeSpecializations(merged, otherFormat).empty(), "a module serves or merges another format of a present buffer");
+    const Constants otherMode{{word3(4), 82436u}, {mode(2), 3u}, {NullImageGuardBase + 2u, 0u}};
+    require(!SpecializationCovers(merged, otherMode) && MergeSpecializations(merged, otherMode).empty(), "a module serves or merges another mode of a present image");
+    require(MergeSpecializations(Constants{{word3(4), 82436u}, {mode(2), 24u}}, Constants{{word3(4), 82436u}, {mode(2), 0u}, {NullImageBase + 2u, 1u}}).empty(), "an absent image merged into a module without its guard constant");
+    require(!SpecializationCovers(present, Constants{{word3(4), 82436u}, {mode(2), 24u}, {NullImageGuardBase + 2u, 0u}, {GatherLodBase, 1u}}), "a module serves a configuration with a constant it lacks");
 }
 
 void verifyPartialDwordTail() {
@@ -2289,6 +2315,98 @@ void verifyBindingPlanSelection() {
     static_cast<void>(builder.Prepare(compiled.layout, info, IrShaderStage::Compute, snapshot));
     snapshot.buffers[1].dwords[3] = 0x31014facu;
     rejectsAlignment("base is not aligned to its element");
+}
+
+struct NullSlotPlans {
+    ShaderInfo info;
+    CompiledBindingLayout compiled;
+    ResourceSnapshot absent;
+    ResourceSnapshot present;
+    DescriptorBindingPlan absentPlan;
+    DescriptorBindingPlan presentPlan;
+};
+
+NullSlotPlans nullSlotPlans() {
+    NullSlotPlans plans;
+    ImageResource image{};
+    image.resourceClass = ImageResourceClass::Sampled;
+    image.dimension = RdnaImageDimension::Dim2D;
+    image.numericClass = IrTextureNumericClass::Float;
+    image.read = true;
+    auto uintMode = image;
+    uintMode.numericClass = IrTextureNumericClass::Uint;
+    plans.info.images.push_back(image);
+    plans.info.runtimeImageModes.push_back({image, uintMode});
+    require(DescriptorBindingForImage(image) != DescriptorBindingForImage(uintMode), "the float and uint modes of one image share a heap");
+    plans.compiled.layout.descriptors = {{DescriptorBindingForImage(image), {0u}}, {DescriptorBindingForImage(uintMode), {0u}}};
+    plans.compiled.layout.sampledImageStateCount = 1u;
+    plans.absent.images.resize(1);
+    plans.absent.images[0].dwordCount = 8u;
+    plans.absent.images[0].availableDwordMask = 0xffu;
+    plans.present = plans.absent;
+    plans.present.images[0].dwords = {0x00100000u, (20u << 20u) | (3u << 30u), 3u << 14u, 0xfacu | (9u << 28u), 0u, 0u, 0u, 0u};
+    const DescriptorBindingBuilder builder;
+    plans.absentPlan = builder.Prepare(plans.compiled.layout, plans.info, IrShaderStage::Compute, plans.absent);
+    plans.presentPlan = builder.Prepare(plans.compiled.layout, plans.info, IrShaderStage::Compute, plans.present);
+    require(plans.absentPlan.bindings.size() == 1u && plans.presentPlan.bindings.size() == 1u, "the absent and the present image did not each bind the heap of their own mode");
+    return plans;
+}
+
+bool nullSlotConstant(const PipelineSpecializationConstant& constant) {
+    using namespace PipelineSpecialization;
+    return IsNullBuffer(constant.id) || IsNullImage(constant.id) || IsNullImageGuard(constant.id);
+}
+
+int runSharedNullSlots() {
+    using namespace PipelineSpecialization;
+    const auto plans = nullSlotPlans();
+    const auto& absentPlan = plans.absentPlan;
+    const auto& presentPlan = plans.presentPlan;
+    require(absentPlan.placeholders.size() == 1u && presentPlan.placeholders.size() == 1u, "an image heap without an active element that a guarded module reads was not kept as a placeholder");
+    const auto floatBinding = absentPlan.bindings[0].descriptor.binding;
+    const auto uintBinding = presentPlan.bindings[0].descriptor.binding;
+    require(floatBinding != uintBinding && absentPlan.placeholders[0].binding.descriptor.binding == uintBinding && presentPlan.placeholders[0].binding.descriptor.binding == floatBinding, "the placeholders are not the heaps the other configuration binds");
+    require((absentPlan.sampledImageState.at(0) & RuntimeAbi::SampledImageNullBit) != 0u && (presentPlan.sampledImageState.at(0) & RuntimeAbi::SampledImageNullBit) == 0u, "the sampled image state does not flag exactly the absent image");
+    const auto merged = MergeSpecializations(absentPlan.specialization, presentPlan.specialization);
+    require(std::ranges::find(merged, PipelineSpecializationConstant{NullImageGuardBase, 1u}) != merged.end() && std::ranges::find(merged, PipelineSpecializationConstant{ImageBase, 1u}) != merged.end(), "the plans of an absent and a present image did not merge into the present mode with the image guarded");
+    require(SpecializationCovers(merged, absentPlan.specialization) && SpecializationCovers(merged, presentPlan.specialization), "the merge of the absent and the present image's plans does not serve both");
+    const std::array both{floatBinding, uintBinding};
+    const DescriptorBindingBuilder builder;
+    BindingAllocationResult absentBindings;
+    BindingAllocationResult presentBindings;
+    builder.Populate(absentBindings, plans.compiled, builder.Select(absentPlan, both), 0u, plans.absent, {});
+    builder.Populate(presentBindings, plans.compiled, builder.Select(presentPlan, both), 0u, plans.present, {});
+    const auto layoutOf = [](const std::vector<DescriptorBinding>& bindings) {
+        std::vector<std::array<std::uint32_t, 4>> result;
+        for (const auto& binding : bindings) result.push_back({binding.descriptorSet, binding.binding, static_cast<std::uint32_t>(binding.kind), binding.count});
+        return result;
+    };
+    require(absentBindings.bindings.size() == 2u && layoutOf(absentBindings.bindings) == layoutOf(presentBindings.bindings), "a module that reads both heaps of an image got different descriptor layouts for the absent and the present image");
+    const std::vector<std::uint32_t> nullDescriptor(8u, 0u);
+    require(absentBindings.bindings[1].guestDescriptor == nullDescriptor && presentBindings.bindings[0].guestDescriptor == nullDescriptor, "a placeholder heap element was not bound as a null T#");
+    require(std::ranges::equal(presentBindings.bindings[1].guestDescriptor, plans.present.images[0].dwords), "the present image left the heap of its own mode");
+    BindingAllocationResult alone;
+    builder.Populate(alone, plans.compiled, builder.Select(absentPlan, std::array{floatBinding}), 0u, plans.absent, {});
+    require(alone.bindings.size() == 1u && alone.bindings[0].binding == floatBinding, "a placeholder was bound for a module that does not read its heap");
+    std::cout << "APS5_SHARED_NULL_SLOTS=1 kept the heaps a guarded module reads in both plans\n";
+    return 0;
+}
+
+void verifySharedNullSlotsSwitch(const std::filesystem::path& self) {
+    const auto plans = nullSlotPlans();
+    require(plans.absentPlan.placeholders.empty() && plans.presentPlan.placeholders.empty(), "a plan kept a placeholder heap without APS5_SHARED_NULL_SLOTS");
+    require(std::ranges::none_of(plans.absentPlan.specialization, nullSlotConstant) && std::ranges::none_of(plans.presentPlan.specialization, nullSlotConstant) && (plans.absentPlan.sampledImageState.at(0) & RuntimeAbi::SampledImageNullBit) == 0u, "a plan marked a null slot without APS5_SHARED_NULL_SLOTS");
+    bool rejected = false;
+    try {
+        static_cast<void>(DescriptorBindingBuilder{}.Select(plans.absentPlan, std::array{plans.absentPlan.bindings[0].descriptor.binding, plans.presentPlan.bindings[0].descriptor.binding}));
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    require(rejected, "without APS5_SHARED_NULL_SLOTS a plan bound a heap no element of it uses");
+    setEnvironment("APS5_SHARED_NULL_SLOTS", "1");
+    const auto status = RunSelf(self, "--shared-null-slots");
+    clearEnvironment("APS5_SHARED_NULL_SLOTS");
+    require(status == 0, "the process with APS5_SHARED_NULL_SLOTS=1 failed");
 }
 
 void verifyVertexTypeSpecialization() {
@@ -3915,6 +4033,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--load") return runLoadingProcess();
         if (argc == 2 && std::string_view(argv[1]) == "--load-prebuilt") return runPrebuiltLoadingProcess();
         if (argc == 2 && std::string_view(argv[1]) == "--no-failure-memo") return runWithoutFailureMemo();
+        if (argc == 2 && std::string_view(argv[1]) == "--shared-null-slots") return runSharedNullSlots();
         if (argc == 2 && std::string_view(argv[1]) == "--specialized-switch") return runSwitchedSpecialized();
         if (argc == 2 && std::string_view(argv[1]) == "--specialized-reload") return runSpecializedReload();
         if (argc == 2 && std::string_view(argv[1]) == "--recorded-specialization") return runRecordedSpecialization();
@@ -3924,6 +4043,7 @@ int main(int argc, char** argv) {
         if (argc == 3 && std::string_view(argv[1]) == "--entry-name") return computeEntryName() == argv[2] ? 0 : 1;
         verifyTraceSwitchKeepsKey(argv[0]);
         verifySpecializationConstantNames();
+        verifyNullSpecializations();
         const auto directory = std::filesystem::temp_directory_path() / ("aps5-shader-disk-cache-test-" + std::to_string(std::random_device{}()));
         std::filesystem::remove_all(directory);
         verifyDefaultDirectory(ArgumentPath(argv, 0));
@@ -3960,6 +4080,7 @@ int main(int argc, char** argv) {
         verifyInvocationIsolation();
         verifyBufferAlignmentSpecialization();
         verifyBindingPlanSelection();
+        verifySharedNullSlotsSwitch(ArgumentPath(argv, 0));
         verifyStaticReadBound();
         verifyVertexTypeSpecialization();
         verifyBuiltinSpecialization();

@@ -4068,7 +4068,32 @@ void EmitImage(SpirvValueEmitContext& ctx, const IrValue& inst) {
         state.module.AddFunction(spv::OpBranchConditional, samplerGuard, guardBody, guardSkip);
         EmitLabel(state, guardBody);
     }
-    const auto resultId = returnsValue && (samplerGuard != 0u || quadValid != 0u) ? state.module.AllocateId() : guardedId;
+    const auto& bindingLayout = state.program.Metadata().bindings;
+    const bool nullGuard = !tables && tableSelector == 0u && quadValid == 0u && !state.registrationModules && bindingLayout.sampledImageStateCount != 0u && PipelineSpecialization::SharedNullSlots(state.program.Resources().stage == IrShaderStage::Compute);
+    const auto nullMerge = nullGuard ? state.module.AllocateId() : 0u;
+    std::uint32_t nullValue = 0u;
+    std::uint32_t nullLabel = 0u;
+    if (nullGuard) {
+        const auto boolean = TypeBool(state);
+        const auto packed = EmitShaderDataDwordLoad(state, bindingLayout.SampledImageStateDword() + memory.resource);
+        const auto guarded = state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::NullImageGuardBase + memory.resource, 0u);
+        const auto enabled = Binary(state, spv::OpLogicalAnd, boolean, Binary(state, spv::OpINotEqual, boolean, guarded, ConstantU32(state, 0u)), Binary(state, spv::OpINotEqual, boolean, selector, ConstantU32(state, 0u)));
+        const auto absent = Select(state, boolean, enabled, Binary(state, spv::OpINotEqual, boolean, EmitAndConstant(state, packed, RuntimeAbi::SampledImageNullBit), ConstantU32(state, 0u)), ConstantBool(state, false));
+        const auto nullBody = state.module.AllocateId();
+        const auto modeBody = state.module.AllocateId();
+        state.module.AddFunction(spv::OpSelectionMerge, nullMerge, spv::SelectionControlMaskNone);
+        state.module.AddFunction(spv::OpBranchConditional, absent, nullBody, modeBody);
+        EmitLabel(state, nullBody);
+        state.tableAccess.conversionModes.clear();
+        emitMode(modes.front());
+        state.runtimeImage = nullptr;
+        if (returnsValue) nullValue = ctx.Def(&inst);
+        ctx.definitions.Erase(&inst);
+        nullLabel = state.currentLabel;
+        state.module.AddFunction(spv::OpBranch, nullMerge);
+        EmitLabel(state, modeBody);
+    }
+    const auto resultId = returnsValue && (samplerGuard != 0u || quadValid != 0u || nullGuard) ? state.module.AllocateId() : guardedId;
     const auto merge = state.module.AllocateId();
     const auto invalid = tables || exits ? state.module.AllocateId() : merge;
     const auto undefined = returnsValue && !tables && !exits ? state.module.AllocateId() : 0u;
@@ -4150,6 +4175,11 @@ void EmitImage(SpirvValueEmitContext& ctx, const IrValue& inst) {
         state.module.AddFunction(spv::OpBranch, guardMerge);
         EmitLabel(state, guardMerge);
         if (returnsValue) state.module.AddFunction(spv::OpPhi, TypeId(state, inst.Type()), guardedId, resultId, resultLabel, ZeroResult(ctx, inst), guardSkip);
+    }
+    if (nullGuard) {
+        state.module.AddFunction(spv::OpBranch, nullMerge);
+        EmitLabel(state, nullMerge);
+        if (returnsValue) state.module.AddFunction(spv::OpPhi, TypeId(state, inst.Type()), guardedId, nullValue, nullLabel, resultId, resultLabel);
     }
     if (returnsValue) ctx.definitions.Emplace(&inst, guardedId);
 }

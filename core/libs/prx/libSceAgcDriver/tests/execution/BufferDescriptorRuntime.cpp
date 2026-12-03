@@ -9,6 +9,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <span>
@@ -314,6 +315,67 @@ void DisabledDescriptors(AgcDriver::VulkanDevice& device) {
     }
 }
 
+void AbsentDescriptors(AgcDriver::VulkanDevice& device) {
+    alignas(256) static constexpr std::array<std::uint32_t, 7> presentFirst{0x34020082u, 0xe0002000u, 0x80000300u, 0xbf8c3f70u, 0xe0701000u, 0x80010301u, 0xbf810000u};
+    alignas(256) static constexpr std::array<std::uint32_t, 7> absentFirst{0x34020082u, 0xe0002000u, 0x80000400u, 0xbf8c3f70u, 0xe0701000u, 0x80010401u, 0xbf810000u};
+    alignas(256) static constexpr std::array<std::uint32_t, 10> scalarPresentFirst{0x34020082u, 0xf4200200u, 0xfa000004u, 0xbf8cc07fu, 0x7e040208u, 0xe0700004u, 0x80000200u, 0xe0701000u, 0x80010201u, 0xbf810000u};
+    alignas(256) static constexpr std::array<std::uint32_t, 10> scalarAbsentFirst{0x34020082u, 0xf4200200u, 0xfa000004u, 0xbf8cc07fu, 0x7e060208u, 0xe0700004u, 0x80000300u, 0xe0701000u, 0x80010301u, 0xbf810000u};
+    constexpr std::uint32_t OneX = 0x31014fa9u;
+    const bool shared = std::getenv("APS5_SHARED_NULL_SLOTS") != nullptr;
+    std::array<std::uint32_t, 8> userData{};
+    auto request = Request(userData, device.ComputeTarget(Lanes), {});
+    request.useCache = true;
+    const auto output = BufferDescriptor(Output.data(), sizeof(Output));
+    std::copy(output.begin(), output.end(), userData.begin() + 4);
+    const auto run = [&](std::span<const std::uint32_t> code, const std::array<std::uint32_t, 4>& descriptor) {
+        request.shader.code = code;
+        request.shader.codeAddress = reinterpret_cast<std::uintptr_t>(code.data());
+        std::copy(descriptor.begin(), descriptor.end(), userData.begin());
+        Output.fill(Fill);
+        auto result = ShaderRecompiler::Recompile(request);
+        device.Dispatch(result, 1, 1, 1);
+        device.WaitIdle();
+        return result;
+    };
+    const auto dispatch = [&](std::span<const std::uint32_t> code, bool present) {
+        auto descriptor = BufferDescriptor(Input.data(), Lanes);
+        descriptor[1] |= 4u << 16u;
+        descriptor[3] = OneX;
+        if (!present) descriptor = {0u, 4u << 16u, 0u, OneX};
+        return run(code, descriptor);
+    };
+    const auto servedBy = [](const ShaderRecompiler::RecompileResult& module, const ShaderRecompiler::RecompileResult& result, std::uint64_t created) {
+        return result.moduleSpecialization != nullptr && module.moduleSpecialization != nullptr && *result.moduleSpecialization == *module.moduleSpecialization && result.spirv.ContentHash() == module.spirv.ContentHash() && AgcDriver::VulkanDevice::ComputePipelineCounts().created == created;
+    };
+    const auto all = [](std::uint32_t expected) { return std::all_of(Output.begin(), Output.end(), [expected](std::uint32_t value) { return value == expected; }); };
+    const auto alone = dispatch(absentFirst, false);
+    Require(all(0u), "a formatted load through an absent V# in its own module returned " + Hex(Output[0]));
+    dispatch(absentFirst, true);
+    Require(all(1u), "a formatted load with an X selector of one through a present V# returned " + Hex(Output[0]) + " after the absent V#'s module");
+    const auto again = dispatch(absentFirst, false);
+    Require(all(0u) && again.spirv.ContentHash() == alone.spirv.ContentHash(), "an absent V# after a present one left its own module or returned " + Hex(Output[0]));
+    const auto present = dispatch(presentFirst, true);
+    Require(all(1u), "a formatted load with an X selector of one through a present V# returned " + Hex(Output[0]));
+    const auto built = AgcDriver::VulkanDevice::ComputePipelineCounts().created;
+    const auto absent = dispatch(presentFirst, false);
+    Require(all(0u), "a formatted load through an absent V# after the present V#'s module returned " + Hex(Output[0]) + ", not the 0 the absent V#'s own module returns");
+    Require(servedBy(present, absent, built) == shared, shared ? "an absent V# built a module of its own although the present V#'s module serves it" : "an absent V# was served by the present V#'s module without APS5_SHARED_NULL_SLOTS");
+    std::uint32_t expected = 0u;
+    std::memcpy(&expected, Input.data() + 4u, sizeof(expected));
+    const auto tailed = BufferDescriptor(Input.data(), 9u);
+    const std::array<std::uint32_t, 4> missing{0u, 0u, 0u, 0x31016facu};
+    run(scalarAbsentFirst, missing);
+    Require(all(0u), "a scalar load through an absent V# in its own module returned " + Hex(Output[0]));
+    run(scalarAbsentFirst, tailed);
+    Require(all(expected), "a scalar load through a V# whose size has a tail returned " + Hex(Output[0]) + " after the absent V#'s module, expected " + Hex(expected));
+    const auto tail = run(scalarPresentFirst, tailed);
+    Require(all(expected), "a scalar load through a V# whose size has a tail returned " + Hex(Output[0]) + ", expected " + Hex(expected));
+    const auto scalarBuilt = AgcDriver::VulkanDevice::ComputePipelineCounts().created;
+    const auto scalarAbsent = run(scalarPresentFirst, missing);
+    Require(all(0u), "a scalar load through an absent V# after the module of a V# whose size has a tail returned " + Hex(Output[0]) + ", not the 0 the absent V#'s own module returns");
+    Require(servedBy(tail, scalarAbsent, scalarBuilt) == shared, shared ? "an absent V# of a stored buffer built a module of its own although the module of a V# whose size has a tail serves it" : "an absent V# of a stored buffer was served by another V#'s module without APS5_SHARED_NULL_SLOTS");
+}
+
 }
 
 int main() {
@@ -327,6 +389,7 @@ int main() {
         Run(*device, true, true);
         ScalarReads(*device);
         DisabledDescriptors(*device);
+        AbsentDescriptors(*device);
         std::puts("buffer descriptor runtime tests passed");
         return 0;
     } catch (const std::exception& error) {

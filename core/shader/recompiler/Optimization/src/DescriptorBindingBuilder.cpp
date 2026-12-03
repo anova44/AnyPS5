@@ -1,6 +1,7 @@
 #include "Optimization/DescriptorBindingBuilder.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "SpirvBackend/SpirvEmitterHelpers.hpp"
 #include "SpirvBackend/SpirvBufferFormat.hpp"
 #include <spirv/unified1/spirv.hpp>
@@ -38,6 +39,7 @@ static_assert(PipelineSpecialization::StorageReadBase + ShaderInfo::MaxImages <=
 static_assert(PipelineSpecialization::ImageComponentBase + ShaderInfo::MaxImages <= PipelineSpecialization::NormalizedImageBase);
 static_assert(PipelineSpecialization::NormalizedImageBase + ShaderInfo::MaxImages <= PipelineSpecialization::D16TowardZeroBase);
 static_assert((PipelineSpecialization::ImageNormalizedValues << RuntimeAbi::SampledImageComponentShift) == RuntimeAbi::SampledImageNormalizedBit);
+static_assert(RuntimeAbi::BufferCapacity <= PipelineSpecialization::NullSlots && ShaderInfo::MaxImages <= PipelineSpecialization::NullSlots);
 
 namespace {
 
@@ -545,6 +547,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::Prepare(const IrBindingLayout& l
             if (!runtimeFormat) plan.specialization.push_back({first + 1u, fields.word3});
             if (!runtimeAlignment) plan.specialization.push_back({first + 2u, fields.tail});
             if (!runtimeAlignment) plan.specialization.push_back({first + 3u, misalignment});
+            if (PipelineSpecialization::SharedNullSlots(compute) && !fields.present && (!runtimeStride || !runtimeFormat || !runtimeAlignment) && !GcnGuestShaders()) plan.specialization.push_back({PipelineSpecialization::NullBufferBase + index, 1u});
         }
         if (buffer.formattedReadMask != 0u) {
             for (std::uint32_t component = 0; component < 4u; ++component) {
@@ -554,12 +557,22 @@ DescriptorBindingPlan DescriptorBindingBuilder::Prepare(const IrBindingLayout& l
             }
         }
     }
+    const bool sharedNullSlots = PipelineSpecialization::SharedNullSlots(stage == IrShaderStage::Compute) && !plan.sampledImageState.empty() && !registrationModules;
+    std::vector<bool> guardedImages(info.images.size());
+    std::vector<bool> absentImages(info.images.size());
     for (std::uint32_t index = 0; index < info.images.size() && !registrationModules; ++index) {
         if (info.images[index].table != NoTable) continue;
         const auto& modes = info.runtimeImageModes.at(index);
         if (std::ranges::any_of(modes, [](const ImageResource& mode) { return mode.conversionFormat == FmaskExpansion; })) plan.specialization.push_back({PipelineSpecialization::FmaskFormatBase + index, modes.at(imageModes[index]).conversionFormat == FmaskExpansion ? (snapshot.images.at(index).dwords[1] >> 20u) & 0x1ffu : 0u});
         const auto first = PipelineSpecialization::ImageBase + index * PipelineSpecialization::ImageWords;
         plan.specialization.push_back({first, imageModes[index]});
+        if (sharedNullSlots) {
+            plan.specialization.push_back({PipelineSpecialization::NullImageGuardBase + index, 0u});
+            const bool tableSampled = std::ranges::any_of(info.sampledPairs, [&](const auto& pair) { return pair.image == index && pair.sampler < info.samplers.size() && info.samplers[pair.sampler].table != NoTable; });
+            guardedImages[index] = modes.size() > 1u && !tableSampled;
+            absentImages[index] = guardedImages[index] && ResourceMaterializer::NullImageDescriptor(info.images[index], snapshot.images.at(index));
+            if (absentImages[index]) plan.specialization.push_back({PipelineSpecialization::NullImageBase + index, 1u});
+        }
         if (plan.sampledImageState.empty()) {
             for (std::uint32_t component = 0; component < 4u; ++component) plan.specialization.push_back({first + 1u + component, (snapshot.images.at(index).dwords[3] >> (component * 3u)) & 7u});
         }
@@ -619,7 +632,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::Prepare(const IrBindingLayout& l
                 plan.specialization.push_back({PipelineSpecialization::ImageComponentBase + index, overrides});
                 plan.specialization.push_back({PipelineSpecialization::NormalizedImageBase + index, (flags & PipelineSpecialization::ImageNormalizedValues) != 0u ? 1u : 0u});
             } else {
-                plan.sampledImageState.at(index) = (snapshot.images.at(index).dwords[3] & 0xfffu) | (flags << RuntimeAbi::SampledImageComponentShift);
+                plan.sampledImageState.at(index) = (snapshot.images.at(index).dwords[3] & 0xfffu) | (flags << RuntimeAbi::SampledImageComponentShift) | (absentImages.at(index) ? RuntimeAbi::SampledImageNullBit : 0u);
             }
         }
         if (info.images[index].mipMode != ImageMipMode::DynamicStorage) continue;
@@ -662,6 +675,12 @@ DescriptorBindingPlan DescriptorBindingBuilder::Prepare(const IrBindingLayout& l
             }
         }
         if ((imageHeap || samplerHeap) && !registrationModules) plan.specialization.push_back({PipelineSpecialization::HeapCountBase + static_cast<std::uint32_t>(logical.kind), std::max(1u, static_cast<std::uint32_t>(compact.resources.size()))});
+        const bool placeholder = imageHeap && sharedNullSlots && compact.resources.empty() && std::ranges::any_of(logical.resources, [&](std::uint32_t resource) { return absentImages.at(resource) || (guardedImages.at(resource) && DescriptorBindingForImage(info.runtimeImageModes.at(resource).front()) == logical.kind); });
+        if (placeholder) {
+            compact.resources.push_back(logical.resources.front());
+            originals.push_back(0u);
+            inactive.push_back(true);
+        }
         if ((imageHeap || samplerHeap) && compact.resources.empty()) continue;
         PreparedDescriptorBinding entry{};
         auto& physical = entry.descriptor;
@@ -719,7 +738,11 @@ DescriptorBindingPlan DescriptorBindingBuilder::Prepare(const IrBindingLayout& l
         }
         plan.storageData |= physical.role == DescriptorRole::ShaderData;
         entry.resources = std::move(compact.resources);
-        if (registrationModules && (imageHeap || samplerHeap)) entry.inactive = std::move(inactive);
+        if ((registrationModules || placeholder) && (imageHeap || samplerHeap)) entry.inactive = std::move(inactive);
+        if (placeholder) {
+            plan.placeholders.push_back({plan.bindings.size(), std::move(entry)});
+            continue;
+        }
         plan.bindings.push_back(std::move(entry));
     }
     for (std::uint32_t resource = 0; resource < info.images.size() && registrationModules && layout.runtimeImageCount != 0u; ++resource) {
@@ -765,10 +788,15 @@ DescriptorBindingPlan DescriptorBindingBuilder::Select(const DescriptorBindingPl
     DescriptorBindingPlan selected;
     std::set<std::uint32_t> remaining(bindings.begin(), bindings.end());
     selected.bindings.reserve(remaining.size());
-    for (const auto& binding : plan.bindings) {
-        if (remaining.erase(binding.descriptor.binding) == 0u) continue;
+    const auto take = [&](const PreparedDescriptorBinding& binding) {
+        if (remaining.erase(binding.descriptor.binding) == 0u) return;
         selected.storageData |= binding.descriptor.role == DescriptorRole::ShaderData;
         selected.bindings.push_back(binding);
+    };
+    auto placeholder = plan.placeholders.begin();
+    for (std::size_t position = 0; position <= plan.bindings.size(); ++position) {
+        for (; placeholder != plan.placeholders.end() && placeholder->position == position; ++placeholder) take(placeholder->binding);
+        if (position < plan.bindings.size()) take(plan.bindings[position]);
     }
     if (!remaining.empty()) fail("specialized module bindings disagree with the prepared plan");
     const bool hasSamplers = std::any_of(selected.bindings.begin(), selected.bindings.end(), [](const auto& binding) { return binding.descriptor.role == DescriptorRole::GuestSamplers; });

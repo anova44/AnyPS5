@@ -55,6 +55,7 @@ inline constexpr std::uint32_t CompareStateMask = 0x1fffu;
 
 inline constexpr std::uint32_t SampledImageComponentShift = 12u;
 inline constexpr std::uint32_t SampledImageNormalizedBit = 1u << 20u;
+inline constexpr std::uint32_t SampledImageNullBit = 1u << 21u;
 
 struct ResourceMetadata {
     std::uint32_t binding;

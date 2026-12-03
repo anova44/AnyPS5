@@ -1122,6 +1122,7 @@ struct SpecializedModule {
 struct SpecializedSpirv {
     std::shared_ptr<const SpecializedModule> module;
     SharedSpirv spirv;
+    bool shared = false;
 };
 
 constexpr std::size_t GiantSpirvWords = 500000;
@@ -1574,6 +1575,8 @@ struct SpecializedModuleEntry {
     std::atomic<bool> done{false};
     std::exception_ptr failure;
     std::shared_ptr<const SpecializedModule> module;
+    std::vector<std::uint32_t> classes;
+    std::vector<PipelineSpecializationConstant> constants;
 };
 
 struct PreparedModuleEntry {
@@ -1582,6 +1585,7 @@ struct PreparedModuleEntry {
     std::exception_ptr failure;
     std::shared_ptr<const SpecializedModule> module;
     DescriptorBindingPlan bindings;
+    bool own = false;
 };
 
 struct PreparedBindingPlan {
@@ -1717,7 +1721,8 @@ std::string SpecializationConstantName(std::uint32_t id) {
         {FoldOffsetBase, "fold-offset", false}, {UnnormalizedBaseLevelBase, "unnormalized-base-level", false}, {MirrorUnnormalizedBase, "mirror-unnormalized", false}, {MinLodBase, "min-lod", false},
         {SamplerLodBiasBase, "sampler-lod-bias", false}, {GatherLodBase, "gather-lod", false}, {GatherLodBiasBase, "gather-lod-bias", false}, {GatherImageMinLodBase, "gather-image-min-lod", false},
         {FmaskFormatBase, "fmask-format", false}, {VolumeGatherBase, "volume-gather", false}, {GatherImageShapeBase, "gather-image-shape", false}, {StorageReadBase, "storage-read", false},
-        {ImageComponentBase, "image-component", false}, {NormalizedImageBase, "normalized-image", false}, {D16TowardZeroBase, "d16-toward-zero", false}};
+        {ImageComponentBase, "image-component", false}, {NormalizedImageBase, "normalized-image", false}, {D16TowardZeroBase, "d16-toward-zero", false},
+        {NullBufferBase, "null-buffer", false}, {NullImageBase, "null-image", false}, {NullImageGuardBase, "null-image-guard", false}};
     static constexpr const char* bufferWords[] = {"word1", "word3", "tail", "misalignment"};
     static constexpr const char* imageWords[] = {"mode", "x", "y", "z", "w"};
     auto range = std::ranges::begin(ranges);
@@ -1727,6 +1732,114 @@ std::string SpecializationConstantName(std::uint32_t id) {
     if (range->first == ImageBase) return std::string(range->name) + "[" + std::to_string(offset / ImageWords) + "]." + imageWords[offset % ImageWords];
     if (range->single && offset == 0u) return range->name;
     return std::string(range->name) + "[" + std::to_string(offset) + "]";
+}
+
+namespace {
+
+struct NullConfiguration {
+    std::set<std::uint32_t> buffers;
+    std::set<std::uint32_t> images;
+    std::map<std::uint32_t, std::uint32_t> values;
+};
+
+NullConfiguration nullConfiguration(std::span<const PipelineSpecializationConstant> constants) {
+    using namespace PipelineSpecialization;
+    NullConfiguration result;
+    for (const auto& constant : constants) {
+        if (IsNullBuffer(constant.id)) result.buffers.insert(constant.id - NullBufferBase);
+        else if (IsNullImage(constant.id)) result.images.insert(constant.id - NullImageBase);
+        else result.values.emplace(constant.id, constant.value);
+    }
+    return result;
+}
+
+std::optional<std::uint32_t> bufferWordOf(std::uint32_t id) {
+    using namespace PipelineSpecialization;
+    if (id - BufferBase >= NullSlots * BufferWords) return std::nullopt;
+    return (id - BufferBase) / BufferWords;
+}
+
+std::optional<std::uint32_t> imageModeOf(std::uint32_t id) {
+    using namespace PipelineSpecialization;
+    if (id - ImageBase >= NullSlots * ImageWords || (id - ImageBase) % ImageWords != 0u) return std::nullopt;
+    return (id - ImageBase) / ImageWords;
+}
+
+bool nullSlotsMarked(std::span<const PipelineSpecializationConstant> constants) {
+    using namespace PipelineSpecialization;
+    return std::ranges::any_of(constants, [](const PipelineSpecializationConstant& constant) { return IsNullBuffer(constant.id) || IsNullImage(constant.id) || (IsNullImageGuard(constant.id) && constant.value != 0u); });
+}
+
+}
+
+bool SpecializationCovers(std::span<const PipelineSpecializationConstant> module, std::span<const PipelineSpecializationConstant> request) {
+    using namespace PipelineSpecialization;
+    const auto held = nullConfiguration(module);
+    const auto wanted = nullConfiguration(request);
+    if (held.values.size() != wanted.values.size()) return false;
+    for (const auto& [id, value] : wanted.values) {
+        const auto found = held.values.find(id);
+        if (found == held.values.end()) return false;
+        if (found->second == value) continue;
+        if (const auto buffer = bufferWordOf(id); buffer.has_value() && wanted.buffers.contains(*buffer)) continue;
+        if (const auto image = imageModeOf(id); image.has_value() && wanted.images.contains(*image)) {
+            const auto guard = held.values.find(NullImageGuardBase + *image);
+            if (guard != held.values.end() && guard->second != 0u) continue;
+        }
+        if (IsNullImageGuard(id) && found->second != 0u) continue;
+        return false;
+    }
+    return true;
+}
+
+std::vector<PipelineSpecializationConstant> MergeSpecializations(std::span<const PipelineSpecializationConstant> module, std::span<const PipelineSpecializationConstant> request) {
+    using namespace PipelineSpecialization;
+    const auto held = nullConfiguration(module);
+    const auto wanted = nullConfiguration(request);
+    if (held.values.size() != wanted.values.size()) return {};
+    std::map<std::uint32_t, std::uint32_t> merged;
+    std::set<std::uint32_t> guarded;
+    for (const auto& [id, value] : wanted.values) {
+        const auto found = held.values.find(id);
+        if (found == held.values.end()) return {};
+        auto chosen = value;
+        if (found->second != value) {
+            const auto buffer = bufferWordOf(id);
+            const auto image = imageModeOf(id);
+            if (buffer.has_value() && wanted.buffers.contains(*buffer) && !held.buffers.contains(*buffer)) {
+                chosen = found->second;
+            } else if (buffer.has_value() && held.buffers.contains(*buffer) && !wanted.buffers.contains(*buffer)) {
+                chosen = value;
+            } else if (image.has_value() && wanted.images.contains(*image) && !held.images.contains(*image)) {
+                chosen = found->second;
+                guarded.insert(*image);
+            } else if (image.has_value() && held.images.contains(*image) && !wanted.images.contains(*image)) {
+                guarded.insert(*image);
+            } else if (IsNullImageGuard(id)) {
+                chosen = std::max(found->second, value);
+            } else {
+                return {};
+            }
+        }
+        merged.emplace(id, chosen);
+    }
+    for (const auto image : guarded) {
+        const auto guard = merged.find(NullImageGuardBase + image);
+        if (guard == merged.end()) return {};
+        guard->second = 1u;
+    }
+    std::vector<PipelineSpecializationConstant> result;
+    result.reserve(request.size());
+    for (const auto& constant : request) {
+        if (IsNullBuffer(constant.id)) {
+            if (held.buffers.contains(constant.id - NullBufferBase)) result.push_back(constant);
+        } else if (IsNullImage(constant.id)) {
+            if (held.images.contains(constant.id - NullImageBase)) result.push_back(constant);
+        } else {
+            result.push_back({constant.id, merged.at(constant.id)});
+        }
+    }
+    return result;
 }
 
 namespace {
@@ -1760,8 +1873,9 @@ void traceSpecializationVariant(std::span<const std::uint64_t> key, std::span<co
     std::fprintf(stderr, "[specialization-variant] variant %016llx: a new module (%s SPIR-V as its nearest variant) differs in %zu of %zu values:%s\n", static_cast<unsigned long long>(key[0]), sameSpirv, count, values.size(), changes.c_str());
 }
 
-SpecializedSpirv specializeModule(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target, PlanCounters* counters) {
+SpecializedSpirv specializeModule(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target, PlanCounters* counters, bool share = true) {
     static const bool trace = std::getenv("APS5_TRACE_SPECIALIZATION_VARIANTS") != nullptr;
+    static const bool sharing = PipelineSpecialization::SharedNullSlots(true);
     struct ModuleKeyStorage {};
     auto& key = HostThreadLocal<std::vector<std::uint64_t>, ModuleKeyStorage>();
     key.clear();
@@ -1769,18 +1883,56 @@ SpecializedSpirv specializeModule(const CompiledShaderArtifact& artifact, std::s
     for (const auto& constant : constants) key.push_back((static_cast<std::uint64_t>(constant.id) << 32u) | constant.value);
     static PrimedSharedMutex mutex;
     static std::map<std::vector<std::uint64_t>, std::shared_ptr<SpecializedModuleEntry>> modules;
+    static std::set<std::uint64_t> nullVariants;
+    const auto own = [&](const SpecializedModuleEntry& candidate) { return std::ranges::equal(candidate.constants, constants); };
     std::shared_ptr<SpecializedModuleEntry> entry;
     std::vector<std::uint64_t> neighbourKey;
     std::shared_ptr<SpecializedModuleEntry> neighbour;
+    bool scan = false;
     {
         std::shared_lock lock(mutex);
+        if (const auto found = modules.find(key); found != modules.end() && (share || own(*found->second))) entry = found->second;
+        scan = sharing && share && entry == nullptr && (nullSlotsMarked(constants) || nullVariants.contains(key.front()));
+    }
+    if (entry == nullptr && !share) key.push_back(std::numeric_limits<std::uint64_t>::max());
+    if (scan) {
+        std::unique_lock lock(mutex);
         if (const auto found = modules.find(key); found != modules.end()) entry = found->second;
+        const auto sameClasses = [&](const SpecializedModuleEntry& other) { return std::ranges::equal(other.classes, classes); };
+        const auto first = modules.lower_bound(std::vector<std::uint64_t>{key.front()});
+        bool shared = false;
+        for (auto other = first; entry == nullptr && other != modules.end() && other->first.front() == key.front(); ++other) {
+            if (!sameClasses(*other->second) || !SpecializationCovers(other->second->constants, constants)) continue;
+            entry = other->second;
+            shared = true;
+        }
+        std::vector<PipelineSpecializationConstant> merged;
+        for (auto other = first; entry == nullptr && merged.empty() && other != modules.end() && other->first.front() == key.front(); ++other) {
+            if (sameClasses(*other->second)) merged = MergeSpecializations(other->second->constants, constants);
+        }
+        if (entry == nullptr && !merged.empty() && !std::ranges::equal(merged, constants)) {
+            std::vector<std::uint64_t> mergedKey{key.front()};
+            for (const auto& constant : merged) mergedKey.push_back((static_cast<std::uint64_t>(constant.id) << 32u) | constant.value);
+            auto& held = modules[mergedKey];
+            if (held == nullptr) {
+                held = std::make_shared<SpecializedModuleEntry>();
+                held->classes.assign(classes.begin(), classes.end());
+                held->constants = std::move(merged);
+                nullVariants.insert(key.front());
+            }
+            entry = held;
+            shared = true;
+        }
+        if (shared) modules.try_emplace(key, entry);
     }
     if (entry == nullptr) {
         auto fresh = std::make_shared<SpecializedModuleEntry>();
+        fresh->classes.assign(classes.begin(), classes.end());
+        fresh->constants.assign(constants.begin(), constants.end());
         std::unique_lock lock(mutex);
         const auto [found, created] = modules.try_emplace(key, std::move(fresh));
-        if (created && trace) {
+        if (created && sharing && nullSlotsMarked(constants)) nullVariants.insert(key.front());
+        if (created && trace && share) {
             auto fewest = std::numeric_limits<std::size_t>::max();
             for (auto other = modules.lower_bound(std::vector<std::uint64_t>{key.front()}); other != modules.end() && other->first.front() == key.front(); ++other) {
                 if (other == found) continue;
@@ -1796,7 +1948,7 @@ SpecializedSpirv specializeModule(const CompiledShaderArtifact& artifact, std::s
     SharedSpirv built;
     runOnce(*entry, [&] {
         try {
-            auto specialized = buildSpecializedModule(artifact, classes, constants, target);
+            auto specialized = buildSpecializedModule(artifact, entry->classes, entry->constants, target);
             entry->module = std::move(specialized.module);
             built = std::move(specialized.spirv);
         } catch (...) {
@@ -1804,9 +1956,11 @@ SpecializedSpirv specializeModule(const CompiledShaderArtifact& artifact, std::s
         }
     }, counters, &PlanCounters::modules, &PlanCounters::moduleNanoseconds);
     if (neighbour != nullptr) traceSpecializationVariant(key, neighbourKey, entry->module.get(), neighbour->done.load(std::memory_order_acquire) ? neighbour->module.get() : nullptr);
+    const bool shared = !own(*entry);
+    if (entry->failure && shared) return specializeModule(artifact, classes, constants, target, counters, false);
     if (entry->failure) std::rethrow_exception(entry->failure);
-    if (built.empty()) built = specializedWords(*entry->module, artifact, classes, constants, target, counters);
-    return {entry->module, std::move(built)};
+    if (built.empty()) built = specializedWords(*entry->module, artifact, entry->classes, entry->constants, target, counters);
+    return {entry->module, std::move(built), shared};
 }
 
 const ResourceSnapshot& mergeTargetImage(const CompiledVariant& variant, const RecompileRequest& request, const ResourceSnapshot& snapshot, bool registrationDefaults, ResourceSnapshot& merged) {
@@ -2040,7 +2194,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
             const auto found = plan->modules.find(moduleKey);
             entry = found != plan->modules.end() ? found->second : plan->modules.emplace(moduleKey, std::make_shared<PreparedModuleEntry>()).first->second;
         }
-        const auto specialize = [&] {
+        const auto specialize = [&](bool share) {
             auto constants = plan->bindings.specialization;
             constants.push_back({PipelineSpecialization::MeshLayerBase, 0u});
             constants.push_back({PipelineSpecialization::MeshLayerCount, 0xffffffffu});
@@ -2067,16 +2221,26 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
                     constants.push_back({first + 5u, kind});
                 }
             }
-            return artifact.registrationModule && plan->bindings.specialization.empty() ? registrationModule(artifact.variantId, moduleKey, [&] { return specializeModule(variant.artifact, vertexClasses, constants, request.target, planCounter); }, planCounter) : specializeModule(variant.artifact, vertexClasses, constants, request.target, planCounter);
+            return artifact.registrationModule && plan->bindings.specialization.empty() ? registrationModule(artifact.variantId, moduleKey, [&] { return specializeModule(variant.artifact, vertexClasses, constants, request.target, planCounter, share); }, planCounter) : specializeModule(variant.artifact, vertexClasses, constants, request.target, planCounter, share);
         };
         SharedSpirv built;
         const auto prepare = [&] {
-            auto specialized = specialize();
-            const auto& module = specialized.module;
-            if (variant.bindings.layout.UsesPushData() && !module->pushData) throw std::runtime_error("specialization removed the prepared push constant interface");
-            auto selected = DescriptorBindingBuilder{}.Select(plan->bindings, module->bindings);
+            auto specialized = specialize(true);
+            const auto select = [&] {
+                if (variant.bindings.layout.UsesPushData() && !specialized.module->pushData) throw std::runtime_error("specialization removed the prepared push constant interface");
+                return DescriptorBindingBuilder{}.Select(plan->bindings, specialized.module->bindings);
+            };
+            DescriptorBindingPlan selected;
+            try {
+                selected = select();
+            } catch (const std::exception&) {
+                if (!specialized.shared) throw;
+                specialized = specialize(false);
+                selected = select();
+            }
             entry->bindings = std::move(selected);
-            entry->module = module;
+            entry->module = specialized.module;
+            entry->own = !specialized.shared;
             built = std::move(specialized.spirv);
         };
         runOnce(*entry, [&] {
@@ -2089,7 +2253,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
         if (entry->failure) std::rethrow_exception(entry->failure);
         const auto& module = entry->module;
         if (built.empty()) built = lockedWords(*module, planCounter);
-        if (built.empty()) built = specialize().spirv;
+        if (built.empty()) built = specialize(!entry->own).spirv;
         result.specializationId = module->specializationId;
         result.spirv = std::move(built);
         result.specialization = module->specialization;
