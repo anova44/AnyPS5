@@ -27,4 +27,13 @@ if(BUILD_TESTING)
             image_table runtime_images fault_check_dedup wave32_exec_lane_bits)
     agc_add_emitter_switch_tests(lane_id_reloaded "APS5_SPIRV_LANE_ID_ONCE=0"
             wave32_exec_lane_bits exec_host_lanes wave_uniform read_lane write_lane dpp8 global_load_addtid buffer_load_store wave32_subgroup)
+    if(TARGET agc_driver_bindless_images_tests)
+        add_test(NAME agc_driver_bindless_images_heap_probe_tested COMMAND agc_driver_bindless_images_tests --heap)
+        set_tests_properties(agc_driver_bindless_images_heap_probe_tested PROPERTIES
+                ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_NO_PIPELINE_JOURNAL=1;APS5_BINDLESS_IMAGES=1;APS5_SPIRV_UNIFORM_BINDLESS_PROBES=0"
+                SKIP_RETURN_CODE 77 TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+        if(WIN32)
+            set_tests_properties(agc_driver_bindless_images_heap_probe_tested PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+    endif()
 endif()

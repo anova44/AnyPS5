@@ -3311,6 +3311,18 @@ BindlessArguments EmitBindlessArguments(SpirvValueEmitContext& ctx, const IrValu
     return {probe, counts, samplerClass, addressed};
 }
 
+bool UniformBindlessInputs(SpirvValueEmitContext& ctx, const IrValue& inst, const MemoryInfo& memory) {
+    auto& state = ctx.state;
+    if (!state.uniformBindlessProbes || state.splitSubgroup || state.spannedAnySubgroup || state.hostSubgroupSize * state.laneCount > state.program.WaveSize()) return false;
+    const auto inputs = BindlessInputsOf(ctx, inst, memory);
+    if (inputs.indirect) return false;
+    if (!state.waveUniformValues.has_value()) state.waveUniformValues = state.laneCount == 2u ? state.sharedLaneValues : WaveUniformValues(state.program);
+    return std::ranges::all_of(inputs.values, [&](const IrValue* value) {
+        const auto* resolved = value != nullptr ? value->Resolve() : nullptr;
+        return resolved != nullptr && (resolved->HasImmediate() || state.waveUniformValues->contains(resolved));
+    });
+}
+
 SpirvBindlessProbe EmitBindlessProbe(SpirvValueEmitContext& ctx, const IrValue& inst, const MemoryInfo& memory) {
     auto& state = ctx.state;
     const auto u32 = TypeU32(state);
@@ -3327,6 +3339,16 @@ SpirvBindlessProbe EmitBindlessProbe(SpirvValueEmitContext& ctx, const IrValue& 
     if (!state.bindlessWaveUniform) {
         probe.uniform = ConstantBool(state, false);
         probe.result = call();
+        return probe;
+    }
+    if (UniformBindlessInputs(ctx, inst, memory)) {
+        const auto missed = BindlessVector(state, ConstantU32(state, BindlessMiss << BindlessStatusShift), ConstantU32(state, InvalidTableSelector), ConstantU32(state, 0u), ConstantU32(state, 0u));
+        const auto looked = EmitValueOrDefaultIfCondition(state, BindlessElect(state), uvec4, missed, call);
+        state.module.EmitCapability(spv::CapabilityGroupNonUniformBallot);
+        const auto broadcast = state.module.AllocateId();
+        state.module.AddFunction(spv::OpGroupNonUniformBroadcastFirst, uvec4, broadcast, ConstantU32(state, spv::ScopeSubgroup), looked);
+        probe.uniform = ConstantBool(state, true);
+        probe.result = broadcast;
         return probe;
     }
     const auto words = [&](std::uint32_t address) { return Unary(state, spv::OpBitcast, TypeU32Vector(state, 2u), address); };
@@ -3383,8 +3405,9 @@ BindlessAccess EmitBindlessAccess(SpirvValueEmitContext& ctx, const IrValue& ins
     const auto status = Binary(state, spv::OpShiftRightLogical, u32, BindlessExtract(state, probe.result, 0u), ConstantU32(state, BindlessStatusShift));
     auto redo = Binary(state, spv::OpLogicalAnd, boolean, exec, Binary(state, spv::OpUGreaterThanEqual, boolean, status, ConstantU32(state, BindlessMiss)));
     if (probe.unreadable != 0u) redo = Binary(state, spv::OpLogicalAnd, boolean, redo, Unary(state, spv::OpLogicalNot, boolean, probe.unreadable));
+    const bool uniformProbe = state.uniformBindlessProbes && state.bindlessWaveUniform && probe.uniform == ConstantBool(state, true);
     auto result = EmitValueOrDefaultIfCondition(state, redo, uvec4, probe.result, [&] {
-        const auto record = state.bindlessWaveUniform ? Binary(state, spv::OpLogicalOr, boolean, Unary(state, spv::OpLogicalNot, boolean, probe.uniform), BindlessElect(state)) : ConstantBool(state, true);
+        const auto record = uniformProbe ? BindlessElect(state) : state.bindlessWaveUniform ? Binary(state, spv::OpLogicalOr, boolean, Unary(state, spv::OpLogicalNot, boolean, probe.uniform), BindlessElect(state)) : ConstantBool(state, true);
         const auto looked = state.module.AllocateId();
         state.module.AddFunction(spv::OpFunctionCall, uvec4, looked, state.bindlessLookupFunctions[addressed], probe.image, probe.sampler, probe.samplerWords, probe.extra, pc, record);
         return looked;
@@ -3392,7 +3415,7 @@ BindlessAccess EmitBindlessAccess(SpirvValueEmitContext& ctx, const IrValue& ins
     if (probe.unreadable != 0u) {
         result = EmitValueOrDefaultIfCondition(state, Binary(state, spv::OpLogicalAnd, boolean, exec, probe.unreadable), uvec4, result, [&] {
             const auto read = EmitBindlessArguments(ctx, inst, memory, true).probe;
-            const auto record = state.bindlessWaveUniform ? Binary(state, spv::OpLogicalOr, boolean, Unary(state, spv::OpLogicalNot, boolean, probe.uniform), BindlessElect(state)) : ConstantBool(state, true);
+            const auto record = uniformProbe ? BindlessElect(state) : state.bindlessWaveUniform ? Binary(state, spv::OpLogicalOr, boolean, Unary(state, spv::OpLogicalNot, boolean, probe.uniform), BindlessElect(state)) : ConstantBool(state, true);
             const auto looked = state.module.AllocateId();
             state.module.AddFunction(spv::OpFunctionCall, uvec4, looked, state.bindlessLookupFunctions[addressed], read.image, read.sampler, read.samplerWords, read.extra, pc, record);
             return looked;

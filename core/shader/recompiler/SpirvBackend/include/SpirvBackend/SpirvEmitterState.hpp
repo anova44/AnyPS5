@@ -327,6 +327,8 @@ struct SpirvEmitterState {
     std::array<std::uint32_t, 2> bindlessProbeFunctions {};
     std::array<std::uint32_t, 2> bindlessLookupFunctions {};
     bool bindlessWaveUniform = false;
+    bool uniformBindlessProbes = false;
+    std::optional<std::unordered_set<const IrValue*>> waveUniformValues;
     bool bindlessQuadUniform = false;
     bool bindlessHoistPlanned = false;
     std::unordered_map<const IrBlock*, const IrBlock*> bindlessDominators;
