@@ -160,6 +160,29 @@ void lowerThisThread() {
 #endif
 }
 
+void restoreThisThread() {
+#ifdef _WIN32
+    if (!SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL)) std::fprintf(stderr, "[prewarm] worker priority not restored (error %lu)\n", GetLastError());
+#elif defined(__APPLE__)
+    if (const int error = pthread_set_qos_class_self_np(QOS_CLASS_DEFAULT, 0); error != 0) std::fprintf(stderr, "[prewarm] worker priority not restored (error %d)\n", error);
+#endif
+}
+
+class LoweredWhileBuilding {
+public:
+    explicit LoweredWhileBuilding(bool lower) : lowered(lower) {
+        if (lowered) lowerThisThread();
+    }
+    ~LoweredWhileBuilding() {
+        if (lowered) restoreThisThread();
+    }
+    LoweredWhileBuilding(const LoweredWhileBuilding&) = delete;
+    LoweredWhileBuilding& operator=(const LoweredWhileBuilding&) = delete;
+
+private:
+    bool lowered;
+};
+
 std::function<void()> boostForThisThread() {
 #ifdef _WIN32
     const HANDLE opened = OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, FALSE, GetCurrentThreadId());
@@ -496,7 +519,6 @@ public:
 
 private:
     void work() {
-        if (mode == Mode::Game) lowerThisThread();
         const auto boost = mode == Mode::Game ? boostForThisThread() : std::function<void()>{};
         for (;;) {
             Job job;
@@ -529,7 +551,6 @@ private:
                 }
             }
             execute(job, boost);
-            if (mode == Mode::Game) lowerThisThread();
             {
                 std::lock_guard lock(service.mutex);
                 service.reserved -= estimate;
@@ -560,7 +581,10 @@ private:
             }
             const auto& shader = *materialized.result;
             const auto started = std::chrono::steady_clock::now();
-            const auto outcome = device.PrewarmComputePipeline(shader, job.program->codeAddress, boost);
+            const auto outcome = [&] {
+                const LoweredWhileBuilding lowered(mode == Mode::Game);
+                return device.PrewarmComputePipeline(shader, job.program->codeAddress, boost);
+            }();
             if (outcome == VulkanDevice::PrewarmOutcome::Built) {
                 counters.built.fetch_add(1, std::memory_order_relaxed);
                 if (shader.spirv.size() > GiantWords) std::fprintf(stderr, "[prewarm] built %zu SPIR-V words in %.0f ms (program 0x%llx, sequence %llu)\n", shader.spirv.size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count(), static_cast<unsigned long long>(job.program->codeAddress), static_cast<unsigned long long>(record.sequence));

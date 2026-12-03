@@ -20,6 +20,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <tlhelp32.h>
 #else
 #include <sys/mman.h>
 #endif
@@ -37,6 +38,7 @@
 #include <memory>
 #include <optional>
 #include <random>
+#include <set>
 #include <span>
 #include <string>
 #include <thread>
@@ -278,6 +280,31 @@ void AwaitPrewarmingTest() {
     std::puts("compute prewarm await: the ahead wait waits for a prewarm in flight within its deadline, and the dispatch then takes the prewarmed pipeline");
 }
 
+std::set<std::uint32_t> ProcessThreads(bool belowNormalOnly) {
+    std::set<std::uint32_t> threads;
+#ifdef _WIN32
+    const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    Require(snapshot != INVALID_HANDLE_VALUE, "the process's threads cannot be listed");
+    THREADENTRY32 entry{};
+    entry.dwSize = sizeof(entry);
+    for (BOOL more = Thread32First(snapshot, &entry); more; more = Thread32Next(snapshot, &entry)) {
+        if (entry.th32OwnerProcessID != GetCurrentProcessId()) continue;
+        if (belowNormalOnly) {
+            const HANDLE thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ThreadID);
+            if (thread == nullptr) continue;
+            const int priority = GetThreadPriority(thread);
+            CloseHandle(thread);
+            if (priority == THREAD_PRIORITY_ERROR_RETURN || priority >= THREAD_PRIORITY_NORMAL) continue;
+        }
+        threads.insert(entry.th32ThreadID);
+    }
+    CloseHandle(snapshot);
+#else
+    static_cast<void>(belowNormalOnly);
+#endif
+    return threads;
+}
+
 void PredictTest(bool current) {
     Block compute(BlockBytes);
     const auto device = OpenVulkanTestDevice();
@@ -289,11 +316,14 @@ void PredictTest(bool current) {
     const auto earlier = current ? version : version ^ 0x5a5a5a5a5a5a5a5aull;
     const std::vector<Manifest::Record> records{Manifest::Encode(Manifest::VersionRecord{earlier, Manifest::OriginRecorded, 0}), Manifest::Encode(PipelineRecordOf(program, atUse, earlier))};
     Require(Manifest::Append(Manifest::DefaultPath(), records), "the manifest could not be written");
+    const auto threadsBefore = ProcessThreads(false);
     device->WaitForPipelineJournalReplay();
     const auto handle = ShaderRecompiler::PrepareShader(program.request);
     AgcDriver::ComputePrewarm::Offer(program.request, handle);
     AgcDriver::ComputePrewarm::WaitIdle();
     const auto prewarmed = AgcDriver::ComputePrewarm::Totals();
+    std::size_t lowered = 0;
+    for (const auto thread : ProcessThreads(true)) lowered += threadsBefore.contains(thread) ? 0u : 1u;
     if (current) {
         Require(prewarmed.predicted == 0u && prewarmed.built == 0u && device->ComputePipelinesCreated() == 0u, "a pipeline the current version already recorded was predicted");
         Dispatch(*device, program, atUse, compute, "the dispatch without a prediction");
@@ -302,9 +332,10 @@ void PredictTest(bool current) {
         return;
     }
     Require(prewarmed.predicted == 1u && prewarmed.built == 1u && device->ComputePipelinesCreated() == 1u, "an earlier version's record was not prewarmed when its program was offered: " + std::to_string(prewarmed.predicted) + " predicted, " + std::to_string(prewarmed.built) + " built, " + std::to_string(prewarmed.failed) + " failed, " + std::to_string(prewarmed.refusedIds + prewarmed.refusedShape + prewarmed.refusedPush + prewarmed.refusedClasses) + " refused");
+    Require(lowered == 0u, std::to_string(lowered) + " prewarm threads stayed below normal priority after their build, so the next specialization they run would hold a dispatch of the same module behind a starved thread");
     Dispatch(*device, program, atUse, compute, "the dispatch through the predicted pipeline");
     Require(device->ComputePipelinesCreated() == 1u && AgcDriver::ComputePrewarm::Totals().used == 1u, "the dispatch did not use the predicted pipeline");
-    std::puts("compute prewarm prediction: an earlier version's record is built in the background and used by the dispatch");
+    std::puts("compute prewarm prediction: an earlier version's record is built in the background, below normal priority only while the driver compiles it, and used by the dispatch");
 }
 
 void ImportTest(const std::filesystem::path& directory) {
