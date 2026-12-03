@@ -270,6 +270,7 @@ bool Run(AgcDriver::VulkanDevice& device, const Pass& pass, const std::string& w
 
 struct Module {
     std::vector<spv::BuiltIn> builtins;
+    std::vector<spv::BuiltIn> inputs;
     std::vector<spv::Capability> capabilities;
     std::vector<std::array<float, 2>> offsets;
     std::vector<std::vector<std::array<float, 2>>> tables;
@@ -301,10 +302,19 @@ Module PixelModule(const Pass& pass, bool interpolationFunctions) {
     std::map<std::uint32_t, float> floats;
     std::map<std::uint32_t, std::array<float, 2>> vectors;
     Module module;
+    std::vector<std::uint32_t> interfaceIds;
     for (std::size_t at = 5; at < words.size() && (words[at] >> 16u) != 0; at += words[at] >> 16u) {
         const auto op = static_cast<spv::Op>(words[at] & 0xffffu);
         const auto count = static_cast<std::size_t>(words[at] >> 16u);
         if (op == spv::OpCapability) module.capabilities.push_back(static_cast<spv::Capability>(words[at + 1]));
+        if (op == spv::OpEntryPoint) {
+            std::size_t operand = at + 3u;
+            while (operand < at + count) {
+                const auto word = words[operand++];
+                if ((word & 0xffu) == 0u || (word & 0xff00u) == 0u || (word & 0xff0000u) == 0u || (word & 0xff000000u) == 0u) break;
+            }
+            interfaceIds.insert(interfaceIds.end(), words.begin() + static_cast<std::ptrdiff_t>(operand), words.begin() + static_cast<std::ptrdiff_t>(at + count));
+        }
         if (op == spv::OpDecorate && words[at + 2] == spv::DecorationBuiltIn) module.decorations[words[at + 1]] = static_cast<spv::BuiltIn>(words[at + 3]);
         if (op == spv::OpConstant && count == 4u) {
             floats[words[at + 2]] = std::bit_cast<float>(words[at + 3]);
@@ -346,11 +356,19 @@ Module PixelModule(const Pass& pass, bool interpolationFunctions) {
         const auto found = module.decorations.find(pointer);
         if (found != module.decorations.end() && std::ranges::find(module.builtins, found->second) == module.builtins.end()) module.builtins.push_back(found->second);
     }
+    for (const auto id : interfaceIds) {
+        const auto found = module.decorations.find(id);
+        if (found != module.decorations.end()) module.inputs.push_back(found->second);
+    }
     return module;
 }
 
 bool Has(const Module& module, spv::BuiltIn builtin) {
     return std::ranges::find(module.builtins, builtin) != module.builtins.end();
+}
+
+bool Declares(const Module& module, spv::BuiltIn builtin) {
+    return std::ranges::find(module.inputs, builtin) != module.inputs.end();
 }
 
 bool Has(const Module& module, spv::Capability capability) {
@@ -535,9 +553,9 @@ void ExpectOrderModules() {
             pass.inputs = Ancillary;
             pass.iterated = iterated;
             pass.order = order;
-            Require(Has(PixelModule(pass, true), spv::BuiltInFragCoord), name + ": a pixel shader that only reorders its samples was not given the position input");
+            Require(Declares(PixelModule(pass, true), spv::BuiltInFragCoord), name + ": a pixel shader that only reorders its samples was not given the position input");
             pass.order = {};
-            Require(!Has(PixelModule(pass, true), spv::BuiltInFragCoord), name + ": a pixel shader with nothing needing a position got one anyway");
+            Require(!Declares(PixelModule(pass, true), spv::BuiltInFragCoord), name + ": a pixel shader with nothing needing a position got one anyway");
         }
     }
     std::puts("recompiled modules index each pixel's location table by the guest sample index and the 2x2 quad term, and request the position input for the sample order alone");

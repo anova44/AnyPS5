@@ -4,6 +4,7 @@
 #define SPV_ENABLE_UTILITY_CODE
 #include <spirv/unified1/spirv.hpp>
 #undef SPV_ENABLE_UTILITY_CODE
+#include <array>
 #include <bit>
 #include <cstdint>
 #include <initializer_list>
@@ -26,7 +27,13 @@ std::uint32_t Result(const TInstruction& instruction) {
 }
 
 inline bool KnownCoreOpcode(spv::Op op) {
-    return static_cast<std::uint32_t>(op) < 4096u && std::string_view(spv::OpToString(op)) != "Unknown";
+    static const auto known = [] {
+        std::array<bool, 4096> table{};
+        for (std::uint32_t value = 0; value < table.size(); ++value) table[value] = std::string_view(spv::OpToString(static_cast<spv::Op>(value))) != "Unknown";
+        return table;
+    }();
+    const auto value = static_cast<std::uint32_t>(op);
+    return value < 4096u && known[value];
 }
 
 inline bool SpecConstantIdOperation(spv::Op op) {

@@ -3,6 +3,16 @@ target_link_libraries(agc_spirv_module_tests PRIVATE shader_recompiler_agc_drive
 set_target_properties(agc_spirv_module_tests PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_spirv_module_tests)
 
+function(agc_add_spirv_module_switch_test agcModuleSuffix agcModuleEnvironment)
+    set(agcModuleTestName agc_spirv_module_${agcModuleSuffix})
+    add_test(NAME ${agcModuleTestName} COMMAND agc_spirv_module_tests)
+    set_tests_properties(${agcModuleTestName} PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;${agcModuleEnvironment}" SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    if(WIN32)
+        set_tests_properties(${agcModuleTestName} PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endfunction()
+
 if(BUILD_TESTING)
     agc_add_default_test(agc_spirv_module_tests)
+    agc_add_spirv_module_switch_test(without_value_numbering "APS5_SPIRV_VALUE_NUMBERING=0")
 endif()

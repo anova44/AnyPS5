@@ -7,10 +7,14 @@
 #include <exception>
 #include <initializer_list>
 #include <iterator>
+#include <cstddef>
 #include <map>
+#include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <spirv/unified1/spirv.hpp>
+#include <utility>
 #include <vector>
 
 using namespace ShaderRecompiler;
@@ -1069,6 +1073,589 @@ void testUntypedResultsAtTheBoundAreRejected() {
     check(!normalizedOrEmpty(module, "an OpTypeVoid at bound - 1 was not normalized").empty(), "an OpTypeVoid at bound - 1 was rejected");
 }
 
+struct NumberingFixture {
+    SpirvModule module;
+    std::uint32_t typeVoid = 0;
+    std::uint32_t typeBool = 0;
+    std::uint32_t typeU32 = 0;
+    std::uint32_t typeFloat = 0;
+    std::uint32_t typeFunction = 0;
+    std::uint32_t typePrivatePtr = 0;
+    std::uint32_t lane = 0;
+    std::uint32_t mainId = 0;
+
+    NumberingFixture() {
+        module.EmitCapability(spv::CapabilityShader);
+        module.AddMemoryModel(spv::AddressingModelLogical, spv::MemoryModelGLSL450);
+        typeVoid = module.Type(spv::OpTypeVoid);
+        typeBool = module.Type(spv::OpTypeBool);
+        typeU32 = module.Type(spv::OpTypeInt, 32u, 0u);
+        typeFloat = module.Type(spv::OpTypeFloat, 32u);
+        typeFunction = module.Type(spv::OpTypeFunction, typeVoid);
+        typePrivatePtr = module.Type(spv::OpTypePointer, spv::StorageClassPrivate, typeU32);
+        lane = module.DefineGlobalVariable(module.Type(spv::OpTypePointer, spv::StorageClassInput, typeU32), spv::StorageClassInput);
+        module.AddAnnotation(spv::OpDecorate, lane, spv::DecorationBuiltIn, spv::BuiltInLocalInvocationIndex);
+        mainId = module.AllocateId();
+    }
+
+    std::uint32_t U32(std::uint32_t value) { return module.Constant(spv::OpConstant, typeU32, value); }
+
+    std::uint32_t Output(std::uint32_t pointerType) { return module.DefineGlobalVariable(pointerType, spv::StorageClassPrivate); }
+
+    std::uint32_t Value(spv::Op op, std::uint32_t type, std::initializer_list<std::uint32_t> operands) {
+        const auto result = module.AllocateId();
+        std::vector<std::uint32_t> words{type, result};
+        words.insert(words.end(), operands);
+        module.AddFunction(op, std::span<const std::uint32_t>(words));
+        return result;
+    }
+
+    std::uint32_t StorageBuffer(spv::Decoration decoration) {
+        const auto array = module.DecoratedType(spv::OpTypeRuntimeArray, {{spv::OpDecorate, {spv::DecorationArrayStride, 4u}}}, typeU32);
+        const auto block = module.DecoratedType(spv::OpTypeStruct, {{spv::OpDecorate, {spv::DecorationBlock}}, {spv::OpMemberDecorate, {0u, spv::DecorationOffset, 0u}}}, array);
+        const auto variable = module.DefineGlobalVariable(module.Type(spv::OpTypePointer, spv::StorageClassStorageBuffer, block), spv::StorageClassStorageBuffer);
+        if (decoration != spv::DecorationMax) module.AddAnnotation(spv::OpDecorate, variable, decoration);
+        return variable;
+    }
+
+    std::uint32_t ElementPointer() { return module.Type(spv::OpTypePointer, spv::StorageClassStorageBuffer, typeU32); }
+
+    std::uint32_t Begin() {
+        module.EmitEntryPoint(spv::ExecutionModelGLCompute, mainId, "main", {lane});
+        module.AddExecutionMode(mainId, spv::ExecutionModeLocalSize, 1u, 1u, 1u);
+        module.AddFunction(spv::OpFunction, typeVoid, mainId, spv::FunctionControlMaskNone, typeFunction);
+        return Label();
+    }
+
+    std::uint32_t Label() {
+        const auto label = module.AllocateId();
+        module.AddFunction(spv::OpLabel, label);
+        return label;
+    }
+
+    void Store(std::uint32_t pointer, std::uint32_t value) { module.AddFunction(spv::OpStore, pointer, value); }
+
+    void EndFunction() {
+        module.AddFunction(spv::OpReturn);
+        module.AddFunction(spv::OpFunctionEnd);
+    }
+
+    std::vector<std::uint32_t> End() {
+        EndFunction();
+        return module.Finalize();
+    }
+};
+
+std::size_t countOf(const std::vector<std::uint32_t>& words, spv::Op op) {
+    return instructionsOf(words, op).size();
+}
+
+std::uint32_t storedValue(const std::vector<std::uint32_t>& words, std::uint32_t pointer) {
+    std::uint32_t value = 0;
+    for (const auto& store : instructionsOf(words, spv::OpStore)) {
+        if (store[1] == pointer) value = store[2];
+    }
+    return value;
+}
+
+std::vector<std::uint32_t> definitionOf(const std::vector<std::uint32_t>& words, spv::Op op, std::uint32_t id) {
+    for (const auto& instruction : instructionsOf(words, op)) {
+        if (instruction.size() > 2u && instruction[2] == id) return instruction;
+    }
+    return {};
+}
+
+std::map<std::uint32_t, std::uint32_t> scalarConstantsOf(const std::vector<std::uint32_t>& words) {
+    std::map<std::uint32_t, std::uint32_t> constants;
+    for (const auto& constant : instructionsOf(words, spv::OpConstant)) constants.emplace(constant[2], constant[3]);
+    for (const auto& constant : instructionsOf(words, spv::OpConstantTrue)) constants.emplace(constant[2], 1u);
+    for (const auto& constant : instructionsOf(words, spv::OpConstantFalse)) constants.emplace(constant[2], 0u);
+    return constants;
+}
+
+std::vector<std::uint32_t> dominatedValuesModule(std::uint32_t& firstTest, std::uint32_t& secondOutput) {
+    NumberingFixture f;
+    const auto mask = f.U32(0x7fffffffu);
+    const auto infinity = f.U32(0x7f800000u);
+    const auto zero = f.U32(0u);
+    const auto ten = f.U32(10u);
+    const auto first = f.Output(f.typePrivatePtr);
+    secondOutput = f.Output(f.typePrivatePtr);
+    f.Begin();
+    const auto lane = f.Value(spv::OpLoad, f.typeU32, {f.lane});
+    const auto masked = f.Value(spv::OpBitwiseAnd, f.typeU32, {lane, mask});
+    firstTest = f.Value(spv::OpUGreaterThan, f.typeBool, {masked, infinity});
+    const auto chosen = f.Value(spv::OpSelect, f.typeU32, {firstTest, f.U32(2u), f.U32(3u)});
+    f.Store(first, chosen);
+    const auto outer = f.Value(spv::OpINotEqual, f.typeBool, {lane, zero});
+    const auto then = f.module.AllocateId();
+    const auto nested = f.module.AllocateId();
+    const auto innerMerge = f.module.AllocateId();
+    const auto merge = f.module.AllocateId();
+    f.module.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlMaskNone);
+    f.module.AddFunction(spv::OpBranchConditional, outer, then, merge);
+    f.module.AddFunction(spv::OpLabel, then);
+    const auto inner = f.Value(spv::OpULessThan, f.typeBool, {lane, ten});
+    f.module.AddFunction(spv::OpSelectionMerge, innerMerge, spv::SelectionControlMaskNone);
+    f.module.AddFunction(spv::OpBranchConditional, inner, nested, innerMerge);
+    f.module.AddFunction(spv::OpLabel, nested);
+    const auto again = f.Value(spv::OpLoad, f.typeU32, {f.lane});
+    const auto maskedAgain = f.Value(spv::OpBitwiseAnd, f.typeU32, {mask, again});
+    const auto testAgain = f.Value(spv::OpUGreaterThan, f.typeBool, {maskedAgain, infinity});
+    const auto chosenAgain = f.Value(spv::OpSelect, f.typeU32, {testAgain, f.U32(4u), f.U32(5u)});
+    f.Store(secondOutput, chosenAgain);
+    f.module.AddFunction(spv::OpBranch, innerMerge);
+    f.module.AddFunction(spv::OpLabel, innerMerge);
+    f.module.AddFunction(spv::OpBranch, merge);
+    f.module.AddFunction(spv::OpLabel, merge);
+    return f.End();
+}
+
+void testDominatedValuesAreNumberedOnce() {
+    std::uint32_t test = 0;
+    std::uint32_t second = 0;
+    const auto specialized = SpecializeSpirv(dominatedValuesModule(test, second));
+    if (!SpirvValueNumbering()) {
+        check(countOf(specialized, spv::OpBitwiseAnd) == 2u && countOf(specialized, spv::OpUGreaterThan) == 2u && countOf(specialized, spv::OpLoad) == 2u, "without value numbering a dominated value or reload was numbered as the dominating one");
+        const auto selected = definitionOf(specialized, spv::OpSelect, storedValue(specialized, second));
+        check(selected.size() == 6u && selected[3] != test, "without value numbering the nested store selects on the entry block's test");
+        return;
+    }
+    check(countOf(specialized, spv::OpBitwiseAnd) == 1u, "a dominated BitwiseAnd with swapped operands was not numbered as the dominating one");
+    check(countOf(specialized, spv::OpUGreaterThan) == 1u, "a dominated UGreaterThan of a numbered operand was not numbered as the dominating one");
+    check(countOf(specialized, spv::OpLoad) == 1u, "a dominated reload of an input builtin was not numbered as the dominating load");
+    const auto selected = definitionOf(specialized, spv::OpSelect, storedValue(specialized, second));
+    check(selected.size() == 6u && selected[3] == test, "the nested store does not select on the entry block's test");
+}
+
+std::vector<std::uint32_t> siblingValuesModule() {
+    NumberingFixture f;
+    const auto mask = f.U32(0x7fffffffu);
+    const auto infinity = f.U32(0x7f800000u);
+    const auto zero = f.U32(0u);
+    const std::array outputs{f.Output(f.typePrivatePtr), f.Output(f.typePrivatePtr)};
+    f.Begin();
+    const auto lane = f.Value(spv::OpLoad, f.typeU32, {f.lane});
+    const auto outer = f.Value(spv::OpINotEqual, f.typeBool, {lane, zero});
+    const std::array arms{f.module.AllocateId(), f.module.AllocateId()};
+    const auto merge = f.module.AllocateId();
+    f.module.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlMaskNone);
+    f.module.AddFunction(spv::OpBranchConditional, outer, arms[0], arms[1]);
+    for (std::size_t arm = 0; arm < arms.size(); ++arm) {
+        f.module.AddFunction(spv::OpLabel, arms[arm]);
+        const auto masked = f.Value(spv::OpBitwiseAnd, f.typeU32, {lane, mask});
+        const auto test = f.Value(spv::OpUGreaterThan, f.typeBool, {masked, infinity});
+        f.Store(outputs[arm], f.Value(spv::OpSelect, f.typeU32, {test, f.U32(2u), f.U32(3u)}));
+        f.module.AddFunction(spv::OpBranch, merge);
+    }
+    f.module.AddFunction(spv::OpLabel, merge);
+    return f.End();
+}
+
+void testSiblingValuesStayApart() {
+    const auto specialized = SpecializeSpirv(siblingValuesModule());
+    check(countOf(specialized, spv::OpBitwiseAnd) == 2u, "a BitwiseAnd was numbered as one in a sibling branch");
+    check(countOf(specialized, spv::OpUGreaterThan) == 2u, "a UGreaterThan was numbered as one in a sibling branch");
+    check(countOf(specialized, spv::OpSelect) == 2u, "a Select was numbered as one in a sibling branch");
+}
+
+struct InvariantLoadIds {
+    std::uint32_t readOnly = 0;
+    std::uint32_t writable = 0;
+    std::uint32_t local = 0;
+    std::uint32_t lane = 0;
+};
+
+std::vector<std::uint32_t> invariantLoadsModule(InvariantLoadIds& ids) {
+    NumberingFixture f;
+    const auto zero = f.U32(0u);
+    const auto element = f.ElementPointer();
+    ids.readOnly = f.StorageBuffer(spv::DecorationNonWritable);
+    const auto aliased = f.StorageBuffer(spv::DecorationAliased);
+    ids.writable = f.StorageBuffer(spv::DecorationMax);
+    ids.lane = f.lane;
+    const auto localPointer = f.module.Type(spv::OpTypePointer, spv::StorageClassFunction, f.typeU32);
+    f.Begin();
+    ids.local = f.module.AllocateId();
+    f.module.AddFunction(spv::OpVariable, localPointer, ids.local, spv::StorageClassFunction);
+    const auto readSlot = f.Value(spv::OpAccessChain, element, {ids.readOnly, zero, zero});
+    const auto readFirst = f.Value(spv::OpLoad, f.typeU32, {readSlot});
+    const auto aliasedSlot = f.Value(spv::OpAccessChain, element, {aliased, zero, zero});
+    f.Store(aliasedSlot, readFirst);
+    const auto readSlotAgain = f.Value(spv::OpAccessChain, element, {ids.readOnly, zero, zero});
+    const auto readSecond = f.Value(spv::OpLoad, f.typeU32, {readSlotAgain});
+    const auto writableSlot = f.Value(spv::OpAccessChain, element, {ids.writable, zero, zero});
+    const auto writableFirst = f.Value(spv::OpLoad, f.typeU32, {writableSlot});
+    f.Store(aliasedSlot, writableFirst);
+    const auto writableSlotAgain = f.Value(spv::OpAccessChain, element, {ids.writable, zero, zero});
+    const auto writableSecond = f.Value(spv::OpLoad, f.typeU32, {writableSlotAgain});
+    f.Store(ids.local, readFirst);
+    const auto localFirst = f.Value(spv::OpLoad, f.typeU32, {ids.local});
+    f.Store(ids.local, writableFirst);
+    const auto localSecond = f.Value(spv::OpLoad, f.typeU32, {ids.local});
+    const auto laneFirst = f.Value(spv::OpLoad, f.typeU32, {f.lane});
+    const auto laneSecond = f.Value(spv::OpLoad, f.typeU32, {f.lane});
+    const auto volatileAccess = static_cast<std::uint32_t>(spv::MemoryAccessVolatileMask);
+    const auto volatileFirst = f.Value(spv::OpLoad, f.typeU32, {readSlot, volatileAccess});
+    const auto volatileSecond = f.Value(spv::OpLoad, f.typeU32, {readSlot, volatileAccess});
+    auto sum = readFirst;
+    for (const auto value : {readSecond, writableFirst, writableSecond, localFirst, localSecond, laneFirst, laneSecond, volatileFirst, volatileSecond}) sum = f.Value(spv::OpIAdd, f.typeU32, {sum, value});
+    f.Store(aliasedSlot, sum);
+    return f.End();
+}
+
+void testOnlyInvariantLoadsAreNumbered() {
+    InvariantLoadIds ids;
+    const auto specialized = SpecializeSpirv(invariantLoadsModule(ids));
+    std::map<std::uint32_t, std::uint32_t> bases;
+    for (const auto& chain : instructionsOf(specialized, spv::OpAccessChain)) bases[chain[2]] = chain[3];
+    std::map<std::pair<std::uint32_t, bool>, std::size_t> loads;
+    for (const auto& load : instructionsOf(specialized, spv::OpLoad)) {
+        const auto base = bases.contains(load[3]) ? bases.at(load[3]) : load[3];
+        const bool volatileLoad = load.size() > 4u && (load[4] & static_cast<std::uint32_t>(spv::MemoryAccessVolatileMask)) != 0u;
+        ++loads[{base, volatileLoad}];
+    }
+    if (!SpirvValueNumbering()) {
+        check(loads[{ids.readOnly, false}] == 2u && loads[{ids.lane, false}] == 2u && countOf(specialized, spv::OpAccessChain) == 5u, "without value numbering a load or an access chain was numbered as an earlier one");
+        return;
+    }
+    check(loads[{ids.readOnly, false}] == 1u, "two loads of a NonWritable buffer element around a store to an Aliased buffer were not numbered as one");
+    check(loads[{ids.readOnly, true}] == 2u, "two volatile loads were numbered as one");
+    check(loads[{ids.writable, false}] == 2u, "two loads of a writable buffer element around a store were numbered as one");
+    check(loads[{ids.local, false}] == 2u, "two loads of a function variable were numbered as one");
+    check(loads[{ids.lane, false}] == 1u, "two loads of an input builtin were not numbered as one");
+    check(countOf(specialized, spv::OpAccessChain) == 3u, "identical access chains into one buffer were not numbered as one");
+}
+
+std::vector<std::uint32_t> unnumberedOperationsModule() {
+    NumberingFixture f;
+    f.module.EmitCapability(spv::CapabilityGroupNonUniformBallot);
+    const auto zero = f.U32(0u);
+    const auto scope = f.U32(static_cast<std::uint32_t>(spv::ScopeSubgroup));
+    const auto typeBallot = f.module.Type(spv::OpTypeVector, f.typeU32, 4u);
+    const auto typeVector = f.module.Type(spv::OpTypeVector, f.typeFloat, 4u);
+    const auto typeCoordinate = f.module.Type(spv::OpTypeVector, f.typeU32, 2u);
+    const auto typeImage = f.module.Type(spv::OpTypeImage, f.typeFloat, spv::Dim2D, 0u, 0u, 0u, 1u, spv::ImageFormatUnknown);
+    const auto image = f.module.DefineGlobalVariable(f.module.Type(spv::OpTypePointer, spv::StorageClassUniformConstant, typeImage), spv::StorageClassUniformConstant);
+    const auto typeHelper = f.module.Type(spv::OpTypeFunction, f.typeU32);
+    const auto ballotPtr = f.module.Type(spv::OpTypePointer, spv::StorageClassPrivate, typeBallot);
+    const auto floatPtr = f.module.Type(spv::OpTypePointer, spv::StorageClassPrivate, f.typeFloat);
+    const auto vectorPtr = f.module.Type(spv::OpTypePointer, spv::StorageClassPrivate, typeVector);
+    const auto helper = f.module.AllocateId();
+    const auto entry = f.Begin();
+    const auto lane = f.Value(spv::OpLoad, f.typeU32, {f.lane});
+    const auto condition = f.Value(spv::OpINotEqual, f.typeBool, {lane, zero});
+    for (int repeat = 0; repeat < 2; ++repeat) f.Store(f.Output(ballotPtr), f.Value(spv::OpGroupNonUniformBallot, typeBallot, {scope, condition}));
+    for (int repeat = 0; repeat < 2; ++repeat) f.Store(f.Output(f.typePrivatePtr), f.Value(spv::OpFunctionCall, f.typeU32, {helper}));
+    const auto real = f.Value(spv::OpConvertUToF, f.typeFloat, {lane});
+    for (int repeat = 0; repeat < 2; ++repeat) {
+        const auto exact = f.Value(spv::OpFMul, f.typeFloat, {real, real});
+        f.module.AddAnnotation(spv::OpDecorate, exact, spv::DecorationNoContraction);
+        f.Store(f.Output(floatPtr), exact);
+    }
+    for (int repeat = 0; repeat < 2; ++repeat) f.Store(f.Output(floatPtr), f.Value(spv::OpFMul, f.typeFloat, {real, real}));
+    const auto coordinate = f.Value(spv::OpCompositeConstruct, typeCoordinate, {lane, lane});
+    for (int repeat = 0; repeat < 2; ++repeat) {
+        const auto loaded = f.Value(spv::OpLoad, typeImage, {image});
+        f.Store(f.Output(vectorPtr), f.Value(spv::OpImageFetch, typeVector, {loaded, coordinate}));
+    }
+    const auto left = f.module.AllocateId();
+    const auto merge = f.module.AllocateId();
+    f.module.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlMaskNone);
+    f.module.AddFunction(spv::OpBranchConditional, condition, left, merge);
+    f.module.AddFunction(spv::OpLabel, left);
+    f.module.AddFunction(spv::OpBranch, merge);
+    f.module.AddFunction(spv::OpLabel, merge);
+    for (int repeat = 0; repeat < 2; ++repeat) f.Store(f.Output(f.typePrivatePtr), f.Value(spv::OpPhi, f.typeU32, {f.U32(2u), entry, f.U32(3u), left}));
+    f.EndFunction();
+    f.module.AddFunction(spv::OpFunction, f.typeU32, helper, spv::FunctionControlMaskNone, typeHelper);
+    f.Label();
+    f.module.AddFunction(spv::OpReturnValue, f.U32(7u));
+    f.module.AddFunction(spv::OpFunctionEnd);
+    return f.module.Finalize();
+}
+
+void testUnnumberedOperations() {
+    const auto specialized = SpecializeSpirv(unnumberedOperationsModule());
+    check(countOf(specialized, spv::OpGroupNonUniformBallot) == 2u, "a subgroup ballot was numbered");
+    check(countOf(specialized, spv::OpFunctionCall) == 2u, "a function call was numbered");
+    check(countOf(specialized, spv::OpPhi) == 2u, "a phi was numbered");
+    check(countOf(specialized, spv::OpFMul) == 4u, "a float multiplication was numbered");
+    check(countOf(specialized, spv::OpImageFetch) == 2u, "an image fetch was numbered");
+    check(countOf(specialized, spv::OpLoad) == 3u, "a load of an image was numbered");
+}
+
+std::vector<std::uint32_t> constantValuesModule() {
+    return computeModule(40u, {spirvOp(4, spv::OpConstant), 2u, 20u, 7u, spirvOp(4, spv::OpConstant), 2u, 21u, 7u}, {
+        spirvOp(4, spv::OpLoad), 2u, 12u, 9u,
+        spirvOp(5, spv::OpIAdd), 2u, 13u, 12u, 20u,
+        spirvOp(5, spv::OpIAdd), 2u, 14u, 21u, 12u,
+        spirvOp(3, spv::OpStore), 9u, 13u,
+        spirvOp(3, spv::OpStore), 9u, 14u,
+    });
+}
+
+void testNumberingUsesConstantValues() {
+    const auto specialized = SpecializeSpirv(constantValuesModule());
+    const auto stores = instructionsOf(specialized, spv::OpStore);
+    if (!SpirvValueNumbering()) {
+        check(countOf(specialized, spv::OpIAdd) == 2u, "without value numbering additions of two constants with one value were numbered as one");
+        return;
+    }
+    check(countOf(specialized, spv::OpIAdd) == 1u, "additions of two constants with one value were not numbered as one");
+    check(stores.size() == 2u && stores[0][2] == 13u && stores[1][2] == 13u, "a store does not use the numbered addition");
+}
+
+std::vector<std::uint32_t> everyUseModule(std::uint32_t& firstChain, std::uint32_t& firstMask) {
+    NumberingFixture f;
+    const auto zero = f.U32(0u);
+    const auto one = f.U32(1u);
+    const auto three = f.U32(3u);
+    const auto element = f.ElementPointer();
+    const auto counter = f.StorageBuffer(spv::DecorationMax);
+    const auto output = f.Output(f.typePrivatePtr);
+    f.Begin();
+    const auto lane = f.Value(spv::OpLoad, f.typeU32, {f.lane});
+    firstChain = f.Value(spv::OpAccessChain, element, {counter, zero, zero});
+    const auto firstSum = f.Value(spv::OpAtomicIAdd, f.typeU32, {firstChain, one, zero, one});
+    const auto secondChain = f.Value(spv::OpAccessChain, element, {counter, zero, zero});
+    const auto secondSum = f.Value(spv::OpAtomicIAdd, f.typeU32, {secondChain, one, zero, one});
+    firstMask = f.Value(spv::OpBitwiseAnd, f.typeU32, {lane, three});
+    f.Store(output, firstMask);
+    const auto secondMask = f.Value(spv::OpBitwiseAnd, f.typeU32, {lane, three});
+    const std::array cases{f.module.AllocateId(), f.module.AllocateId()};
+    const auto merge = f.module.AllocateId();
+    f.module.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlMaskNone);
+    f.module.AddFunction(spv::OpSwitch, secondMask, merge, 0u, cases[0], 1u, cases[1]);
+    f.module.AddFunction(spv::OpLabel, cases[0]);
+    f.Store(output, firstSum);
+    f.module.AddFunction(spv::OpBranch, merge);
+    f.module.AddFunction(spv::OpLabel, cases[1]);
+    f.Store(output, secondSum);
+    f.module.AddFunction(spv::OpBranch, merge);
+    f.module.AddFunction(spv::OpLabel, merge);
+    return f.End();
+}
+
+std::vector<std::uint32_t> copiedUsesModule(bool literalIds) {
+    NumberingFixture f;
+    const auto zero = f.U32(0u);
+    const auto one = f.U32(1u);
+    const auto element = f.ElementPointer();
+    const auto counter = f.StorageBuffer(spv::DecorationMax);
+    const auto output = f.Output(f.typePrivatePtr);
+    f.Begin();
+    const auto lane = f.Value(spv::OpLoad, f.typeU32, {f.lane});
+    const auto chain = f.Value(spv::OpCopyObject, element, {f.Value(spv::OpAccessChain, element, {counter, zero, zero})});
+    const auto sum = f.Value(spv::OpAtomicIAdd, f.typeU32, {chain, one, zero, one});
+    const auto selector = f.Value(spv::OpCopyObject, f.typeU32, {f.Value(spv::OpBitwiseAnd, f.typeU32, {lane, f.U32(3u)})});
+    if (literalIds) {
+        f.module.AddAnnotation(spv::OpDecorate, counter, spv::DecorationDescriptorSet, chain);
+        f.module.AddAnnotation(spv::OpDecorate, counter, spv::DecorationBinding, selector);
+    }
+    const auto taken = f.module.AllocateId();
+    const auto merge = f.module.AllocateId();
+    f.module.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlMaskNone);
+    f.module.AddFunction(spv::OpSwitch, selector, merge, 0u, taken);
+    f.module.AddFunction(spv::OpLabel, taken);
+    f.Store(output, sum);
+    f.module.AddFunction(spv::OpBranch, merge);
+    f.module.AddFunction(spv::OpLabel, merge);
+    return f.End();
+}
+
+void testNumberingReachesEveryUse() {
+    std::uint32_t chain = 0;
+    std::uint32_t mask = 0;
+    const auto specialized = SpecializeSpirv(everyUseModule(chain, mask));
+    const auto copies = countOf(SpecializeSpirv(copiedUsesModule(false)), spv::OpCopyObject);
+    const auto literalCopies = countOf(SpecializeSpirv(copiedUsesModule(true)), spv::OpCopyObject);
+    if (!SpirvValueNumbering()) {
+        check(copies == 2u && literalCopies == 2u, "without value numbering a copy feeding an atomic or a switch was removed");
+        check(countOf(specialized, spv::OpAccessChain) == 2u && countOf(specialized, spv::OpBitwiseAnd) == 2u, "without value numbering a dominated access chain or mask was numbered");
+        return;
+    }
+    check(copies == 0u, "a copy feeding an atomic or a switch was left behind");
+    check(literalCopies == 0u, "a copy whose id a decoration literal repeats was left behind");
+    const auto atomics = instructionsOf(specialized, spv::OpAtomicIAdd);
+    const auto switches = instructionsOf(specialized, spv::OpSwitch);
+    check(countOf(specialized, spv::OpCopyObject) == 0u, "a numbered value feeding an atomic or a switch was left as a copy");
+    check(countOf(specialized, spv::OpAccessChain) == 1u && countOf(specialized, spv::OpBitwiseAnd) == 1u, "a dominated access chain or mask was not numbered");
+    check(atomics.size() == 2u && atomics[0][3] == chain && atomics[1][3] == chain, "an atomic does not use the numbered access chain");
+    check(switches.size() == 1u && switches[0][1] == mask, "the switch does not select on the numbered mask");
+}
+
+struct IdentityCase {
+    std::uint32_t output = 0;
+    std::optional<std::uint32_t> constant;
+    std::uint32_t same = 0;
+    const char* what = "";
+};
+
+std::vector<std::uint32_t> identicalOperandsModule(std::vector<IdentityCase>& cases, std::uint32_t& compared) {
+    NumberingFixture f;
+    const auto zero = f.U32(0u);
+    const auto truth = f.module.Constant(spv::OpConstantTrue, f.typeBool);
+    const auto falsehood = f.module.Constant(spv::OpConstantFalse, f.typeBool);
+    const auto boolPtr = f.module.Type(spv::OpTypePointer, spv::StorageClassPrivate, f.typeBool);
+    const auto typeI32 = f.module.Type(spv::OpTypeInt, 32u, 1u);
+    struct Planned {
+        spv::Op op;
+        bool boolean;
+        bool predicate;
+        std::optional<std::uint32_t> constant;
+        bool keepsOperand;
+        const char* what;
+    };
+    const Planned planned[] = {
+        {spv::OpIEqual, true, false, 1u, false, "x == x did not fold to true"},
+        {spv::OpUGreaterThanEqual, true, false, 1u, false, "x >= x did not fold to true"},
+        {spv::OpSGreaterThanEqual, true, false, 1u, false, "signed x >= x did not fold to true"},
+        {spv::OpULessThanEqual, true, false, 1u, false, "x <= x did not fold to true"},
+        {spv::OpSLessThanEqual, true, false, 1u, false, "signed x <= x did not fold to true"},
+        {spv::OpINotEqual, true, false, 0u, false, "x != x did not fold to false"},
+        {spv::OpUGreaterThan, true, false, 0u, false, "x > x did not fold to false"},
+        {spv::OpSGreaterThan, true, false, 0u, false, "signed x > x did not fold to false"},
+        {spv::OpULessThan, true, false, 0u, false, "x < x did not fold to false"},
+        {spv::OpSLessThan, true, false, 0u, false, "signed x < x did not fold to false"},
+        {spv::OpISub, false, false, 0u, false, "x - x did not fold to zero"},
+        {spv::OpBitwiseXor, false, false, 0u, false, "x ^ x did not fold to zero"},
+        {spv::OpBitwiseAnd, false, false, std::nullopt, true, "x & x did not fold to x"},
+        {spv::OpBitwiseOr, false, false, std::nullopt, true, "x | x did not fold to x"},
+        {spv::OpLogicalEqual, true, true, 1u, false, "a logical x == x did not fold to true"},
+        {spv::OpLogicalNotEqual, true, true, 0u, false, "a logical x != x did not fold to false"},
+        {spv::OpLogicalAnd, true, true, std::nullopt, true, "x && x did not fold to x"},
+        {spv::OpLogicalOr, true, true, std::nullopt, true, "x || x did not fold to x"},
+    };
+    std::vector<std::uint32_t> outputs;
+    for (const auto& item : planned) outputs.push_back(f.Output(item.boolean ? boolPtr : f.typePrivatePtr));
+    const auto andFalse = f.Output(boolPtr);
+    const auto orTrue = f.Output(boolPtr);
+    const auto floatCompare = f.Output(boolPtr);
+    const auto signedSub = f.Output(f.module.Type(spv::OpTypePointer, spv::StorageClassPrivate, typeI32));
+    f.Begin();
+    const auto lane = f.Value(spv::OpLoad, f.typeU32, {f.lane});
+    const auto predicate = f.Value(spv::OpINotEqual, f.typeBool, {lane, zero});
+    for (std::size_t index = 0; index < std::size(planned); ++index) {
+        const auto& item = planned[index];
+        const auto operand = item.predicate ? predicate : lane;
+        const auto result = f.Value(item.op, item.boolean ? f.typeBool : f.typeU32, {operand, operand});
+        f.Store(outputs[index], result);
+        cases.push_back({outputs[index], item.constant, item.keepsOperand ? operand : 0u, item.what});
+    }
+    f.Store(andFalse, f.Value(spv::OpLogicalAnd, f.typeBool, {predicate, falsehood}));
+    cases.push_back({andFalse, 0u, 0u, "x && false did not fold to false"});
+    f.Store(orTrue, f.Value(spv::OpLogicalOr, f.typeBool, {truth, predicate}));
+    cases.push_back({orTrue, 1u, 0u, "true || x did not fold to true"});
+    const auto real = f.Value(spv::OpBitcast, f.typeFloat, {lane});
+    compared = f.Value(spv::OpFOrdEqual, f.typeBool, {real, real});
+    f.Store(floatCompare, compared);
+    f.Store(signedSub, f.Value(spv::OpISub, typeI32, {lane, lane}));
+    cases.push_back({signedSub, 0u, 0u, "a signed x - x of an unsigned operand did not fold to zero"});
+    return f.End();
+}
+
+void testIdenticalOperandsFold() {
+    std::vector<IdentityCase> cases;
+    std::uint32_t compared = 0;
+    const auto specialized = SpecializeSpirv(identicalOperandsModule(cases, compared));
+    const auto constants = scalarConstantsOf(specialized);
+    const bool numbering = SpirvValueNumbering();
+    for (const auto& item : cases) {
+        const auto stored = storedValue(specialized, item.output);
+        if (!numbering) check(stored != 0u && !constants.contains(stored) && stored != item.same, "without value numbering an operation on two identical operands or on a true or false operand was folded");
+        else if (item.constant.has_value()) check(constants.contains(stored) && constants.at(stored) == *item.constant, item.what);
+        else check(stored == item.same, item.what);
+    }
+    check(!definitionOf(specialized, spv::OpFOrdEqual, compared).empty(), "a float comparison of one value with itself was folded");
+}
+
+void testNumberingIsStableAndDeterministic() {
+    std::uint32_t first = 0;
+    std::uint32_t second = 0;
+    InvariantLoadIds ids;
+    std::vector<IdentityCase> cases;
+    const std::vector<std::vector<std::uint32_t>> modules{
+        dominatedValuesModule(first, second), siblingValuesModule(), invariantLoadsModule(ids), unnumberedOperationsModule(),
+        constantValuesModule(), everyUseModule(first, second), identicalOperandsModule(cases, first),
+    };
+    for (const auto& module : modules) {
+        const auto once = SpecializeSpirv(module);
+        check(SpecializeSpirv(module) == once, "two specializations of one module gave different words");
+        check(SpecializeSpirv(once) == once, "specializing a value-numbered module again changed it");
+    }
+}
+
+std::vector<std::uint32_t> foldedAfterNumberingModule(std::uint32_t& slot) {
+    NumberingFixture f;
+    const auto element = f.ElementPointer();
+    const auto table = f.StorageBuffer(spv::DecorationMax);
+    f.Begin();
+    const auto first = f.Value(spv::OpLoad, f.typeU32, {f.lane});
+    const auto second = f.Value(spv::OpLoad, f.typeU32, {f.lane});
+    const auto same = f.Value(spv::OpIEqual, f.typeBool, {first, second});
+    slot = f.Value(spv::OpAccessChain, element, {table, f.U32(0u), f.U32(0u)});
+    const auto then = f.module.AllocateId();
+    const auto other = f.module.AllocateId();
+    const auto merge = f.module.AllocateId();
+    f.module.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlMaskNone);
+    f.module.AddFunction(spv::OpBranchConditional, same, then, other);
+    f.module.AddFunction(spv::OpLabel, then);
+    f.Store(slot, f.U32(7u));
+    f.module.AddFunction(spv::OpBranch, merge);
+    f.module.AddFunction(spv::OpLabel, other);
+    f.Store(slot, f.U32(9u));
+    f.module.AddFunction(spv::OpBranch, merge);
+    f.module.AddFunction(spv::OpLabel, merge);
+    return f.End();
+}
+
+void testConditionsFoldedAfterNumberingArePruned() {
+    std::uint32_t slot = 0;
+    const auto specialized = SpecializeSpirv(foldedAfterNumberingModule(slot));
+    check(SpecializeSpirv(specialized) == specialized, "specializing a module whose branch condition folds only after numbering again changed it");
+    if (!SpirvValueNumbering()) {
+        check(countOf(specialized, spv::OpBranchConditional) == 1u && countOf(specialized, spv::OpStore) == 2u, "without value numbering a comparison of two loads of one invariant input was folded");
+        return;
+    }
+    const auto constants = scalarConstantsOf(specialized);
+    const auto stored = storedValue(specialized, slot);
+    check(countOf(specialized, spv::OpBranchConditional) == 0u && countOf(specialized, spv::OpSelectionMerge) == 0u, "a branch whose condition folds only after numbering was kept");
+    check(countOf(specialized, spv::OpStore) == 1u && constants.contains(stored) && constants.at(stored) == 7u, "the branch on a numbered comparison does not store the value of its true arm alone");
+}
+
+std::vector<std::uint32_t> deadExtractModule(bool truncated) {
+    NumberingFixture f;
+    const auto pair = f.module.Type(spv::OpTypeVector, f.typeU32, 2u);
+    const auto output = f.Output(f.typePrivatePtr);
+    f.Begin();
+    const auto lane = f.Value(spv::OpLoad, f.typeU32, {f.lane});
+    const auto vector = f.Value(spv::OpCompositeConstruct, pair, {lane, lane});
+    const auto dead = f.Value(spv::OpCompositeExtract, f.typeU32, {vector, 0u});
+    f.Store(output, lane);
+    auto words = f.End();
+    if (!truncated) return words;
+    for (std::size_t cursor = 5; cursor < words.size() && (words[cursor] >> 16u) != 0u; cursor += words[cursor] >> 16u) {
+        if ((words[cursor] & 0xffffu) != spv::OpCompositeExtract || words[cursor + 2u] != dead) continue;
+        words[cursor] = spirvOp(3, spv::OpCompositeExtract);
+        words.erase(words.begin() + static_cast<std::ptrdiff_t>(cursor + 3u), words.begin() + static_cast<std::ptrdiff_t>(cursor + 5u));
+        break;
+    }
+    return words;
+}
+
+void testDeadValuesAreNotDecodedWithoutCopies() {
+    const auto expected = SpecializeSpirv(deadExtractModule(false));
+    std::vector<std::uint32_t> specialized;
+    try {
+        specialized = SpecializeSpirv(deadExtractModule(true));
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "%s\n", error.what());
+    }
+    check(!specialized.empty(), "a dead value that ends before its operands stopped the specialization of a module without copies");
+    check(specialized == expected && countOf(specialized, spv::OpCompositeExtract) == 0u, "a dead value that ends before its operands was kept or changed the specialized module");
+}
+
 int main() {
     testNormalizedConstantsIgnoreDeadValuesAndDeclarationOrder();
     testNormalizedIdsStayBelowTheInputBound();
@@ -1105,6 +1692,16 @@ int main() {
     testInternedSpirvReleasesUnusedWords();
     testInstructionLengthBounds();
     testDeferredPhiValidation();
+    testDominatedValuesAreNumberedOnce();
+    testSiblingValuesStayApart();
+    testOnlyInvariantLoadsAreNumbered();
+    testUnnumberedOperations();
+    testNumberingUsesConstantValues();
+    testNumberingReachesEveryUse();
+    testIdenticalOperandsFold();
+    testNumberingIsStableAndDeterministic();
+    testConditionsFoldedAfterNumberingArePruned();
+    testDeadValuesAreNotDecodedWithoutCopies();
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;

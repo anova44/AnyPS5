@@ -29,6 +29,11 @@ void check(bool condition, const std::string& message) {
     }
 }
 
+bool switchedOn(const char* name) {
+    const char* text = std::getenv(name);
+    return text == nullptr || std::string(text) != "0";
+}
+
 struct NarrowType {
     const char* name;
     unsigned width;
@@ -1032,6 +1037,165 @@ void testSpecializedPrivateCompositeTableLoad() {
     }
 }
 
+
+std::string numberingModuleHeader(const std::string& extra) {
+    return R"(OpCapability Shader
+OpExtension "SPV_KHR_storage_buffer_storage_class"
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %index
+OpExecutionMode %main LocalSize 8 1 1
+OpDecorate %index BuiltIn LocalInvocationIndex
+OpDecorate %array ArrayStride 4
+OpDecorate %block Block
+OpMemberDecorate %block 0 Offset 0
+)" + extra + R"(%void = OpTypeVoid
+%bool = OpTypeBool
+%uint = OpTypeInt 32 0
+%array = OpTypeRuntimeArray %uint
+%block = OpTypeStruct %array
+%blockPointer = OpTypePointer StorageBuffer %block
+%element = OpTypePointer StorageBuffer %uint
+%input = OpTypePointer Input %uint
+%private = OpTypePointer Private %uint
+%local = OpTypePointer Function %uint
+%function = OpTypeFunction %void
+%zero = OpConstant %uint 0
+%one = OpConstant %uint 1
+%two = OpConstant %uint 2
+%three = OpConstant %uint 3
+%four = OpConstant %uint 4
+%five = OpConstant %uint 5
+%ten = OpConstant %uint 10
+%mask = OpConstant %uint 2147483647
+%infinity = OpConstant %uint 2139095040
+%index = OpVariable %input Input
+%first = OpVariable %private Private
+%second = OpVariable %private Private
+)";
+}
+
+void testValueNumberingKeepsModulesValid() {
+    struct Case {
+        const char* name;
+        std::string source;
+        spv::Op op;
+        std::size_t count;
+        std::size_t unnumbered;
+    };
+    const bool numbering = switchedOn("APS5_SPIRV_VALUE_NUMBERING");
+    const std::vector<Case> cases{
+        {"dominated values", numberingModuleHeader("") + R"(%main = OpFunction %void None %function
+%entry = OpLabel
+%lane = OpLoad %uint %index
+%masked = OpBitwiseAnd %uint %lane %mask
+%nan = OpUGreaterThan %bool %masked %infinity
+%chosen = OpSelect %uint %nan %two %three
+OpStore %first %chosen
+%outer = OpINotEqual %bool %lane %zero
+OpSelectionMerge %merge None
+OpBranchConditional %outer %then %merge
+%then = OpLabel
+%inner = OpULessThan %bool %lane %ten
+OpSelectionMerge %innerMerge None
+OpBranchConditional %inner %nested %innerMerge
+%nested = OpLabel
+%laneAgain = OpLoad %uint %index
+%maskedAgain = OpBitwiseAnd %uint %mask %laneAgain
+%nanAgain = OpUGreaterThan %bool %maskedAgain %infinity
+%chosenAgain = OpSelect %uint %nanAgain %four %five
+OpStore %second %chosenAgain
+OpBranch %innerMerge
+%innerMerge = OpLabel
+OpBranch %merge
+%merge = OpLabel
+OpReturn
+OpFunctionEnd
+)", spv::OpBitwiseAnd, 1u, 2u},
+        {"invariant loads", numberingModuleHeader(R"(OpDecorate %readonly DescriptorSet 0
+OpDecorate %readonly Binding 0
+OpDecorate %readonly NonWritable
+OpDecorate %aliased DescriptorSet 0
+OpDecorate %aliased Binding 1
+OpDecorate %aliased Aliased
+OpDecorate %writable DescriptorSet 0
+OpDecorate %writable Binding 2
+)") + R"(%readonly = OpVariable %blockPointer StorageBuffer
+%aliased = OpVariable %blockPointer StorageBuffer
+%writable = OpVariable %blockPointer StorageBuffer
+%main = OpFunction %void None %function
+%entry = OpLabel
+%scratch = OpVariable %local Function
+%r0 = OpAccessChain %element %readonly %zero %zero
+%a1 = OpLoad %uint %r0
+%w0 = OpAccessChain %element %aliased %zero %zero
+OpStore %w0 %a1
+%r1 = OpAccessChain %element %readonly %zero %zero
+%a2 = OpLoad %uint %r1
+%p0 = OpAccessChain %element %writable %zero %zero
+%b1 = OpLoad %uint %p0
+OpStore %w0 %b1
+%p1 = OpAccessChain %element %writable %zero %zero
+%b2 = OpLoad %uint %p1
+OpStore %scratch %a1
+%f1 = OpLoad %uint %scratch
+OpStore %scratch %b1
+%f2 = OpLoad %uint %scratch
+%i1 = OpLoad %uint %index
+%i2 = OpLoad %uint %index
+%s1 = OpIAdd %uint %a1 %a2
+%s2 = OpIAdd %uint %s1 %b1
+%s3 = OpIAdd %uint %s2 %b2
+%s4 = OpIAdd %uint %s3 %f1
+%s5 = OpIAdd %uint %s4 %f2
+%s6 = OpIAdd %uint %s5 %i1
+%s7 = OpIAdd %uint %s6 %i2
+OpStore %w0 %s7
+OpReturn
+OpFunctionEnd
+)", spv::OpLoad, 6u, 8u},
+        {"atomic and switch uses", numberingModuleHeader(R"(OpDecorate %counter DescriptorSet 0
+OpDecorate %counter Binding 0
+)") + R"(%counter = OpVariable %blockPointer StorageBuffer
+%main = OpFunction %void None %function
+%entry = OpLabel
+%lane = OpLoad %uint %index
+%p1 = OpAccessChain %element %counter %zero %zero
+%r1 = OpAtomicIAdd %uint %p1 %one %zero %one
+%p2 = OpAccessChain %element %counter %zero %zero
+%r2 = OpAtomicIAdd %uint %p2 %one %zero %one
+%s1 = OpBitwiseAnd %uint %lane %three
+%o1 = OpAccessChain %element %counter %zero %one
+OpStore %o1 %s1
+%s2 = OpBitwiseAnd %uint %lane %three
+OpSelectionMerge %merge None
+OpSwitch %s2 %merge 0 %case0 1 %case1
+%case0 = OpLabel
+OpStore %o1 %r1
+OpBranch %merge
+%case1 = OpLabel
+OpStore %o1 %r2
+OpBranch %merge
+%merge = OpLabel
+OpReturn
+OpFunctionEnd
+)", spv::OpAccessChain, 2u, 3u},
+    };
+    for (const auto& item : cases) {
+        const std::string label = std::string("value numbering of ") + item.name;
+        const auto expected = numbering ? item.count : item.unnumbered;
+        try {
+            const auto words = assemble(item.source);
+            static_cast<void>(ShaderRecompiler::ValidateAndOptimizeSpirv(words, Vulkan11, Spirv13, false, false));
+            const auto specialized = ShaderRecompiler::SpecializeSpirv(words);
+            static_cast<void>(ShaderRecompiler::ValidateAndOptimizeSpirv(specialized, Vulkan11, Spirv13, false, false));
+            check(opcodeCount(specialized, item.op) == expected, label + ": kept " + std::to_string(opcodeCount(specialized, item.op)) + " instructions where " + std::to_string(expected) + " were expected");
+            check(opcodeCount(specialized, spv::OpCopyObject) == 0u, label + ": left a copy");
+            check(ShaderRecompiler::SpecializeSpirv(specialized) == specialized, label + ": specialization is not stable");
+        } catch (const std::exception& error) {
+            check(false, label + ": " + error.what());
+        }
+    }
+}
 }
 
 int main() {
@@ -1052,6 +1216,7 @@ int main() {
     testSharedBooleanConstantsKeepTheirValues();
     testSpecializedPrivateCompositeTableLoad();
     testBallotsMergedIntoOneBlockShareOneBallot(optimizationEnabled);
+    testValueNumberingKeepsModulesValid();
     if (failures != 0) {
         std::fprintf(stderr, "%d optimizer check(s) failed\n", failures);
         return 1;
