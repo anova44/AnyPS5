@@ -178,10 +178,58 @@ OpenSummary Pack::Open() {
     std::lock_guard appendLock(appendMutex);
     std::error_code error;
     std::filesystem::create_directories(path.parent_path(), error);
-    const JournalFileLock fileLock(lockPath);
-    auto summary = openLocked(fileLock.Held());
+    auto summary = openLocked(false);
+    summary.locked = true;
+    const auto size = fileSize();
+    bool valid = false;
+    std::uint64_t known = 0;
+    {
+        std::shared_lock lock(indexMutex);
+        valid = headerValid;
+        known = validBytes;
+    }
+    if (!size.has_value() || (valid ? *size != known : *size != 0u)) {
+        const JournalFileLock fileLock(lockPath);
+        if (!fileLock.Held()) {
+            summary.locked = false;
+        } else if (const auto current = fileSize(); !valid || !current.has_value() || *current < known) {
+            summary = openLocked(true);
+        } else {
+            OpenSummary tail;
+            scanLocked(known, *current, true, tail);
+            summary.damaged += tail.damaged;
+            summary.otherKeys += tail.otherKeys;
+            summary.cutBytes += tail.cutBytes;
+            summary.records = Records();
+            summary.bytes = Bytes();
+        }
+    }
     summary.scanMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
     return summary;
+}
+
+std::optional<std::uint64_t> Pack::fileSize() const {
+    std::error_code error;
+    const bool exists = std::filesystem::exists(path, error);
+    if (error) return std::nullopt;
+    if (!exists) return std::uint64_t{0};
+    const auto size = std::filesystem::file_size(path, error);
+    if (error) return std::nullopt;
+    return size;
+}
+
+void Pack::catchUp() {
+    const auto size = fileSize();
+    bool valid = false;
+    std::uint64_t known = 0;
+    {
+        std::shared_lock lock(indexMutex);
+        valid = headerValid;
+        known = validBytes;
+    }
+    if (!valid || !size.has_value() || *size <= known) return;
+    OpenSummary ignored;
+    scanLocked(known, *size, false, ignored);
 }
 
 OpenSummary Pack::openLocked(bool exclusive) {
@@ -226,6 +274,7 @@ OpenSummary Pack::openLocked(bool exclusive) {
 
 void Pack::scanLocked(std::uint64_t from, std::uint64_t size, bool exclusive, OpenSummary& summary) {
     std::uint64_t cursor = from;
+    std::uint64_t skipped = 0;
     std::vector<std::pair<IndexKey, Entry>> found;
     {
         std::ifstream file(path, std::ios::binary);
@@ -241,16 +290,14 @@ void Pack::scanLocked(std::uint64_t from, std::uint64_t size, bool exclusive, Op
             payload.resize(static_cast<std::size_t>(header.payloadBytes));
             if (!file.read(reinterpret_cast<char*>(payload.data()), static_cast<std::streamsize>(payload.size()))) break;
             if (!file.seekg(static_cast<std::streamoff>(end))) break;
-            cursor = end;
-            if (ShaderRecompiler::HashBytes(payload) != header.payloadHash) {
-                ++summary.damaged;
-                continue;
-            }
-            const auto record = DecodePayload(payload, false);
+            const auto record = ShaderRecompiler::HashBytes(payload) == header.payloadHash ? DecodePayload(payload, false) : std::nullopt;
             if (!record.has_value()) {
-                ++summary.damaged;
+                if (!exclusive) break;
+                ++skipped;
+                cursor = end;
                 continue;
             }
+            cursor = end;
             if (record->globalKey != globalKey) {
                 ++summary.otherKeys;
                 continue;
@@ -258,7 +305,8 @@ void Pack::scanLocked(std::uint64_t from, std::uint64_t size, bool exclusive, Op
             found.push_back({{record->identity, record->pipelineKey}, {payloadOffset, header.payloadBytes, header.payloadHash}});
         }
     }
-    damaged.fetch_add(summary.damaged, std::memory_order_relaxed);
+    summary.damaged += skipped;
+    damaged.fetch_add(skipped, std::memory_order_relaxed);
     if (cursor < size && exclusive) {
         std::error_code error;
         std::filesystem::resize_file(path, cursor, error);
@@ -313,6 +361,7 @@ AppendOutcome Pack::Append(const Record& record, bool replace, std::uint64_t* wr
     std::lock_guard appendLock(appendMutex);
     std::error_code error;
     std::filesystem::create_directories(path.parent_path(), error);
+    catchUp();
     const JournalFileLock fileLock(lockPath);
     if (!fileLock.Held()) return AppendOutcome::Failed;
     error.clear();

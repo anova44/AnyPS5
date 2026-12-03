@@ -1,14 +1,18 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineBinaryPack.hpp"
 #include "prx/libSceAgcDriver/Graphics/src/JournalFile.hpp"
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -261,6 +265,36 @@ void ForeignFilesAndCap(const std::filesystem::path& directory) {
 
 }
 
+void OpenWhileLocked(const std::filesystem::path& directory) {
+    const auto path = directory / "locked.pack";
+    const auto global = KeyOf(9u, 32u);
+    {
+        Binaries::Pack writer(path, global, Unlimited);
+        static_cast<void>(writer.Open());
+        for (std::uint64_t seed = 0; seed < 4u; ++seed) Require(writer.Append(Sample(seed, global), false) == Binaries::AppendOutcome::Written, "a record was not written");
+    }
+    auto lockPath = path;
+    lockPath += ".lock";
+    std::optional<AgcDriver::Graphics::JournalFileLock> held;
+    held.emplace(lockPath);
+    Require(held->Held(), "the test could not take the pack's lock file");
+    Binaries::Pack reader(path, global, Unlimited);
+    Binaries::OpenSummary summary;
+    std::atomic<bool> opened{false};
+    std::thread opener([&] {
+        summary = reader.Open();
+        opened.store(true);
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!opened.load() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const bool openedWhileHeld = opened.load();
+    held.reset();
+    opener.join();
+    Require(openedWhileHeld, "opening a pack with no unfinished record waited for its lock file, so another process's scan or append stalls the thread that opens it");
+    Require(summary.records == 4u && summary.cutBytes == 0u && summary.locked && reader.Find(Sample(3, global).identity, Sample(3, global).pipelineKey) == Sample(3, global), "a pack opened while another holder had its lock file did not index its records");
+    std::puts("pipeline binary pack open: a whole pack is scanned without its lock file, which is taken only to cut an unfinished record");
+}
+
 int main() {
     try {
         const auto directory = std::filesystem::temp_directory_path() / ("aps5-pipeline-binary-pack-" + std::to_string(std::random_device{}()));
@@ -279,6 +313,7 @@ int main() {
         GlobalKeyRefused(directory);
         IndexLookup(directory);
         ForeignFilesAndCap(directory);
+        OpenWhileLocked(directory);
         std::puts("pipeline binary pack tests passed");
         return 0;
     } catch (const std::exception& error) {

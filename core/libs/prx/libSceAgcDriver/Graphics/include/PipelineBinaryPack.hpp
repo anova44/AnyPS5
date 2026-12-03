@@ -104,6 +104,8 @@ private:
 
     OpenSummary openLocked(bool exclusive);
     void scanLocked(std::uint64_t from, std::uint64_t size, bool exclusive, OpenSummary& summary);
+    void catchUp();
+    [[nodiscard]] std::optional<std::uint64_t> fileSize() const;
 
     std::filesystem::path path;
     std::filesystem::path lockPath;
