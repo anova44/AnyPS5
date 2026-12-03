@@ -14303,6 +14303,10 @@ void verifyGuardedNullPointers() {
     const auto samePipeline = [](const RecompileResult& left, const RecompileResult& right) {
         return left.variantId == right.variantId && left.specializationId == right.specializationId && left.PipelineVariantId() == right.PipelineVariantId() && left.spirv == right.spirv;
     };
+    const bool gate = PipelineSpecialization::SrtGuardGate();
+    const auto ungatedSibling = [](const RecompileResult& poisoned, const RecompileResult& clean) {
+        return poisoned.variantId == clean.variantId && poisoned.specializationId != clean.specializationId && poisoned.PipelineVariantId() != clean.PipelineVariantId() && !(poisoned.spirv == clean.spirv);
+    };
     const auto guardSites = [](const RecompileResult& result) {
         const auto words = result.spirv.Words();
         std::map<std::uint32_t, std::string> names;
@@ -14340,9 +14344,14 @@ void verifyGuardedNullPointers() {
     const auto validRegions = validMemory.Regions();
     branch.request.context.memory = validRegions;
     const auto validResult = Recompile(branch.request, *valid);
-    require(validResult->poisonedSrtReads == 0u && faultBinding(*validResult) && validResult->bdaAbiVersion == BdaAbi::Version, "guarded pointer: a guarded program has no fault buffer");
+    require(validResult->poisonedSrtReads == 0u && (gate || (faultBinding(*validResult) && validResult->bdaAbiVersion == BdaAbi::Version)), "guarded pointer: a guarded program has no fault buffer");
     const auto [branchCalls, branchStores, branchLatches] = guardSites(*validResult);
-    require(branchCalls == 0u && branchStores == 0u && branchLatches == 1u, "guarded pointer: a continuing guarded read must latch its first fault without overwriting the guard word or calling record_bda_fault");
+    require(branchCalls == 0u && branchStores == 0u && branchLatches == (gate ? 0u : 1u), gate ? "guarded pointer: a capture without poison kept the guard's latch" : "guarded pointer: a continuing guarded read must latch its first fault without overwriting the guard word or calling record_bda_fault");
+    ResourceCapture relabeled = *valid;
+    relabeled.snapshot.srtPoison.push_back({valid->plan->guardedSrtSlots[0], 0x2cu, 0u});
+    bool relabeledHit = false;
+    const auto relabeledResult = Recompile(branch.request, relabeled, &relabeledHit);
+    require(!relabeledHit && relabeledResult->poisonedSrtReads == 1u && (gate ? ungatedSibling(*relabeledResult, *validResult) : samePipeline(*relabeledResult, *validResult)), "guarded pointer: the result memo or a module key served the module of a capture without poison to a capture with poison");
 
     for (const auto pointer : {std::uint64_t{0}, unmapped}) {
         for (const auto condition : {1u, 0u}) {
@@ -14358,8 +14367,14 @@ void verifyGuardedNullPointers() {
             require(!RegionsTouch(regions, pointer, 4u) && RegionsCover(regions, root.data() + 6, 8u), "guarded pointer: the captured regions are wrong");
             branch.request.context.memory = regions;
             const auto result = Recompile(branch.request, *capture);
-            require(result->poisonedSrtReads == condition && faultBinding(*result) && result->bdaAbiVersion == BdaAbi::Version, "guarded pointer: the capture has the wrong poison count or no fault buffer");
-            require(samePipeline(*result, *validResult), "guarded pointer: poison changed the variant, the specialization or the module");
+            require(result->poisonedSrtReads == condition && ((gate && condition == 0u) || (faultBinding(*result) && result->bdaAbiVersion == BdaAbi::Version)), "guarded pointer: the capture has the wrong poison count or no fault buffer");
+            if (gate && condition != 0u) {
+                const auto [calls, stores, latches] = guardSites(*result);
+                require(calls == 0u && stores == 0u && latches == 1u, "guarded pointer: a poisoned capture lost the guard's latch");
+                require(ungatedSibling(*result, *validResult), "guarded pointer: a poisoned capture did not take its own module of the same variant");
+            } else {
+                require(samePipeline(*result, *validResult), "guarded pointer: poison changed the variant, the specialization or the module");
+            }
             const auto replay = Recompile(branch.request);
             require(replay.poisonedSrtReads == condition && samePipeline(replay, *result), "guarded pointer: a replay of the captured regions did not reproduce the poison");
             verifyResult(*result, replay);
@@ -14393,7 +14408,7 @@ void verifyGuardedNullPointers() {
         const auto regions = memory.Regions();
         below.request.context.memory = regions;
         const auto result = Recompile(below.request, *capture);
-        require(result->poisonedSrtReads == condition && faultBinding(*result), "guarded pointer: a read below a null pointer does not report through the fault buffer");
+        require(result->poisonedSrtReads == condition && ((gate && condition == 0u) || faultBinding(*result)), "guarded pointer: a read below a null pointer does not report through the fault buffer");
     }
     root[4] = 1u;
 
@@ -14428,9 +14443,16 @@ void verifyGuardedNullPointers() {
     chain.request.context.memory = mappedChainRegions;
     const auto mappedChainResult = Recompile(chain.request, *mappedChain);
     require(chainResult->poisonedSrtReads == 3u && nullChainResult->poisonedSrtReads == 1u && mappedChainResult->poisonedSrtReads == 0u, "guarded pointer: a chain result does not count its poisoned reads");
+    const auto chainGuards = mappedChain->plan->guardedSrtSlots.size();
     const auto [chainCalls, chainStores, chainLatches] = guardSites(*mappedChainResult);
-    require(chainCalls == 0u && chainStores == 0u && chainLatches == mappedChain->plan->guardedSrtSlots.size(), "guarded pointer: a continuing chain must latch once per guard without overwriting the guard word or calling record_bda_fault");
-    require(samePipeline(*chainResult, *mappedChainResult) && samePipeline(*nullChainResult, *mappedChainResult), "guarded pointer: a chain's poison changed the variant, the specialization or the module");
+    require(chainCalls == 0u && chainStores == 0u && chainLatches == (gate ? 0u : chainGuards), gate ? "guarded pointer: a chain without poison kept its guards' latches" : "guarded pointer: a continuing chain must latch once per guard without overwriting the guard word or calling record_bda_fault");
+    const auto [poisonedChainCalls, poisonedChainStores, poisonedChainLatches] = guardSites(*chainResult);
+    require(poisonedChainCalls == 0u && poisonedChainStores == 0u && poisonedChainLatches == chainGuards, "guarded pointer: a poisoned chain must latch once per guard without overwriting the guard word or calling record_bda_fault");
+    if (gate) {
+        require(samePipeline(*chainResult, *nullChainResult) && ungatedSibling(*chainResult, *mappedChainResult), "guarded pointer: poisoned chains do not share one module of the variant apart from the chain without poison");
+    } else {
+        require(samePipeline(*chainResult, *mappedChainResult) && samePipeline(*nullChainResult, *mappedChainResult), "guarded pointer: a chain's poison changed the variant, the specialization or the module");
+    }
 
     const auto poisonedWords = [](const ResourceCapture& capture, std::uint32_t pc, std::uint64_t base) {
         std::vector<std::uint64_t> addresses;
@@ -14464,7 +14486,7 @@ void verifyGuardedNullPointers() {
         descriptor.request.context.memory = regions;
         const auto result = Recompile(descriptor.request, *capture);
         require(result->poisonedSrtReads == 4u && faultBinding(*result) && result->bdaAbiVersion == BdaAbi::Version, "guarded pointer: a capture with a poisoned V# does not report through the fault buffer");
-        require(samePipeline(*result, *zeroResult), "guarded pointer: a V# zeroed by poison and a V# read as zeros take different variants, specializations or modules");
+        require(gate ? ungatedSibling(*result, *zeroResult) : samePipeline(*result, *zeroResult), gate ? "guarded pointer: a V# zeroed by poison did not take its own module of the variant of a V# read as zeros" : "guarded pointer: a V# zeroed by poison and a V# read as zeros take different variants, specializations or modules");
         const auto replay = Recompile(descriptor.request);
         require(replay.poisonedSrtReads == 4u && samePipeline(replay, *result), "guarded pointer: a replay did not reproduce the poisoned V#");
     }
@@ -14497,7 +14519,7 @@ void verifyGuardedNullPointers() {
         const auto regions = memory.Regions();
         vertex.request.context.memory = regions;
         const auto result = Recompile(vertex.request, *capture);
-        require(result->poisonedSrtReads == guard * 4u && faultBinding(*result) && !result->spirv.empty(), "guarded pointer: a vertex capture has the wrong poison count or no fault buffer");
+        require(result->poisonedSrtReads == guard * 4u && ((gate && guard == 0u) || faultBinding(*result)) && !result->spirv.empty(), "guarded pointer: a vertex capture has the wrong poison count or no fault buffer");
 #if ANYPS5_ENABLE_SPIRV_TOOLS
         static_cast<void>(ValidateAndOptimizeSpirv(result->spirv, vertex.request.target.vulkanVersion, vertex.request.target.spirvVersion));
 #endif
@@ -16835,7 +16857,8 @@ int main(int argc, char** argv) {
         const auto guardedRegions = guarded.Regions();
         request.context.memory = guardedRegions;
         const auto poisonedVertex = Recompile(request, *poisoned);
-        require(poisonedVertex->poisonedSrtReads == 1u && poisonedVertex->bdaAbiVersion == BdaAbi::Version && poisonedVertex->PipelineVariantId() == first.PipelineVariantId() && std::any_of(poisonedVertex->bindings.begin(), poisonedVertex->bindings.end(), [](const DescriptorBinding& binding) { return binding.role == DescriptorRole::FaultBuffer; }), "a vertex shader reading through a null nested pointer has no fault buffer or another variant");
+        const bool poisonedPipeline = PipelineSpecialization::SrtGuardGate() ? poisonedVertex->variantId == first.variantId && poisonedVertex->PipelineVariantId() != first.PipelineVariantId() : poisonedVertex->PipelineVariantId() == first.PipelineVariantId();
+        require(poisonedVertex->poisonedSrtReads == 1u && poisonedVertex->bdaAbiVersion == BdaAbi::Version && poisonedPipeline && std::any_of(poisonedVertex->bindings.begin(), poisonedVertex->bindings.end(), [](const DescriptorBinding& binding) { return binding.role == DescriptorRole::FaultBuffer; }), "a vertex shader reading through a null nested pointer has no fault buffer or another variant");
         request.context.memory = {};
         const std::array<std::uint32_t, 2> nullUserData{};
         request.context.userData = nullUserData;

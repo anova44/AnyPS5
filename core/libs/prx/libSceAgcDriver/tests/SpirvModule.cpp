@@ -1501,6 +1501,7 @@ struct IdentityCase {
     std::optional<std::uint32_t> constant;
     std::uint32_t same = 0;
     const char* what = "";
+    bool gated = false;
 };
 
 std::vector<std::uint32_t> identicalOperandsModule(std::vector<IdentityCase>& cases, std::uint32_t& compared) {
@@ -1555,7 +1556,7 @@ std::vector<std::uint32_t> identicalOperandsModule(std::vector<IdentityCase>& ca
         cases.push_back({outputs[index], item.constant, item.keepsOperand ? operand : 0u, item.what});
     }
     f.Store(andFalse, f.Value(spv::OpLogicalAnd, f.typeBool, {predicate, falsehood}));
-    cases.push_back({andFalse, 0u, 0u, "x && false did not fold to false"});
+    cases.push_back({andFalse, 0u, 0u, "x && false did not fold to false", true});
     f.Store(orTrue, f.Value(spv::OpLogicalOr, f.typeBool, {truth, predicate}));
     cases.push_back({orTrue, 1u, 0u, "true || x did not fold to true"});
     const auto real = f.Value(spv::OpBitcast, f.typeFloat, {lane});
@@ -1574,7 +1575,8 @@ void testIdenticalOperandsFold() {
     const bool numbering = SpirvValueNumbering();
     for (const auto& item : cases) {
         const auto stored = storedValue(specialized, item.output);
-        if (!numbering) check(stored != 0u && !constants.contains(stored) && stored != item.same, "without value numbering an operation on two identical operands or on a true or false operand was folded");
+        if (!numbering && item.gated && PipelineSpecialization::SrtGuardGate()) check(constants.contains(stored) && constants.at(stored) == 0u, "without value numbering but with the SRT guard gate a LogicalAnd with a false operand did not fold to false");
+        else if (!numbering) check(stored != 0u && !constants.contains(stored) && stored != item.same, "without value numbering an operation on two identical operands or on a true or false operand was folded");
         else if (item.constant.has_value()) check(constants.contains(stored) && constants.at(stored) == *item.constant, item.what);
         else check(stored == item.same, item.what);
     }
@@ -2231,6 +2233,72 @@ void testRequiredConstantsKeepFunctionsApart() {
     check(countOf(specialized, spv::OpFunctionParameter) == 0u, "a struct member index became a function parameter");
 }
 
+std::vector<std::uint32_t> guardedReadModule(bool gated, std::uint32_t gateValue, bool gateFirst) {
+    SpirvModule module;
+    module.EmitCapability(spv::CapabilityShader);
+    const auto typeVoid = module.Type(spv::OpTypeVoid);
+    const auto typeBool = module.Type(spv::OpTypeBool);
+    const auto typeU32 = module.Type(spv::OpTypeInt, 32u, 0u);
+    const auto zero = module.Constant(spv::OpConstant, typeU32, 0u);
+    const auto one = module.Constant(spv::OpConstant, typeU32, 1u);
+    const auto gate = module.Constant(spv::OpConstant, typeU32, gateValue);
+    const auto typePrivatePtr = module.Type(spv::OpTypePointer, spv::StorageClassPrivate, typeU32);
+    const auto typeFunction = module.Type(spv::OpTypeFunction, typeVoid);
+    const auto flags = module.DefineGlobalVariable(typePrivatePtr, spv::StorageClassPrivate);
+    const auto latch = module.DefineGlobalVariable(typePrivatePtr, spv::StorageClassPrivate);
+    const auto mainId = module.AllocateId();
+    module.AddFunction(spv::OpFunction, typeVoid, mainId, spv::FunctionControlMaskNone, typeFunction);
+    module.AddFunction(spv::OpLabel, module.AllocateId());
+    const auto flag = module.AllocateId();
+    const auto flagged = module.AllocateId();
+    const auto then = module.AllocateId();
+    const auto merge = module.AllocateId();
+    const auto record = module.AllocateId();
+    module.AddFunction(spv::OpLoad, typeU32, flag, flags);
+    module.AddFunction(spv::OpINotEqual, typeBool, flagged, flag, zero);
+    auto poisoned = flagged;
+    if (gated) {
+        const auto live = module.AllocateId();
+        poisoned = module.AllocateId();
+        module.AddFunction(spv::OpINotEqual, typeBool, live, gate, zero);
+        module.AddFunction(spv::OpLogicalAnd, typeBool, poisoned, gateFirst ? live : flagged, gateFirst ? flagged : live);
+    }
+    module.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlMaskNone);
+    module.AddFunction(spv::OpBranchConditional, poisoned, then, merge);
+    module.AddFunction(spv::OpLabel, then);
+    module.AddFunction(spv::OpISub, typeU32, record, flag, one);
+    module.AddFunction(spv::OpStore, latch, record);
+    module.AddFunction(spv::OpBranch, merge);
+    module.AddFunction(spv::OpLabel, merge);
+    module.AddFunction(spv::OpReturn);
+    module.AddFunction(spv::OpFunctionEnd);
+    return ShaderRecompiler::SpecializeSpirv(module.Finalize());
+}
+
+void testFalseLogicalAndRemovesItsGuard() {
+    const auto ungated = opcodeCounts(guardedReadModule(false, 1u, false));
+    const auto count = [](const std::map<std::uint32_t, std::size_t>& counts, std::uint32_t op) {
+        const auto found = counts.find(op);
+        return found == counts.end() ? std::size_t{0} : found->second;
+    };
+    check(count(ungated, spv::OpBranchConditional) == 1u && count(ungated, spv::OpStore) == 1u && count(ungated, spv::OpLoad) == 1u, "the ungated guard lost its flag load, branch or latch");
+    for (const bool gateFirst : {false, true}) {
+        const auto live = guardedReadModule(true, 1u, gateFirst);
+        check(opcodeCounts(live) == ungated, "a live guard gate left another module shape than the ungated guard");
+        const auto conditional = instructionsOf(live, spv::OpBranchConditional);
+        const auto compare = instructionsOf(live, spv::OpINotEqual);
+        check(conditional.size() == 1u && compare.size() == 1u && conditional[0][1] == compare[0][2], "a live guard gate does not branch on the flag test alone");
+        const auto dead = opcodeCounts(guardedReadModule(true, 0u, gateFirst));
+        if (!PipelineSpecialization::SrtGuardGate() && !SpirvValueNumbering()) {
+            check(count(dead, spv::OpLogicalAnd) == 1u && count(dead, spv::OpBranchConditional) == 1u && count(dead, spv::OpStore) == 1u, "without the SRT guard gate a LogicalAnd with a false operand was folded");
+            continue;
+        }
+        for (const auto op : {spv::OpLogicalAnd, spv::OpINotEqual, spv::OpLoad, spv::OpISub, spv::OpStore, spv::OpBranchConditional, spv::OpSelectionMerge}) {
+            check(count(dead, op) == 0u, gateFirst ? "a false gate on the left of LogicalAnd left part of the guard" : "a false gate on the right of LogicalAnd left part of the guard");
+        }
+    }
+}
+
 int main() {
     testNormalizedConstantsIgnoreDeadValuesAndDeclarationOrder();
     testNormalizedIdsStayBelowTheInputBound();
@@ -2252,6 +2320,7 @@ int main() {
     testPrivateCompositeTableLoadFolding();
     testSelectTreeOverSpecializedFormatFolds();
     testSpecializedIdentitiesFold();
+    testFalseLogicalAndRemovesItsGuard();
     testRepeatedTypesShareOneId();
     testOperandShapesDoNotCollide();
     testOperandKindsAgree();

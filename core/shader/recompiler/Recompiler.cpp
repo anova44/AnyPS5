@@ -1719,7 +1719,7 @@ std::string SpecializationConstantName(std::uint32_t id) {
         {BufferBase, "buffer", false}, {ImageBase, "image", false}, {VertexBase, "vertex", false}, {PushDataOffset, "push-data-offset", true}, {ExportBase, "export", false},
         {ExportPackingBase, "export-packing", false}, {DualSourceBlend, "dual-source-blend", true}, {PipelineSpecialization::RasterPrimitive, "raster-primitive", true}, {LayerExported, "layer-exported", true},
         {StencilReferenceOffset, "stencil-reference-offset", true}, {ReversedBlend, "reversed-blend", true}, {MeshLayerBase, "mesh-layer-base", true}, {MeshLayerCount, "mesh-layer-count", true},
-        {DepthRemapBase, "depth-remap", false}, {WorkgroupOffsetBase, "workgroup-offset", false}, {AtomicLockTableBase, "atomic-lock-table", false}, {HeapCountBase, "heap-count", false},
+        {DepthRemapBase, "depth-remap", false}, {WorkgroupOffsetBase, "workgroup-offset", false}, {AtomicLockTableBase, "atomic-lock-table", false}, {SrtGuardsLive, "srt-guards-live", true}, {HeapCountBase, "heap-count", false},
         {MipCountBase, "mip-count", false}, {StoreQuantizeBase, "store-quantize", false}, {DescriptorIndexBase, "descriptor-index", false}, {CompareBase, "compare", false},
         {FoldOffsetBase, "fold-offset", false}, {UnnormalizedBaseLevelBase, "unnormalized-base-level", false}, {MirrorUnnormalizedBase, "mirror-unnormalized", false}, {MinLodBase, "min-lod", false},
         {SamplerLodBiasBase, "sampler-lod-bias", false}, {GatherLodBase, "gather-lod", false}, {GatherLodBiasBase, "gather-lod-bias", false}, {GatherImageMinLodBase, "gather-image-min-lod", false},
@@ -2035,15 +2035,24 @@ void dumpFinalSpirv(const RecompileRequest& request, const RecompileResult& resu
     std::fprintf(stderr, "==== SPIR-V 0x%s written to %s\n", address, path);
 }
 
-bool declaresAtomicLockTable(std::span<const std::uint32_t> words) {
-    for (std::size_t cursor = 5; cursor < words.size();) {
+struct DeclaredSpecializations {
+    bool atomicLockTable = false;
+    bool srtGuardsLive = false;
+};
+
+DeclaredSpecializations declaredSpecializations(std::span<const std::uint32_t> words) {
+    DeclaredSpecializations declared;
+    for (std::size_t cursor = 5; cursor < words.size() && !(declared.atomicLockTable && declared.srtGuardsLive);) {
         const auto count = words[cursor] >> 16u;
         const auto op = static_cast<spv::Op>(words[cursor] & 0xffffu);
         if (count == 0u || op == spv::OpFunction) break;
-        if (op == spv::OpDecorate && count == 4u && cursor + 3u < words.size() && words[cursor + 2u] == spv::DecorationSpecId && PipelineSpecialization::IsAtomicLockTable(words[cursor + 3u])) return true;
+        if (op == spv::OpDecorate && count == 4u && cursor + 3u < words.size() && words[cursor + 2u] == spv::DecorationSpecId) {
+            declared.atomicLockTable = declared.atomicLockTable || PipelineSpecialization::IsAtomicLockTable(words[cursor + 3u]);
+            declared.srtGuardsLive = declared.srtGuardsLive || words[cursor + 3u] == PipelineSpecialization::SrtGuardsLive;
+        }
         cursor += count;
     }
-    return false;
+    return declared;
 }
 
 CompiledShaderArtifact artifactFields(const CompiledShaderArtifact& artifact) {
@@ -2091,7 +2100,7 @@ void appendDispatchSpecialization(RecompileResult& result, const CompiledShaderA
     if (stage == ShaderStage::Compute) {
         for (std::uint32_t component = 0; component < PipelineSpecialization::WorkgroupOffsetWords; ++component) result.specialization.push_back({PipelineSpecialization::WorkgroupOffsetBase + component, 0u});
     }
-    if (declaresAtomicLockTable(artifact.spirv.Words())) {
+    if (declaredSpecializations(artifact.spirv.Words()).atomicLockTable) {
         for (std::uint32_t word = 0; word < PipelineSpecialization::AtomicLockTableWords; ++word) result.specialization.push_back({PipelineSpecialization::AtomicLockTableBase + word, 0u});
     }
 }
@@ -2205,7 +2214,9 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
             if (artifact.registrationModule) runtimeSelectors.at(input.location / RuntimeAbi::VertexSelectorsPerDword) |= (selectors & 0xfffu) << (input.location % RuntimeAbi::VertexSelectorsPerDword * 16u);
         }
     }
-    if (!plan->bindings.specialization.empty() || variant.bindings.layout.UsesPushData() || !artifact.vertexInputPatches.empty() || request.context.pixel || depthRemap || request.shader.stage == ShaderStage::Mesh || artifact.bindlessHeap) {
+    const auto declared = declaredSpecializations(artifact.spirv.Words());
+    if (declared.srtGuardsLive) moduleKey.push_back(snapshot.srtPoison.empty() ? 0u : 1u);
+    if (!plan->bindings.specialization.empty() || variant.bindings.layout.UsesPushData() || !artifact.vertexInputPatches.empty() || request.context.pixel || depthRemap || request.shader.stage == ShaderStage::Mesh || artifact.bindlessHeap || declared.srtGuardsLive) {
         {
             std::shared_lock lock(plan->mutex);
             if (const auto found = plan->modules.find(moduleKey); found != plan->modules.end()) entry = found->second;
@@ -2242,6 +2253,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
                     constants.push_back({first + 5u, kind});
                 }
             }
+            if (declared.srtGuardsLive) constants.push_back({PipelineSpecialization::SrtGuardsLive, moduleKey[index++]});
             return artifact.registrationModule && plan->bindings.specialization.empty() ? registrationModule(artifact.variantId, moduleKey, [&] { return specializeModule(variant.artifact, vertexClasses, constants, request.target, planCounter, share); }, planCounter) : specializeModule(variant.artifact, vertexClasses, constants, request.target, planCounter, share);
         };
         SharedSpirv built;
@@ -3118,6 +3130,7 @@ std::uint64_t snapshotHash(const RecompileRequest& request, const ResourceSnapsh
         mixWords(snapshot.flattenedSrt);
         mixWords(snapshot.userData);
     }
+    if (!snapshot.srtPoison.empty()) mix(1u);
     mix(static_cast<std::uint64_t>(snapshot.uniformFill.kind));
     mix(snapshot.uniformFill.resource);
     for (const auto stride : snapshot.uniformFill.groupStride) mix(stride);

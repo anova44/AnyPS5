@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 
 namespace ShaderRecompiler {
 
@@ -50,6 +51,7 @@ inline constexpr std::uint32_t WorkgroupOffsetBase = 8241u;
 inline constexpr std::uint32_t WorkgroupOffsetWords = 3u;
 inline constexpr std::uint32_t AtomicLockTableBase = 8244u;
 inline constexpr std::uint32_t AtomicLockTableWords = 2u;
+inline constexpr std::uint32_t SrtGuardsLive = 8246u;
 inline constexpr std::uint32_t HeapCountBase = 8256u;
 inline constexpr std::uint32_t MipCountBase = 8320u;
 inline constexpr std::uint32_t StoreQuantizeBase = 12288u;
@@ -101,6 +103,14 @@ inline constexpr bool IsNullImageGuard(std::uint32_t id) {
 inline bool SharedNullSlots(bool compute) {
     static const bool enabled = std::getenv("APS5_SHARED_NULL_SLOTS") != nullptr;
     return compute && enabled;
+}
+
+inline bool SrtGuardGate() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("APS5_SPIRV_SRT_GATE");
+        return value == nullptr || std::strcmp(value, "0") != 0;
+    }();
+    return enabled;
 }
 
 inline bool RuntimeBufferStride(bool compute) {

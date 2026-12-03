@@ -3,6 +3,7 @@
 #undef SPV_ENABLE_UTILITY_CODE
 #include "SpirvBackend/SpirvSpecialization.hpp"
 #include "SpirvInstructionOperands.hpp"
+#include "PipelineSpecialization.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -895,7 +896,7 @@ private:
 
 class Specialization {
 public:
-    explicit Specialization(std::span<const std::uint32_t> words) : arena(words.size()), numbering(SpirvValueNumbering()), cleanup(CfgCleanupEnabled()), hoisting(UniformHoistingEnabled()), parameters(cleanup && ConstantParametersEnabled()) {
+    explicit Specialization(std::span<const std::uint32_t> words) : arena(words.size()), numbering(SpirvValueNumbering()), srtGate(PipelineSpecialization::SrtGuardGate()), cleanup(CfgCleanupEnabled()), hoisting(UniformHoistingEnabled()), parameters(cleanup && ConstantParametersEnabled()) {
         if (words.size() < 5u || words[0] != spv::MagicNumber) throw std::runtime_error("invalid prepared SPIR-V header");
         header.assign(words.begin(), words.begin() + 5);
         bound = header[3];
@@ -1193,6 +1194,7 @@ private:
         const auto left = value(instruction[3]);
         const auto right = value(instruction[4]);
         if (op == spv::OpLogicalAnd && ((left && *left == 0u) || (right && *right == 0u))) return 0u;
+        if (!numbering) return std::nullopt;
         if (op == spv::OpLogicalOr && ((left && *left != 0u) || (right && *right != 0u))) return 1u;
         if (instruction[3] != instruction[4] || undefined.contains(instruction[3])) return std::nullopt;
         switch (op) {
@@ -1391,7 +1393,7 @@ private:
             }
             if (op == spv::OpCopyObject && values.contains(instruction.at(2))) continue;
             auto result = EvaluatedOp(op) ? evaluate(instruction, constPointers) : std::nullopt;
-            if (!result && numbering && IdentityConstantOp(op)) result = identityConstant(op, instruction);
+            if (!result && (numbering || srtGate) && IdentityConstantOp(op)) result = identityConstant(op, instruction);
             if (!result) continue;
             const auto type = types.at(instruction[1]);
             const auto bits = type.width == 32u ? *result : *result & ((1u << type.width) - 1u);
@@ -3215,6 +3217,7 @@ private:
     IdSet opaqueTypes;
     IdSet undefined;
     bool numbering = true;
+    bool srtGate = true;
     bool cleanup = true;
     bool hoisting = true;
     bool parameters = true;

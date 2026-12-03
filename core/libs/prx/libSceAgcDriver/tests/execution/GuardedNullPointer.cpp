@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/DispatchCache.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ShaderMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "Optimization/ResourceProgram.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
 #include "tests/TemporaryFile.hpp"
@@ -127,6 +128,7 @@ struct Outcome {
     std::uint64_t variantId = 0;
     std::uint64_t pipelineVariantId = 0;
     std::uint32_t poisoned = 0;
+    bool srtPoisoned = false;
     bool cacheable = false;
 };
 
@@ -164,6 +166,7 @@ Outcome Run(AgcDriver::VulkanDevice& device, const std::array<std::uint32_t, Cod
     outcome.variantId = result->variantId;
     outcome.pipelineVariantId = result->PipelineVariantId();
     outcome.poisoned = result->poisonedSrtReads;
+    outcome.srtPoisoned = !capture->snapshot.srtPoison.empty();
     outcome.cacheable = AgcDriver::DriverDetail::CacheableResult(*result);
     StderrCapture log;
     try {
@@ -176,6 +179,11 @@ Outcome Run(AgcDriver::VulkanDevice& device, const std::array<std::uint32_t, Cod
     outcome.log = log.Finish();
     outcome.words.assign(Output.begin(), Output.end());
     return outcome;
+}
+
+bool SamePoisonPipeline(const Outcome& left, const Outcome& right) {
+    const bool apart = ShaderRecompiler::PipelineSpecialization::SrtGuardGate() && left.srtPoisoned != right.srtPoisoned;
+    return left.variantId == right.variantId && (left.pipelineVariantId == right.pipelineVariantId) != apart;
 }
 
 bool Faulted(const Outcome& outcome) {
@@ -255,12 +263,12 @@ void RunTests(AgcDriver::VulkanDevice& device) {
     Require(!Faulted(skippedNull) && skippedNull.poisoned == 0u && skippedNull.cacheable, "guarded pointer: a null pointer behind a branch that skips its read faulted, was poisoned or left the caches:\n" + skippedNull.log);
     RequireWords(skippedNull, 0u, 0u, "guarded pointer: a skipped read through a null pointer");
     const auto takenNull = Run(device, BranchCode, 0u, 1u);
-    Require(takenNull.pipelineVariantId == skippedNull.pipelineVariantId && takenNull.pipelineVariantId == taken.pipelineVariantId && takenNull.variantId == taken.variantId, "guarded pointer: the poison or the branch condition changed the pipeline variant");
+    Require(SamePoisonPipeline(takenNull, skippedNull) && SamePoisonPipeline(takenNull, taken) && SamePoisonPipeline(skippedNull, taken), "guarded pointer: the branch condition changed the pipeline variant, or the poison changed it other than through the guard gate");
     Require(Faulted(takenNull) && takenNull.log.find(Fault(0u, 0x2cu)) != std::string::npos && takenNull.log.find("reason=1") != std::string::npos, "guarded pointer: a read through a null pointer that runs did not fault at its pc and address:\n" + takenNull.log);
     Require(std::all_of(takenNull.words.begin(), takenNull.words.end(), [](std::uint32_t word) { return word == 0u || word == 0xdeadbeefu; }), "guarded pointer: a faulting read did not return zero");
     const auto takenUnmapped = Run(device, BranchCode, unmapped, 1u);
     Require(Faulted(takenUnmapped) && takenUnmapped.log.find(Fault(unmapped, 0x2cu)) != std::string::npos, "guarded pointer: a read through an unmapped pointer that runs did not fault at its address:\n" + takenUnmapped.log);
-    Require(takenUnmapped.pipelineVariantId == taken.pipelineVariantId, "guarded pointer: an unmapped pointer changed the pipeline variant");
+    Require(SamePoisonPipeline(takenUnmapped, taken) && SamePoisonPipeline(takenUnmapped, takenNull), "guarded pointer: an unmapped pointer changed the pipeline variant other than through the guard gate");
 
     const auto twoGuards = Run(device, TwoGuardCode, 0u, 0u, 2u, unmapped);
     const bool nullRecord = twoGuards.log.find(Fault(0u, 0x2cu)) != std::string::npos;
@@ -280,7 +288,7 @@ void RunTests(AgcDriver::VulkanDevice& device) {
     RequireWords(emptyMapped, 0u, 0u, "guarded pointer: a mapped pointer read with an empty EXEC");
     const auto emptyNull = Run(device, EmptyExecCode, 0u, 0u);
     Require(Faulted(emptyNull) && emptyNull.log.find(Fault(0u, 0x34u)) != std::string::npos, "guarded pointer: a null pointer read that runs with an empty EXEC did not fault:\n" + emptyNull.log);
-    Require(noLanes.pipelineVariantId == someLanes.pipelineVariantId && oneLane.pipelineVariantId == someLanes.pipelineVariantId && emptyNull.pipelineVariantId == emptyMapped.pipelineVariantId, "guarded pointer: the poison changed an EXEC program's pipeline variant");
+    Require(SamePoisonPipeline(noLanes, someLanes) && SamePoisonPipeline(oneLane, someLanes) && SamePoisonPipeline(emptyNull, emptyMapped), "guarded pointer: the poison changed an EXEC program's pipeline variant other than through the guard gate");
 
     const auto chainSkipped = Run(device, ChainCode, 0u, 0u);
     Require(chainSkipped.poisoned == 2u && Faulted(chainSkipped) && chainSkipped.log.find(Fault(0u, 0x24u)) != std::string::npos, "guarded pointer: a pointer read through a null pointer, used only by a skipped read, did not fault at its own pc:\n" + chainSkipped.log);
@@ -288,7 +296,7 @@ void RunTests(AgcDriver::VulkanDevice& device) {
     Require(Faulted(chainTaken) && chainTaken.log.find(Fault(0u, 0x24u)) != std::string::npos, "guarded pointer: a read through a pointer read through a null pointer did not fault at the first read:\n" + chainTaken.log);
     Indirect[0] = valid;
     const auto chainMapped = Run(device, ChainCode, static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Indirect.data())), 1u);
-    Require(!Faulted(chainMapped) && chainMapped.poisoned == 0u && chainMapped.cacheable && chainMapped.pipelineVariantId == chainTaken.pipelineVariantId && chainSkipped.pipelineVariantId == chainTaken.pipelineVariantId, "guarded pointer: a chain's poison changed its pipeline variant, or a mapped chain faulted:\n" + chainMapped.log);
+    Require(!Faulted(chainMapped) && chainMapped.poisoned == 0u && chainMapped.cacheable && SamePoisonPipeline(chainMapped, chainTaken) && SamePoisonPipeline(chainSkipped, chainTaken), "guarded pointer: a chain's poison changed its pipeline variant other than through the guard gate, or a mapped chain faulted:\n" + chainMapped.log);
     RequireWords(chainMapped, Lanes, Payload, "guarded pointer: a read through a mapped pointer chain");
 
     Table = {0u, 0u, 0u, 0u, static_cast<std::uint32_t>(valid), static_cast<std::uint32_t>((valid >> 32u) & 0xffffu), static_cast<std::uint32_t>(sizeof(Data)), 0x30027facu};
@@ -300,12 +308,12 @@ void RunTests(AgcDriver::VulkanDevice& device) {
     Require(!Faulted(descriptorSkipped) && descriptorSkipped.poisoned == 0u && descriptorSkipped.cacheable, "guarded pointer: a V# behind a branch that skips its null pointer faulted, was poisoned or left the caches:\n" + descriptorSkipped.log);
     RequireWords(descriptorSkipped, 0u, 0u, "guarded pointer: a skipped V# load through a null pointer");
     const auto descriptorNull = Run(device, DescriptorCode, 0u, 1u);
-    Require(descriptorNull.pipelineVariantId == descriptorSkipped.pipelineVariantId && Faulted(descriptorNull) && descriptorNull.log.find(Fault(0x10u, 0x2cu)) != std::string::npos, "guarded pointer: a V# load through a null pointer that runs did not fault at its pc and address:\n" + descriptorNull.log);
+    Require(SamePoisonPipeline(descriptorNull, descriptorSkipped) && Faulted(descriptorNull) && descriptorNull.log.find(Fault(0x10u, 0x2cu)) != std::string::npos, "guarded pointer: a V# load through a null pointer that runs did not fault at its pc and address:\n" + descriptorNull.log);
     const auto descriptorUnmapped = Run(device, DescriptorCode, unmapped, 1u);
-    Require(descriptorUnmapped.pipelineVariantId == descriptorNull.pipelineVariantId && Faulted(descriptorUnmapped) && descriptorUnmapped.log.find(Fault(unmapped + 0x10u, 0x2cu)) != std::string::npos, "guarded pointer: a V# load through an unmapped pointer that runs did not fault at its address:\n" + descriptorUnmapped.log);
+    Require(SamePoisonPipeline(descriptorUnmapped, descriptorNull) && Faulted(descriptorUnmapped) && descriptorUnmapped.log.find(Fault(unmapped + 0x10u, 0x2cu)) != std::string::npos, "guarded pointer: a V# load through an unmapped pointer that runs did not fault at its address:\n" + descriptorUnmapped.log);
     Table = {};
     const auto descriptorZero = Run(device, DescriptorCode, table, 1u);
-    Require(!Faulted(descriptorZero) && descriptorZero.poisoned == 0u && descriptorZero.cacheable && descriptorZero.pipelineVariantId == descriptorNull.pipelineVariantId, "guarded pointer: a zero V# read from mapped memory faulted, or its pipeline variant differs from a V# zeroed by poison:\n" + descriptorZero.log);
+    Require(!Faulted(descriptorZero) && descriptorZero.poisoned == 0u && descriptorZero.cacheable && SamePoisonPipeline(descriptorZero, descriptorNull) && SamePoisonPipeline(descriptorZero, descriptorSkipped), "guarded pointer: a zero V# read from mapped memory faulted, or its pipeline variant differs from a V# zeroed by poison other than through the guard gate:\n" + descriptorZero.log);
     RequireWords(descriptorZero, Lanes, 0u, "guarded pointer: a buffer read through a zero V#");
 
 #ifdef _WIN32

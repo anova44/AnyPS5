@@ -2389,6 +2389,7 @@ void verifyTraceSwitchKeepsKey(const char* self) {
 void verifySpecializationConstantNames() {
     using namespace PipelineSpecialization;
     require(SpecializationConstantName(MeshLayerCount) == "mesh-layer-count", "the mesh layer count constant was not named");
+    require(SpecializationConstantName(SrtGuardsLive) == "srt-guards-live" && SpecializationConstantName(AtomicLockTableBase + 1u) == "atomic-lock-table[1]", "the SRT guard gate was traced as " + SpecializationConstantName(SrtGuardsLive));
     require(SpecializationConstantName(GatherImageShapeBase + 1u) == "gather-image-shape[1]", "a gather image shape constant was not named");
     require(SpecializationConstantName(StorageReadBase + 1u) == "storage-read[1]", "a storage read constant was traced as " + SpecializationConstantName(StorageReadBase + 1u));
     require(SpecializationConstantName(NormalizedImageBase) == "normalized-image[0]", "a normalized image constant was not named");

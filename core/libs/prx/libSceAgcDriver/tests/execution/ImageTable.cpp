@@ -1525,7 +1525,7 @@ void RunGuardedTableTests(AgcDriver::VulkanDevice& device) {
     Srt[29] = 0u;
     const auto poisoned = Run(device, GuardedTableCode, 1, Lanes, 64);
     Require((BindlessHeap() || poisoned.imageTableCount != 0u) && poisoned.imageTableFaults == 0u && poisoned.poisonedSrtReads == 1u && !poisoned.cacheable, "image table guard: a poisoned nested read was not captured or stayed cacheable");
-    Require(poisoned.artifactId == mapped.artifactId && poisoned.variantId == mapped.variantId, "image table guard: a poisoned nested read changed the pipeline");
+    Require(poisoned.artifactId == mapped.artifactId && (poisoned.variantId == mapped.variantId) != ShaderRecompiler::PipelineSpecialization::SrtGuardGate(), "image table guard: a poisoned nested read changed the artifact, kept the gated pipeline or, without the guard gate, changed the pipeline");
     Require(poisoned.log.find("BDA access failed") != std::string::npos && poisoned.log.find("address=0x0 instruction=0x24 bytes=4") != std::string::npos, "image table guard: a valid table suppressed the nested read's completion fault:\n" + poisoned.log);
     SetClassRecords();
 }

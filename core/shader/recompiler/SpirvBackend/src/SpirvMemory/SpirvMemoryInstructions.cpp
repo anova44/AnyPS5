@@ -3,6 +3,7 @@
 #include "SpirvBackend/SpirvEmitterInstructions.hpp"
 #include "SpirvBackend/SpirvMemory/SpirvSubgroup.hpp"
 #include "SpirvBackend/SpirvBufferFormat.hpp"
+#include "PipelineSpecialization.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "RdnaDecoder/DiagnosticSink.hpp"
 #include <spirv/unified1/spirv.hpp>
@@ -1727,7 +1728,14 @@ std::uint32_t EmitReadConst(SpirvValueEmitContext& ctx, const IrValue& inst) {
             };
             const auto guard = static_cast<std::uint32_t>(found - guarded.begin());
             const auto flag = load(ConstantU32(state, resources.srtGuardOffset + guard));
-            const auto poisoned = Binary(state, spv::OpINotEqual, TypeBool(state), flag, ConstantU32(state, 0u));
+            const auto zero = ConstantU32(state, 0u);
+            const auto flagged = Binary(state, spv::OpINotEqual, TypeBool(state), flag, zero);
+            auto poisoned = flagged;
+            if (PipelineSpecialization::SrtGuardGate() && !state.registrationModules) {
+                const auto gate = state.module.SpecializationConstant(u32, PipelineSpecialization::SrtGuardsLive, 1u);
+                const auto live = Binary(state, spv::OpINotEqual, TypeBool(state), gate, zero);
+                poisoned = Binary(state, spv::OpLogicalAnd, TypeBool(state), flagged, live);
+            }
             const auto records = resources.srtGuardOffset + static_cast<std::uint32_t>(guarded.size());
             if (records + 3u * guarded.size() >= (1u << BdaAbi::SrtGuardStageShift)) {
                 ctx.Fail(inst, "has more guarded SRT records than the fault buffer's guard word can name");
