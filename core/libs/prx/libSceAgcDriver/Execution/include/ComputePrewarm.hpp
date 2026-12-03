@@ -108,6 +108,7 @@ struct ImportSummary {
     std::uint64_t specializedEntries = 0;
     std::uint64_t variantEntries = 0;
     std::uint64_t laterVersions = 0;
+    bool inManifest = false;
 };
 
 [[nodiscard]] std::optional<ImportSummary> ImportVersionFolder(const std::filesystem::path& folder, const std::filesystem::path& manifest, const ShaderRecompiler::SpirvTarget* computeTarget32, const ShaderRecompiler::SpirvTarget* computeTarget64);

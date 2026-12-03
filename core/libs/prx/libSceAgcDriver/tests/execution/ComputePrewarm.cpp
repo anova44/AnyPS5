@@ -421,6 +421,7 @@ void ImportTest(const std::filesystem::path& directory) {
     const auto manifest = directory / "imported.manifest";
     const auto summary = AgcDriver::ComputePrewarm::ImportVersionFolder(ShaderRecompiler::ShaderDiskCache::EntryDirectory(), manifest, &target32, &target64);
     Require(summary.has_value() && summary->sourceVersion == ShaderRecompiler::ShaderDiskCache::SourceVersion() && summary->journalPipelines == 1u && summary->linkedPipelines == 1u && summary->programRecords >= 1u, "the version folder was not imported: " + (summary.has_value() ? std::to_string(summary->journalPipelines) + " journaled, " + std::to_string(summary->linkedPipelines) + " linked, " + std::to_string(summary->specializedEntries) + " specialized entries, " + std::to_string(summary->variantEntries) + " variant entries, " + std::to_string(summary->programRecords) + " programs, " + std::to_string(summary->programsUnparsed) + " unparsed" : std::string("no journal")));
+    Require(!summary->inManifest, "a version whose pipelines the manifest did not hold was reported as held by it");
     const auto imported = Manifest::Read(manifest);
     const auto pipeline = std::ranges::find_if(imported.pipelines, [&](const Manifest::PipelineRecord& record) { return record.key == key; });
     Require(pipeline != imported.pipelines.end(), "the import did not attribute the journaled pipeline to its program");
@@ -432,6 +433,10 @@ void ImportTest(const std::filesystem::path& directory) {
     Require(AgcDriver::ComputePrewarm::KeyOf(rebuilt.request) == key, "the rebuilt request has another program key");
     const auto again = AgcDriver::ComputePrewarm::ImportVersionFolder(ShaderRecompiler::ShaderDiskCache::EntryDirectory(), manifest, &target32, &target64);
     Require(again.has_value() && again->pipelineRecords == 0u && Manifest::Read(manifest).pipelines.size() == imported.pipelines.size(), "a second import of the same folder wrote its records again");
+    Require(again->inManifest && again->journalPipelines == 1u, "a second import of the same folder was not reported as a version whose pipelines the manifest already holds");
+    const auto liveBytes = Manifest::Read(Manifest::DefaultPath()).validBytes;
+    const auto recordedHere = AgcDriver::ComputePrewarm::ImportVersionFolder(ShaderRecompiler::ShaderDiskCache::EntryDirectory(), Manifest::DefaultPath(), &target32, &target64);
+    Require(recordedHere.has_value() && recordedHere->inManifest && recordedHere->pipelineRecords == 0u && Manifest::Read(Manifest::DefaultPath()).validBytes == liveBytes, "the folder of a version whose dispatches the manifest recorded was imported, or not reported as held by the manifest");
     const auto version = ShaderRecompiler::ShaderDiskCache::SourceVersion();
     const auto folder = ShaderRecompiler::ShaderDiskCache::EntryDirectory();
     std::error_code error;
@@ -461,7 +466,7 @@ void ImportTest(const std::filesystem::path& directory) {
 
 std::string ImportDescription(const std::optional<AgcDriver::ComputePrewarm::ImportSummary>& summary) {
     if (!summary.has_value()) return "no journal";
-    return std::to_string(summary->journalPipelines) + " journaled, " + std::to_string(summary->linkedPipelines) + " linked, " + std::to_string(summary->specializedEntries) + " specialized entries, " + std::to_string(summary->variantEntries) + " variant entries, " + std::to_string(summary->pipelineRecords) + " pipeline records, " + std::to_string(summary->programRecords) + " programs, " + std::to_string(summary->programsUnparsed) + " unparsed";
+    return std::to_string(summary->journalPipelines) + " journaled, " + std::to_string(summary->linkedPipelines) + " linked, " + std::to_string(summary->specializedEntries) + " specialized entries, " + std::to_string(summary->variantEntries) + " variant entries, " + std::to_string(summary->pipelineRecords) + " pipeline records, " + std::to_string(summary->programRecords) + " programs, " + std::to_string(summary->programsUnparsed) + " unparsed" + (summary->inManifest ? ", already in the manifest" : "");
 }
 
 void WriteFormatFolder(const std::filesystem::path& source, const std::filesystem::path& folder, std::uint32_t headerFormat, std::uint32_t keyFormat) {
@@ -518,12 +523,12 @@ void ImportEarlierFormatTest(const std::filesystem::path& directory) {
         const auto folder = directory / ("format-" + std::to_string(format));
         WriteFormatFolder(source, folder, format, format);
         const auto refused = AgcDriver::ComputePrewarm::ImportVersionFolder(folder, refusedManifest, &target32, &target64);
-        Require(refused.has_value() && refused->journalPipelines == 1u && refused->specializedEntries == 0u && refused->variantEntries == 0u && refused->pipelineRecords == 0u, "entries of format " + std::to_string(format) + " were imported: " + ImportDescription(refused));
+        Require(refused.has_value() && refused->journalPipelines == 1u && refused->specializedEntries == 0u && refused->variantEntries == 0u && refused->pipelineRecords == 0u && !refused->inManifest, "entries of format " + std::to_string(format) + " were imported: " + ImportDescription(refused));
     }
     const auto mixedFolder = directory / "format-mixed";
     WriteFormatFolder(source, mixedFolder, DiskCache::OldestForeignFormatVersion, DiskCache::FormatVersion);
     const auto mixed = AgcDriver::ComputePrewarm::ImportVersionFolder(mixedFolder, refusedManifest, &target32, &target64);
-    Require(mixed.has_value() && mixed->specializedEntries != 0u && mixed->variantEntries == 0u && mixed->pipelineRecords == 0u, "variant entries whose key names another format than their header were imported: " + ImportDescription(mixed));
+    Require(mixed.has_value() && mixed->specializedEntries != 0u && mixed->variantEntries == 0u && mixed->pipelineRecords == 0u && !mixed->inManifest, "variant entries whose key names another format than their header were imported: " + ImportDescription(mixed));
     std::error_code error;
     Require(!std::filesystem::exists(refusedManifest, error), "an import that gave no pipeline records wrote to the manifest");
     const auto manifest = directory / "earlier-format.manifest";
@@ -531,7 +536,7 @@ void ImportEarlierFormatTest(const std::filesystem::path& directory) {
     const auto folder = directory / "format-oldest";
     WriteFormatFolder(source, folder, DiskCache::OldestForeignFormatVersion, DiskCache::OldestForeignFormatVersion);
     const auto summary = AgcDriver::ComputePrewarm::ImportVersionFolder(folder, manifest, &target32, &target64);
-    Require(summary.has_value() && summary->sourceVersion == version && summary->journalPipelines == 1u && summary->linkedPipelines == 1u && summary->specializedEntries != 0u && summary->variantEntries != 0u && summary->pipelineRecords != 0u && summary->programRecords != 0u && summary->programsUnparsed == 0u, "a version folder of the oldest readable format whose version the manifest records as imported without pipeline records was not imported: " + ImportDescription(summary));
+    Require(summary.has_value() && summary->sourceVersion == version && summary->journalPipelines == 1u && summary->linkedPipelines == 1u && summary->specializedEntries != 0u && summary->variantEntries != 0u && summary->pipelineRecords != 0u && summary->programRecords != 0u && summary->programsUnparsed == 0u && !summary->inManifest, "a version folder of the oldest readable format whose version the manifest records as imported without pipeline records was not imported: " + ImportDescription(summary));
     const auto imported = Manifest::Read(manifest);
     const auto pipeline = std::ranges::find_if(imported.pipelines, [&](const Manifest::PipelineRecord& record) { return record.key == key; });
     Require(pipeline != imported.pipelines.end(), "the import did not attribute the journaled pipeline to its program");
@@ -543,6 +548,7 @@ void ImportEarlierFormatTest(const std::filesystem::path& directory) {
     Require(AgcDriver::ComputePrewarm::KeyOf(rebuilt.request) == key, "the request rebuilt from the earlier format has another program key");
     const auto again = AgcDriver::ComputePrewarm::ImportVersionFolder(folder, manifest, &target32, &target64);
     Require(again.has_value() && again->pipelineRecords == 0u && Manifest::Read(manifest).validBytes == imported.validBytes, "a version whose pipeline records the manifest holds was imported again");
+    Require(again->inManifest, "a version whose pipeline records the manifest holds was not reported as held by it, so it reads like an empty import: " + ImportDescription(again));
     std::puts("compute prewarm import of an earlier format: entries of the oldest readable format whose artifact tails do not decode give the recorded pipeline and its program's request, a version recorded as imported without pipelines is imported again, and other formats and empty imports write nothing");
 }
 
@@ -566,7 +572,7 @@ void ImportWithoutComputeTest(const std::filesystem::path& directory) {
     const auto folder = directory / "without-compute";
     WriteFormatFolder(DiskCache::EntryDirectory(), folder, DiskCache::FormatVersion, DiskCache::FormatVersion);
     const auto withCompute = AgcDriver::ComputePrewarm::ImportVersionFolder(folder, directory / "with-compute.manifest", &target32, &target64);
-    Require(withCompute.has_value() && withCompute->journalPipelines == 1u && withCompute->specializedEntries != 0u && withCompute->variantEntries != 0u && withCompute->pipelineRecords != 0u, "the copied version folder was not imported with its whole journal: " + ImportDescription(withCompute));
+    Require(withCompute.has_value() && withCompute->journalPipelines == 1u && withCompute->specializedEntries != 0u && withCompute->variantEntries != 0u && withCompute->pipelineRecords != 0u && !withCompute->inManifest, "the copied version folder was not imported with its whole journal: " + ImportDescription(withCompute));
     std::vector<std::byte> journal;
     Require(ShaderRecompiler::ReadWholeFile(folder / "pipelines.journal", journal) && journal.size() > JournalHeaderBytes, "the copied journal holds no record");
     journal.resize(JournalHeaderBytes);
@@ -574,7 +580,7 @@ void ImportWithoutComputeTest(const std::filesystem::path& directory) {
     const auto manifest = directory / "without-compute.manifest";
     const auto summary = AgcDriver::ComputePrewarm::ImportVersionFolder(folder, manifest, &target32, &target64);
     Require(summary.has_value() && summary->sourceVersion == DiskCache::SourceVersion() && summary->journalPipelines == 0u, "a journal cut to its header was not read as a journal without compute pipelines: " + ImportDescription(summary));
-    Require(summary->specializedEntries == 0u && summary->variantEntries == 0u && summary->pipelineRecords == 0u, "the cache entries of a version folder that journaled no compute pipeline were read: " + ImportDescription(summary));
+    Require(summary->specializedEntries == 0u && summary->variantEntries == 0u && summary->pipelineRecords == 0u && !summary->inManifest, "the cache entries of a version folder that journaled no compute pipeline were read: " + ImportDescription(summary));
     std::error_code error;
     Require(!std::filesystem::exists(manifest, error), "the import of a version folder that journaled no compute pipeline wrote to the manifest");
     std::puts("compute prewarm import without compute pipelines: a version folder whose journal holds no compute pipeline is not scanned and writes nothing");

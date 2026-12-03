@@ -119,8 +119,8 @@ std::optional<ImportSummary> ImportVersionFolder(const std::filesystem::path& fo
     summary.sourceVersion = journal->sourceVersion;
     summary.journalPipelines = journaled.size();
     const auto existing = Manifest::Read(manifest, false);
-    if (std::ranges::any_of(existing.pipelines, [&](const Manifest::PipelineRecord& record) { return record.sourceVersion == summary.sourceVersion; })) return summary;
-    if (journaled.empty()) return summary;
+    summary.inManifest = std::ranges::any_of(existing.pipelines, [&](const Manifest::PipelineRecord& record) { return record.sourceVersion == summary.sourceVersion; });
+    if (summary.inManifest || journaled.empty()) return summary;
     std::unordered_map<ShaderRecompiler::SpirvContentHash, std::vector<SpecializedEntry>, ContentKey> specialized;
     std::unordered_map<ShaderRecompiler::SpirvContentHash, std::vector<std::size_t>, ContentKey> variantsByBase;
     std::vector<VariantEntry> variants;
