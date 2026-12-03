@@ -669,6 +669,66 @@ bool UniformHoistingEnabled() {
     return enabled;
 }
 
+bool ParameterOperand(const Instruction& instruction, std::size_t position) {
+    switch (Opcode(instruction)) {
+    case spv::OpStore:
+        return position == 2u;
+    case spv::OpReturnValue:
+        return position == 1u;
+    case spv::OpFunctionCall:
+        return position >= 4u;
+    case spv::OpPhi:
+        return position >= 3u && (position - 3u) % 2u == 0u;
+    case spv::OpCompositeInsert:
+        return position == 3u;
+    case spv::OpCompositeConstruct:
+    case spv::OpSelect:
+    case spv::OpIAdd:
+    case spv::OpISub:
+    case spv::OpIMul:
+    case spv::OpSNegate:
+    case spv::OpNot:
+    case spv::OpBitwiseAnd:
+    case spv::OpBitwiseOr:
+    case spv::OpBitwiseXor:
+    case spv::OpIEqual:
+    case spv::OpINotEqual:
+    case spv::OpUGreaterThan:
+    case spv::OpSGreaterThan:
+    case spv::OpUGreaterThanEqual:
+    case spv::OpSGreaterThanEqual:
+    case spv::OpULessThan:
+    case spv::OpSLessThan:
+    case spv::OpULessThanEqual:
+    case spv::OpSLessThanEqual:
+    case spv::OpLogicalEqual:
+    case spv::OpLogicalNotEqual:
+    case spv::OpLogicalOr:
+    case spv::OpLogicalAnd:
+    case spv::OpLogicalNot:
+    case spv::OpUConvert:
+    case spv::OpSConvert:
+    case spv::OpBitcast:
+    case spv::OpConvertUToF:
+    case spv::OpConvertSToF:
+    case spv::OpIAddCarry:
+    case spv::OpISubBorrow:
+    case spv::OpUMulExtended:
+    case spv::OpSMulExtended:
+        return position >= 3u;
+    default:
+        return false;
+    }
+}
+
+bool ConstantParametersEnabled() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("APS5_SPIRV_CONSTANT_PARAMETERS");
+        return text == nullptr || std::string_view(text) != "0";
+    }();
+    return enabled;
+}
+
 bool CfgCleanupEnabled() {
     static const bool enabled = [] {
         const char* text = std::getenv("APS5_SPIRV_CFG_CLEANUP");
@@ -711,6 +771,11 @@ public:
         limit = bound;
         words.assign((bound + 63u) / 64u, 0u);
     }
+    void Grow(std::size_t bound) {
+        if (bound <= limit) return;
+        limit = bound;
+        words.resize((bound + 63u) / 64u, 0u);
+    }
     std::size_t bound() const { return limit; }
     bool test(std::uint32_t id) const { return id < limit && ((words[id >> 6u] >> (id & 63u)) & 1u) != 0u; }
     bool set(std::uint32_t id) {
@@ -739,7 +804,12 @@ template <typename T>
 class IdTable {
 public:
     void Reset(std::size_t bound) {
-        if (items.size() != bound) std::vector<T, LazyAllocator<T>>(bound).swap(items);
+        if (items.size() != bound) {
+            std::vector<T, LazyAllocator<T>> fresh;
+            fresh.reserve(bound + bound / 64u + 64u);
+            fresh.resize(bound);
+            items.swap(fresh);
+        }
         present.Reset(bound);
         count = 0;
     }
@@ -776,6 +846,11 @@ public:
         items[id] = T{};
         --count;
     }
+    void Grow(std::size_t bound) {
+        if (bound <= items.size()) return;
+        items.resize(bound);
+        present.Grow(bound);
+    }
     std::size_t size() const { return count; }
     bool empty() const { return count == 0; }
     class Iterator {
@@ -807,6 +882,7 @@ private:
 class IdSet {
 public:
     void Reset(std::size_t bound) { present.Reset(bound); }
+    void Grow(std::size_t bound) { present.Grow(bound); }
     bool contains(std::uint32_t id) const { return present.test(id); }
     bool insert(std::uint32_t id) {
         if (id >= present.bound()) throw std::runtime_error("prepared SPIR-V id exceeds the module bound");
@@ -819,7 +895,7 @@ private:
 
 class Specialization {
 public:
-    explicit Specialization(std::span<const std::uint32_t> words) : arena(words.size()), numbering(SpirvValueNumbering()), cleanup(CfgCleanupEnabled()), hoisting(UniformHoistingEnabled()) {
+    explicit Specialization(std::span<const std::uint32_t> words) : arena(words.size()), numbering(SpirvValueNumbering()), cleanup(CfgCleanupEnabled()), hoisting(UniformHoistingEnabled()), parameters(cleanup && ConstantParametersEnabled()) {
         if (words.size() < 5u || words[0] != spv::MagicNumber) throw std::runtime_error("invalid prepared SPIR-V header");
         header.assign(words.begin(), words.begin() + 5);
         bound = header[3];
@@ -1351,7 +1427,7 @@ private:
         const auto* type = number != nullptr ? resultTypes.find(id) : nullptr;
         if (type == nullptr) return id;
         const auto found = canonical.find(CanonicalKey(*type, *number));
-        return found != canonical.end() ? found->second : id;
+        return found != canonical.end() && !decoratedResults.contains(found->second) ? found->second : id;
     }
 
     std::uint32_t switchLiteralWords(const Instruction& instruction) const {
@@ -2236,6 +2312,111 @@ private:
         return true;
     }
 
+    struct FunctionShape {
+        std::size_t first = 0;
+        std::size_t last = 0;
+        std::uint32_t id = 0;
+        std::size_t words = 0;
+        std::vector<std::uint64_t> shape;
+        std::vector<std::uint32_t> slots;
+        std::vector<std::uint32_t> locals;
+        std::vector<std::array<std::size_t, 3>> uses;
+    };
+
+    std::optional<FunctionShape> functionShape(std::size_t first, std::size_t last, const std::set<std::uint32_t>& unmergeable,
+                                               const std::vector<std::pair<std::uint32_t, std::size_t>>& decorations,
+                                               const std::unordered_map<std::uint32_t, std::uint32_t>& replaced) const {
+        constexpr std::uint64_t GlobalId = 1ull << 32u;
+        constexpr std::uint64_t LocalId = 2ull << 32u;
+        constexpr std::uint64_t Decoration = 3ull << 32u;
+        constexpr std::uint64_t Slot = 4ull << 32u;
+        FunctionShape result;
+        result.first = first;
+        result.last = last;
+        result.id = instructions[first].at(2);
+        std::unordered_map<std::uint32_t, std::uint32_t> ordinals;
+        for (auto index = first; index <= last; ++index) {
+            const auto& instruction = instructions[index];
+            if (instruction.empty()) continue;
+            result.words += instruction.size();
+            bool hasResult = false;
+            bool hasType = false;
+            spv::HasResultAndType(Opcode(instruction), &hasResult, &hasType);
+            if (!hasResult) continue;
+            const auto id = instruction.at(hasType ? 2u : 1u);
+            if (unmergeable.contains(id) || !ordinals.emplace(id, static_cast<std::uint32_t>(result.locals.size())).second) return std::nullopt;
+            result.locals.push_back(id);
+        }
+        std::unordered_map<std::uint32_t, std::uint32_t> slotOf;
+        auto& idPositions = shapePositions;
+        for (auto index = first; index <= last; ++index) {
+            const auto& instruction = instructions[index];
+            if (instruction.empty()) continue;
+            idPositions.assign(instruction.size(), 0u);
+            if (!VisitIdOperands(instruction, switchLiteralWords(instruction), [&](std::size_t position) { idPositions[position] = 1u; })) return std::nullopt;
+            bool hasResult = false;
+            bool hasType = false;
+            spv::HasResultAndType(Opcode(instruction), &hasResult, &hasType);
+            if (hasResult && (hasType ? 2u : 1u) < instruction.size()) idPositions[hasType ? 2u : 1u] = 1u;
+            result.shape.push_back(instruction[0]);
+            for (std::size_t position = 1; position < instruction.size(); ++position) {
+                const auto word = instruction[position];
+                if (idPositions[position] == 0u) {
+                    result.shape.push_back(word);
+                } else if (const auto found = ordinals.find(word); found != ordinals.end()) {
+                    result.shape.push_back(LocalId | found->second);
+                } else if (const auto merged = replaced.find(word); merged != replaced.end()) {
+                    result.shape.push_back(GlobalId | merged->second);
+                } else {
+                    const auto value = canonicalValue(word);
+                    if (parameters && !decoratedResults.contains(word) && values.contains(value) && ParameterOperand(instruction, position)) {
+                        const auto [slot, created] = slotOf.try_emplace(value, static_cast<std::uint32_t>(result.slots.size()));
+                        if (created) result.slots.push_back(value);
+                        result.uses.push_back({index, position, slot->second});
+                        result.shape.push_back(Slot | slot->second);
+                    } else {
+                        result.shape.push_back(GlobalId | value);
+                    }
+                }
+            }
+        }
+        for (const auto slot : result.slots) result.shape.push_back(GlobalId | resultTypes.at(slot));
+        std::vector<std::vector<std::uint32_t>> list;
+        for (std::size_t ordinal = 0; ordinal < result.locals.size(); ++ordinal) {
+            const auto local = result.locals[ordinal];
+            auto found = std::lower_bound(decorations.begin(), decorations.end(), local, [](const auto& entry, std::uint32_t id) { return entry.first < id; });
+            if (found == decorations.end() || found->first != local) continue;
+            list.clear();
+            for (; found != decorations.end() && found->first == local; ++found) list.emplace_back(instructions[found->second].begin() + 2, instructions[found->second].end());
+            std::sort(list.begin(), list.end());
+            for (const auto& decoration : list) {
+                result.shape.push_back(Decoration | ordinal);
+                result.shape.push_back(decoration.size());
+                result.shape.insert(result.shape.end(), decoration.begin(), decoration.end());
+            }
+        }
+        return result;
+    }
+
+    void growBound(std::uint32_t count) {
+        if (count > 0x3fffffu - bound) throw std::runtime_error("specialized SPIR-V has no free id for a function parameter");
+        bound += count;
+        header[3] = bound;
+        types.Grow(bound);
+        values.Grow(bound);
+        resultTypes.Grow(bound);
+        vectorTypes.Grow(bound);
+        removed.Grow(bound);
+        decoratedResults.Grow(bound);
+        aliases.Grow(bound);
+        compositeIndex.Grow(bound);
+        privateTables.Grow(bound);
+        invariantVariables.Grow(bound);
+        uniformSources.Grow(bound);
+        opaqueTypes.Grow(bound);
+        undefined.Grow(bound);
+    }
+
     bool mergeFunctions() {
         resetCanonicalMemo();
         duplicatesMerged = false;
@@ -2243,6 +2424,7 @@ private:
         std::vector<std::pair<std::uint32_t, std::size_t>> decorations;
         std::set<std::uint32_t> unmergeable;
         std::vector<std::pair<std::size_t, std::size_t>> functions;
+        std::unordered_map<std::uint32_t, std::size_t> calls;
         std::size_t begin = 0;
         for (std::size_t index = 0; index < instructions.size(); ++index) {
             const auto& instruction = instructions[index];
@@ -2252,89 +2434,148 @@ private:
             if (op == spv::OpDecorate && instruction.size() >= 2u) decorations.emplace_back(instruction[1], index);
             if ((op == spv::OpDecorateId || op == spv::OpDecorateString) && instruction.size() >= 2u) unmergeable.insert(instruction[1]);
             if (op == spv::OpGroupDecorate) unmergeable.insert(instruction.begin() + 2, instruction.end());
+            if (op == spv::OpFunctionCall && instruction.size() >= 4u) ++calls[instruction[3]];
             if (op == spv::OpFunction) begin = index;
             if (op == spv::OpFunctionEnd) functions.emplace_back(begin, index);
         }
         std::sort(decorations.begin(), decorations.end());
         std::map<std::vector<std::uint64_t>, std::uint32_t> kept;
+        std::map<std::vector<std::uint64_t>, std::vector<FunctionShape>> shapes;
         std::unordered_map<std::uint32_t, std::uint32_t> replaced;
         std::vector<std::pair<std::size_t, std::size_t>> duplicates;
-        constexpr std::uint64_t GlobalId = 1ull << 32u;
-        constexpr std::uint64_t LocalId = 2ull << 32u;
-        constexpr std::uint64_t Decoration = 3ull << 32u;
-        std::vector<std::uint8_t> idPositions;
-        std::vector<std::vector<std::uint32_t>> list;
         for (const auto& [first, last] : functions) {
             const auto function = instructions[first].at(2);
             if (entryPoints.contains(function) || decoratedResults.contains(function)) continue;
-            std::unordered_map<std::uint32_t, std::uint32_t> ordinals;
-            std::vector<std::uint32_t> locals;
-            bool mergeable = true;
-            for (auto index = first; index <= last && mergeable; ++index) {
-                const auto& instruction = instructions[index];
-                if (instruction.empty()) continue;
-                bool hasResult = false;
-                bool hasType = false;
-                spv::HasResultAndType(Opcode(instruction), &hasResult, &hasType);
-                if (!hasResult) continue;
-                const auto id = instruction.at(hasType ? 2u : 1u);
-                mergeable = !unmergeable.contains(id) && ordinals.emplace(id, static_cast<std::uint32_t>(locals.size())).second;
-                locals.push_back(id);
-            }
-            std::vector<std::uint64_t> key;
-            for (auto index = first; index <= last && mergeable; ++index) {
-                const auto& instruction = instructions[index];
-                if (instruction.empty()) continue;
-                idPositions.assign(instruction.size(), 0u);
-                mergeable = VisitIdOperands(instruction, switchLiteralWords(instruction), [&](std::size_t position) { idPositions[position] = 1u; });
-                bool hasResult = false;
-                bool hasType = false;
-                spv::HasResultAndType(Opcode(instruction), &hasResult, &hasType);
-                if (hasResult && (hasType ? 2u : 1u) < instruction.size()) idPositions[hasType ? 2u : 1u] = 1u;
-                key.push_back(instruction[0]);
-                for (std::size_t position = 1; position < instruction.size(); ++position) {
-                    const auto word = instruction[position];
-                    if (idPositions[position] == 0u) {
-                        key.push_back(word);
-                    } else if (const auto found = ordinals.find(word); found != ordinals.end()) {
-                        key.push_back(LocalId | found->second);
-                    } else {
-                        const auto merged = replaced.find(word);
-                        key.push_back(GlobalId | (merged != replaced.end() ? merged->second : canonicalValue(word)));
-                    }
-                }
-            }
-            if (!mergeable) continue;
-            for (std::size_t ordinal = 0; ordinal < locals.size(); ++ordinal) {
-                const auto local = locals[ordinal];
-                auto found = std::lower_bound(decorations.begin(), decorations.end(), local, [](const auto& entry, std::uint32_t id) { return entry.first < id; });
-                if (found == decorations.end() || found->first != local) continue;
-                list.clear();
-                for (; found != decorations.end() && found->first == local; ++found) list.emplace_back(instructions[found->second].begin() + 2, instructions[found->second].end());
-                std::sort(list.begin(), list.end());
-                for (const auto& decoration : list) {
-                    key.push_back(Decoration | ordinal);
-                    key.push_back(decoration.size());
-                    key.insert(key.end(), decoration.begin(), decoration.end());
-                }
-            }
+            auto shape = functionShape(first, last, unmergeable, decorations, replaced);
+            if (!shape) continue;
+            auto key = shape->shape;
+            for (const auto slot : shape->slots) key.push_back(slot);
             const auto [found, inserted] = kept.try_emplace(std::move(key), function);
-            if (inserted) continue;
-            replaced.emplace(function, found->second);
-            duplicates.emplace_back(first, last);
+            if (!inserted) {
+                replaced.emplace(function, found->second);
+                duplicates.emplace_back(first, last);
+                continue;
+            }
+            if (parameters && !shape->slots.empty()) shapes[shape->shape].push_back(std::move(*shape));
         }
-        if (duplicates.empty()) return false;
-        for (const auto& [first, last] : duplicates) {
+        const auto redirect = [&](const std::unordered_map<std::uint32_t, std::uint32_t>& targets) {
+            for (auto& instruction : instructions) {
+                if (Opcode(instruction) != spv::OpFunctionCall || instruction.size() < 4u) continue;
+                for (auto found = targets.find(instruction[3]); found != targets.end(); found = targets.find(instruction[3])) instruction[3] = found->second;
+            }
+        };
+        const auto erase = [&](std::size_t first, std::size_t last) {
             for (auto index = first; index <= last; ++index) {
                 if (const auto result = Result(instructions[index])) removed.insert(result);
                 instructions[index].clear();
             }
+        };
+        if (!duplicates.empty()) {
+            for (const auto& [first, last] : duplicates) erase(first, last);
+            redirect(replaced);
+            duplicatesMerged = true;
+            return true;
+        }
+        struct Merge {
+            std::vector<FunctionShape>* group;
+            std::vector<std::uint32_t> varying;
+        };
+        std::vector<Merge> merges;
+        std::uint32_t needed = 0;
+        for (auto& [shape, group] : shapes) {
+            if (group.size() < 2u) continue;
+            std::vector<std::uint32_t> varying;
+            for (std::uint32_t slot = 0; slot < group.front().slots.size(); ++slot) {
+                bool differs = false;
+                for (const auto& member : group) differs = differs || member.slots[slot] != group.front().slots[slot];
+                if (differs) varying.push_back(slot);
+            }
+            std::size_t saved = 0;
+            std::size_t sites = 0;
+            for (std::size_t member = 0; member < group.size(); ++member) {
+                if (member != 0u) saved += group[member].words;
+                if (const auto found = calls.find(group[member].id); found != calls.end()) sites += found->second;
+            }
+            std::size_t parameterCount = 0;
+            for (auto index = group.front().first; index <= group.front().last; ++index) parameterCount += Opcode(instructions[index]) == spv::OpFunctionParameter ? 1u : 0u;
+            const auto cost = varying.size() * 3u + 3u + parameterCount + varying.size() + sites * varying.size();
+            if (varying.empty() || saved <= cost) continue;
+            needed += static_cast<std::uint32_t>(varying.size()) + 1u;
+            merges.push_back({&group, std::move(varying)});
+        }
+        if (merges.empty()) return false;
+        auto next = bound;
+        growBound(needed);
+        std::vector<std::pair<std::size_t, std::vector<Instruction>>> insertions;
+        std::unordered_map<std::uint32_t, std::pair<std::uint32_t, const FunctionShape*>> callees;
+        for (auto& merge : merges) {
+            auto& group = *merge.group;
+            const auto& keptShape = group.front();
+            auto& function = instructions[keptShape.first];
+            std::vector<std::uint32_t> signature;
+            std::size_t parameterEnd = keptShape.first + 1u;
+            for (auto index = keptShape.first + 1u; index <= keptShape.last; ++index) {
+                if (instructions[index].empty()) continue;
+                if (Opcode(instructions[index]) != spv::OpFunctionParameter) break;
+                signature.push_back(instructions[index].at(1));
+                parameterEnd = index + 1u;
+            }
+            std::vector<std::uint32_t> added;
+            std::vector<Instruction> declared;
+            for (const auto slot : merge.varying) {
+                const auto type = resultTypes.at(keptShape.slots[slot]);
+                const auto parameter = next++;
+                resultTypes.emplace(parameter, type);
+                signature.push_back(type);
+                added.push_back(parameter);
+                declared.push_back(Make(spv::OpFunctionParameter, {type, parameter}));
+            }
+            std::uint32_t functionType = 0;
+            for (const auto& instruction : instructions) {
+                if (Opcode(instruction) != spv::OpTypeFunction || instruction.size() != signature.size() + 3u || instruction[2] != function.at(1)) continue;
+                if (std::equal(signature.begin(), signature.end(), instruction.begin() + 3)) functionType = instruction[1];
+            }
+            for (const auto& instruction : constants) {
+                if (Opcode(instruction) != spv::OpTypeFunction || instruction.size() != signature.size() + 3u || instruction[2] != function.at(1)) continue;
+                if (std::equal(signature.begin(), signature.end(), instruction.begin() + 3)) functionType = instruction[1];
+            }
+            if (functionType == 0u) {
+                functionType = next++;
+                Instruction type{(static_cast<std::uint32_t>(signature.size() + 3u) << 16u) | spv::OpTypeFunction, functionType, function.at(1)};
+                type.insert(type.end(), signature.begin(), signature.end());
+                constants.push_back(std::move(type));
+            }
+            function[4] = functionType;
+            std::vector<std::uint32_t> parameterOf(keptShape.slots.size(), 0u);
+            for (std::size_t index = 0; index < merge.varying.size(); ++index) parameterOf[merge.varying[index]] = added[index];
+            for (const auto& [index, position, slot] : keptShape.uses) {
+                if (parameterOf[slot] != 0u) instructions[index][position] = parameterOf[slot];
+            }
+            insertions.emplace_back(parameterEnd, std::move(declared));
+            for (const auto& member : group) callees.emplace(member.id, std::pair{keptShape.id, &member});
         }
         for (auto& instruction : instructions) {
             if (Opcode(instruction) != spv::OpFunctionCall || instruction.size() < 4u) continue;
-            for (auto found = replaced.find(instruction[3]); found != replaced.end(); found = replaced.find(instruction[3])) instruction[3] = found->second;
+            const auto found = callees.find(instruction[3]);
+            if (found == callees.end()) continue;
+            const auto& [target, member] = found->second;
+            const Merge* owner = nullptr;
+            for (const auto& merge : merges) {
+                if (merge.group->front().id == target) owner = &merge;
+            }
+            Instruction call(instruction.begin(), instruction.end());
+            call[3] = target;
+            for (const auto slot : owner->varying) call.push_back(member->slots[slot]);
+            call[0] = (static_cast<std::uint32_t>(call.size()) << 16u) | spv::OpFunctionCall;
+            instruction = std::move(call);
         }
-        duplicatesMerged = true;
+        for (const auto& merge : merges) {
+            for (std::size_t member = 1; member < merge.group->size(); ++member) erase((*merge.group)[member].first, (*merge.group)[member].last);
+        }
+        std::sort(insertions.begin(), insertions.end(), [](const auto& left, const auto& right) { return left.first > right.first; });
+        for (auto& [position, declared] : insertions) {
+            instructions.insert(instructions.begin() + static_cast<std::ptrdiff_t>(position), std::make_move_iterator(declared.begin()), std::make_move_iterator(declared.end()));
+        }
         return true;
     }
 
@@ -2976,6 +3217,7 @@ private:
     bool numbering = true;
     bool cleanup = true;
     bool hoisting = true;
+    bool parameters = true;
     bool duplicatesMerged = false;
     bool distinctTargets = false;
     bool independentFunctions = true;
@@ -2985,6 +3227,7 @@ private:
     std::vector<std::pair<std::size_t, std::size_t>> mergeRanges;
     std::vector<std::size_t> reorderedFunctions;
     bool blocksAbsorbed = false;
+    mutable std::vector<std::uint8_t> shapePositions;
     std::vector<std::uint8_t> numberedAt;
     bool pruneSettled = false;
     IdSet pruneConditions;

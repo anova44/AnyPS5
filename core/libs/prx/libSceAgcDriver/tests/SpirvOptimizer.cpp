@@ -1436,6 +1436,50 @@ OpFunctionEnd
         }
     }
 }
+
+void testConstantParametersKeepModulesValid() {
+    const std::string source = numberingModuleHeader("") + R"(%uintFunction = OpTypeFunction %uint
+%seven = OpConstant %uint 7
+%nine = OpConstant %uint 9
+%helperA = OpFunction %uint None %uintFunction
+%a = OpLabel
+%aLoad = OpLoad %uint %first
+%aSum = OpIAdd %uint %aLoad %seven
+%aMask = OpBitwiseXor %uint %aSum %ten
+OpReturnValue %aMask
+OpFunctionEnd
+%helperB = OpFunction %uint None %uintFunction
+%b = OpLabel
+%bLoad = OpLoad %uint %first
+%bSum = OpIAdd %uint %bLoad %nine
+%bMask = OpBitwiseXor %uint %bSum %ten
+OpReturnValue %bMask
+OpFunctionEnd
+%main = OpFunction %void None %function
+%entry = OpLabel
+%callA = OpFunctionCall %uint %helperA
+%callB = OpFunctionCall %uint %helperB
+%total = OpIAdd %uint %callA %callB
+OpStore %second %total
+OpReturn
+OpFunctionEnd
+)";
+    try {
+        const auto words = assemble(source);
+        static_cast<void>(ShaderRecompiler::ValidateAndOptimizeSpirv(words, Vulkan11, Spirv13, false, false));
+        const auto specialized = ShaderRecompiler::SpecializeSpirv(words);
+        static_cast<void>(ShaderRecompiler::ValidateAndOptimizeSpirv(specialized, Vulkan11, Spirv13, false, false));
+        if (switchedOn("APS5_SPIRV_CFG_CLEANUP") && switchedOn("APS5_SPIRV_CONSTANT_PARAMETERS")) {
+            check(opcodeCount(specialized, spv::OpFunction) == 2u, "functions that differ only in an addend were not merged");
+            check(opcodeCount(specialized, spv::OpFunctionParameter) == 1u, "the merged function does not take the addend as its one parameter");
+        } else {
+            check(opcodeCount(specialized, spv::OpFunction) == 3u && opcodeCount(specialized, spv::OpFunctionParameter) == 0u, "without constant parameters functions that differ only in an addend were merged");
+        }
+        check(ShaderRecompiler::SpecializeSpirv(specialized) == specialized, "constant parameter merging is not stable");
+    } catch (const std::exception& error) {
+        check(false, std::string("constant parameter merging: ") + error.what());
+    }
+}
 }
 
 int main() {
@@ -1461,6 +1505,7 @@ int main() {
     testValueNumberingKeepsModulesValid();
     testBlockCleanupKeepsModulesValid();
     testUniformHoistingKeepsModulesValid();
+    testConstantParametersKeepModulesValid();
     if (failures != 0) {
         std::fprintf(stderr, "%d optimizer check(s) failed\n", failures);
         return 1;

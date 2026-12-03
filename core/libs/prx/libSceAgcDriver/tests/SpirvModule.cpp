@@ -2174,6 +2174,63 @@ void testHoistingSeesBlocksMovedByMerging() {
     check(sums.size() == 1u && storedValue(specialized, outputs[0]) == sums[0][2] && storedValue(specialized, outputs[1]) == sums[0][2], "the arms do not store the hoisted sum");
 }
 
+std::vector<std::uint32_t> constantFunctionsModule(bool memberIndex) {
+    auto words = computeModule(80u, {
+        spirvOp(4, spv::OpConstant), 2u, 20u, 0u,
+        spirvOp(4, spv::OpConstant), 2u, 21u, 1u,
+        spirvOp(4, spv::OpConstant), 2u, 24u, 7u,
+        spirvOp(4, spv::OpConstant), 2u, 25u, 9u,
+        spirvOp(3, spv::OpTypeFunction), 22u, 2u,
+        spirvOp(4, spv::OpTypeStruct), 50u, 2u, 2u,
+        spirvOp(4, spv::OpTypePointer), 51u, spv::StorageClassPrivate, 50u,
+        spirvOp(4, spv::OpVariable), 51u, 52u, spv::StorageClassPrivate,
+    }, {
+        spirvOp(4, spv::OpFunctionCall), 2u, 12u, 30u,
+        spirvOp(4, spv::OpFunctionCall), 2u, 13u, 31u,
+        spirvOp(5, spv::OpIAdd), 2u, 14u, 12u, 13u,
+        spirvOp(3, spv::OpStore), 9u, 14u,
+    });
+    for (const auto& [function, label, address, value, constant] : std::array<std::array<std::uint32_t, 5>, 2>{{{30u, 32u, 33u, 34u, memberIndex ? 20u : 24u}, {31u, 35u, 36u, 37u, memberIndex ? 21u : 25u}}}) {
+        if (memberIndex) {
+            for (const auto word : {spirvOp(5, spv::OpFunction), 2u, function, 0u, 22u, spirvOp(2, spv::OpLabel), label, spirvOp(5, spv::OpAccessChain), 3u, address, 52u, constant,
+                     spirvOp(4, spv::OpLoad), 2u, value, address, spirvOp(2, spv::OpReturnValue), value, spirvOp(1, spv::OpFunctionEnd)}) words.push_back(word);
+        } else {
+            for (const auto word : {spirvOp(5, spv::OpFunction), 2u, function, 0u, 22u, spirvOp(2, spv::OpLabel), label, spirvOp(4, spv::OpLoad), 2u, address, 9u,
+                     spirvOp(5, spv::OpIAdd), 2u, value, address, constant, spirvOp(2, spv::OpReturnValue), value, spirvOp(1, spv::OpFunctionEnd)}) words.push_back(word);
+        }
+    }
+    return words;
+}
+
+void testConstantOnlyFunctionsMerge() {
+    const auto specialized = SpecializeSpirv(constantFunctionsModule(false));
+    std::set<std::uint32_t> functions;
+    for (const auto& function : instructionsOf(specialized, spv::OpFunction)) functions.insert(function[2]);
+    const auto parameters = instructionsOf(specialized, spv::OpFunctionParameter);
+    const auto calls = instructionsOf(specialized, spv::OpFunctionCall);
+    if (!switchedOn("APS5_SPIRV_CFG_CLEANUP") || !switchedOn("APS5_SPIRV_CONSTANT_PARAMETERS")) {
+        check(functions == std::set<std::uint32_t>{10u, 30u, 31u} && parameters.empty() && calls.size() == 2u && calls[0][3] == 30u && calls[1][3] == 31u, "without constant parameters functions that differ only in an addend were merged");
+        return;
+    }
+    const auto constants = scalarConstantsOf(specialized);
+    check(functions == std::set<std::uint32_t>{10u, 30u}, "functions that differ only in an addend were not merged into the first one");
+    check(parameters.size() == 1u, "the merged function does not take the addend as its one parameter");
+    const auto argument = [&](std::size_t call) { return calls.size() == 2u && calls[call].size() == 5u && constants.contains(calls[call][4]) ? constants.at(calls[call][4]) : 0u; };
+    check(calls.size() == 2u && calls[0][3] == 30u && calls[1][3] == 30u && argument(0) == 7u && argument(1) == 9u, "a call to a merged function does not pass the addend of the function it called");
+    bool added = false;
+    for (const auto& add : instructionsOf(specialized, spv::OpIAdd)) added |= parameters.size() == 1u && add[4] == parameters[0][2];
+    check(added, "the merged function does not add its parameter");
+    check(SpecializeSpirv(specialized) == specialized && SpecializeSpirv(constantFunctionsModule(false)) == specialized, "merging functions that differ in constants is not stable or not deterministic");
+}
+
+void testRequiredConstantsKeepFunctionsApart() {
+    const auto specialized = SpecializeSpirv(constantFunctionsModule(true));
+    std::set<std::uint32_t> functions;
+    for (const auto& function : instructionsOf(specialized, spv::OpFunction)) functions.insert(function[2]);
+    check(functions == std::set<std::uint32_t>{10u, 30u, 31u}, "functions that differ in a struct member index were merged");
+    check(countOf(specialized, spv::OpFunctionParameter) == 0u, "a struct member index became a function parameter");
+}
+
 int main() {
     testNormalizedConstantsIgnoreDeadValuesAndDeclarationOrder();
     testNormalizedIdsStayBelowTheInputBound();
@@ -2234,6 +2291,8 @@ int main() {
     testHoistingStaysOutOfLoops();
     testHoistingIsStable();
     testHoistingSeesBlocksMovedByMerging();
+    testConstantOnlyFunctionsMerge();
+    testRequiredConstantsKeepFunctionsApart();
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;
