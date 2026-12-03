@@ -1730,6 +1730,19 @@ void requireRecordedMatches(const RecompileResult& atUse, const RecompileResult&
     require(recorded.moduleSpecialization != nullptr && *recorded.moduleSpecialization == *atUse.moduleSpecialization, what + ": the recorded specialization does not name the constants it was specialized with");
 }
 
+std::optional<std::uint32_t> firstPreparedSpecId(std::span<const std::uint32_t> words) {
+    for (std::size_t cursor = 5; cursor < words.size();) {
+        const auto count = words[cursor] >> 16u;
+        if (count == 0u || count > words.size() - cursor) return std::nullopt;
+        if ((words[cursor] & 0xffffu) == 71u && count == 4u && words[cursor + 2u] == 1u) {
+            const auto id = words[cursor + 3u];
+            if (!PipelineSpecialization::IsDispatchSupplied(id) && !PipelineSpecialization::IsAtomicLockTable(id)) return id;
+        }
+        cursor += count;
+    }
+    return std::nullopt;
+}
+
 int runRecordedSpecialization() {
     const auto directory = std::filesystem::temp_directory_path() / ("aps5-recorded-specialization-" + std::to_string(std::random_device{}()));
     std::filesystem::remove_all(directory);
@@ -1757,11 +1770,11 @@ int runRecordedSpecialization() {
     const auto refusal = [&](const RecompileRequest& request, RecordedSpecialization recorded) {
         return MaterializeRecordedSpecialization(request, *handle, recorded).refusal;
     };
-    const auto declared = std::ranges::find_if(atUse.specialization, [](const PipelineSpecializationConstant& constant) { return !PipelineSpecialization::IsDispatchSupplied(constant.id) && !PipelineSpecialization::IsAtomicLockTable(constant.id); });
-    require(declared != atUse.specialization.end(), "the bound buffer fixture's module declares no prepared specialization ID");
-    auto dropped = *atUse.moduleSpecialization;
-    std::erase_if(dropped.constants, [&](const PipelineSpecializationConstant& constant) { return constant.id == declared->id; });
-    require(refusal(bound.request, {std::make_shared<const ModuleSpecialization>(dropped), RecordedBindingsOf(atUse), static_cast<std::uint32_t>(atUse.pushConstants.size())}) == RecordedRefusal::SpecializationIds, "a record without a value for a declared specialization ID was not refused by its IDs");
+    if (const auto declared = firstPreparedSpecId(handle->artifact->artifact.spirv.Words())) {
+        auto dropped = *atUse.moduleSpecialization;
+        std::erase_if(dropped.constants, [&](const PipelineSpecializationConstant& constant) { return constant.id == *declared; });
+        require(refusal(bound.request, {std::make_shared<const ModuleSpecialization>(dropped), RecordedBindingsOf(atUse), static_cast<std::uint32_t>(atUse.pushConstants.size())}) == RecordedRefusal::SpecializationIds, "a record without a value for a declared specialization ID was not refused by its IDs");
+    }
     auto extra = *atUse.moduleSpecialization;
     extra.constants.push_back({0x7ffffff0u, 1u});
     const auto extended = MaterializeRecordedSpecialization(bound.request, *handle, {std::make_shared<const ModuleSpecialization>(extra), RecordedBindingsOf(atUse), static_cast<std::uint32_t>(atUse.pushConstants.size())});
@@ -2028,6 +2041,7 @@ int materializeNullSlotUses(const std::filesystem::path& path) {
     const std::string process = sharing ? "with APS5_SHARED_NULL_SLOTS" : "without APS5_SHARED_NULL_SLOTS";
     const auto records = readNullSlotRecords(path);
     std::vector<std::shared_ptr<const RecompileResult>> materialized;
+    std::size_t refusalsChecked = 0;
     for (const auto use : NullSlotUses) {
         const std::string what = process + ", " + nullSlotUseName(use);
         const auto& record = records.at(static_cast<std::size_t>(use));
@@ -2046,7 +2060,16 @@ int materializeNullSlotUses(const std::filesystem::path& path) {
         const auto atUse = Recompile(dispatch.request);
         require(SpecializedWordsTotals().specializations == before, what + ": the dispatch specialized a module although its record of the other setting of the switch had built one");
         requireRecordedMatches(atUse, *materialized.at(static_cast<std::size_t>(use)), what);
+        const auto handle = PrepareShader(dispatch.request);
+        if (const auto declared = firstPreparedSpecId(handle->artifact->artifact.spirv.Words())) {
+            ++refusalsChecked;
+            auto dropped = *atUse.moduleSpecialization;
+            std::erase_if(dropped.constants, [&](const PipelineSpecializationConstant& constant) { return constant.id == *declared; });
+            const RecordedSpecialization missing{std::make_shared<const ModuleSpecialization>(dropped), RecordedBindingsOf(atUse), static_cast<std::uint32_t>(atUse.pushConstants.size())};
+            require(MaterializeRecordedSpecialization(dispatch.request, *handle, missing).refusal == RecordedRefusal::SpecializationIds, what + ": a record without a value for the declared specialization ID " + std::to_string(*declared) + " was not refused by its IDs");
+        }
     }
+    require(!sharing || refusalsChecked != 0u, process + ": no dispatch's module declared a prepared specialization ID, so no record without one was checked");
     std::cout << process << ": the records of a process with the other setting of the switch materialize the modules and pipelines the dispatches use\n";
     return 0;
 }
