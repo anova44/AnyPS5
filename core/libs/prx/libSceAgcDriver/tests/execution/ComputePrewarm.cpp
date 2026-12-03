@@ -9,6 +9,7 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
+#include "../ForeignCacheEntryFixture.hpp"
 #include "../NarrowConstantStoreFixture.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include "ControlFlow/RequestSerializer.hpp"
@@ -458,6 +459,92 @@ void ImportTest(const std::filesystem::path& directory) {
     std::puts("compute prewarm import: a version folder's journal and cache entries give the recorded pipeline and its program's request, and the import ranks below versions used after it");
 }
 
+void WriteFormatFolder(const std::filesystem::path& source, const std::filesystem::path& folder, std::uint32_t headerFormat, std::uint32_t keyFormat) {
+    namespace Fixture = ForeignCacheEntryFixture;
+    std::vector<std::byte> journal;
+    Require(ShaderRecompiler::ReadWholeFile(source / "pipelines.journal", journal) && ShaderRecompiler::WriteFileAtomically(folder / "pipelines.journal", journal), "cannot copy the version folder's journal");
+    std::size_t variants = 0;
+    for (const auto& item : std::filesystem::directory_iterator(source)) {
+        const auto& path = item.path();
+        if (path.extension() != ".bin" || path.stem().string().size() != 32u) continue;
+        std::vector<std::byte> file;
+        Require(ShaderRecompiler::ReadWholeFile(path, file), "cannot read a cache entry");
+        auto entry = Fixture::Decode(file);
+        Require(entry.has_value() && entry->format == ShaderRecompiler::ShaderDiskCache::FormatVersion && Fixture::Encode(*entry) == file, "the hand encoding of the entry header, key, padding and payload is not the writer's");
+        if (ShaderRecompiler::ShaderDiskCache::ParseVariantKey(entry->key).has_value()) {
+            entry->payload = Fixture::ModuleWithCutTail(entry->payload);
+            Require(!entry->payload.empty(), "a variant entry has no artifact tail after its SPIR-V");
+            ShaderRecompiler::CompiledVariant decoded;
+            Require(ShaderRecompiler::ShaderDiskCache::DecodeEntry(Fixture::Encode(*entry), entry->key, decoded) == ShaderRecompiler::ShaderDiskCache::LoadStatus::Rejected, "an artifact whose tail was cut short decodes");
+            ++variants;
+        }
+        if (Fixture::KeyNamesFormat(entry->key)) Fixture::SetKeyFormat(entry->key, keyFormat);
+        entry->format = headerFormat;
+        Require(ShaderRecompiler::WriteFileAtomically(folder / path.filename(), Fixture::Encode(*entry)), "cannot write an entry of format " + std::to_string(headerFormat));
+    }
+    Require(variants != 0u, "the version folder holds no compiled variant entry");
+}
+
+void ImportEarlierFormatTest(const std::filesystem::path& directory) {
+    namespace DiskCache = ShaderRecompiler::ShaderDiskCache;
+    Block compute(BlockBytes);
+    const auto device = OpenVulkanTestDevice();
+    Require(device != nullptr, "the device could not be opened");
+    device->WaitForPipelineJournalReplay();
+    ComputeProgram program(*device, compute);
+    const auto handle = ShaderRecompiler::PrepareShader(program.request);
+    AgcDriver::ComputePrewarm::Offer(program.request, handle);
+    const auto atUse = ShaderRecompiler::Recompile(program.request);
+    Require(atUse.moduleSpecialization != nullptr, "the dispatch's result does not name the constants its module was specialized with");
+    Dispatch(*device, program, atUse, compute, "the recorded dispatch");
+    DiskCache::Flush();
+    AgcDriver::Graphics::FlushPipelineJournal();
+    AgcDriver::ComputePrewarm::Flush();
+    const auto key = AgcDriver::ComputePrewarm::KeyOf(program.request);
+    const auto live = Manifest::Read(Manifest::DefaultPath());
+    const auto recorded = std::ranges::find_if(live.pipelines, [&](const Manifest::PipelineRecord& record) { return record.key == key; });
+    Require(recorded != live.pipelines.end(), "the dispatch was not recorded in the manifest");
+    const auto version = DiskCache::SourceVersion();
+    const auto source = DiskCache::EntryDirectory();
+    const auto target32 = device->ComputeTarget(32u);
+    const auto target64 = device->ComputeTarget(64u);
+    const auto refusedManifest = directory / "refused.manifest";
+    const auto describe = [](const std::optional<AgcDriver::ComputePrewarm::ImportSummary>& summary) {
+        if (!summary.has_value()) return std::string("no journal");
+        return std::to_string(summary->journalPipelines) + " journaled, " + std::to_string(summary->linkedPipelines) + " linked, " + std::to_string(summary->specializedEntries) + " specialized entries, " + std::to_string(summary->variantEntries) + " variant entries, " + std::to_string(summary->pipelineRecords) + " pipeline records, " + std::to_string(summary->programRecords) + " programs, " + std::to_string(summary->programsUnparsed) + " unparsed";
+    };
+    for (const auto format : {DiskCache::OldestForeignFormatVersion - 1u, DiskCache::FormatVersion + 1u}) {
+        const auto folder = directory / ("format-" + std::to_string(format));
+        WriteFormatFolder(source, folder, format, format);
+        const auto refused = AgcDriver::ComputePrewarm::ImportVersionFolder(folder, refusedManifest, &target32, &target64);
+        Require(refused.has_value() && refused->journalPipelines == 1u && refused->specializedEntries == 0u && refused->variantEntries == 0u && refused->pipelineRecords == 0u, "entries of format " + std::to_string(format) + " were imported: " + describe(refused));
+    }
+    const auto mixedFolder = directory / "format-mixed";
+    WriteFormatFolder(source, mixedFolder, DiskCache::OldestForeignFormatVersion, DiskCache::FormatVersion);
+    const auto mixed = AgcDriver::ComputePrewarm::ImportVersionFolder(mixedFolder, refusedManifest, &target32, &target64);
+    Require(mixed.has_value() && mixed->specializedEntries != 0u && mixed->variantEntries == 0u && mixed->pipelineRecords == 0u, "variant entries whose key names another format than their header were imported: " + describe(mixed));
+    std::error_code error;
+    Require(!std::filesystem::exists(refusedManifest, error), "an import that gave no pipeline records wrote to the manifest");
+    const auto manifest = directory / "earlier-format.manifest";
+    Require(Manifest::Append(manifest, std::vector<Manifest::Record>{Manifest::Encode(Manifest::VersionRecord{version, Manifest::OriginImported, 0})}), "the manifest of an import that found no pipelines could not be written");
+    const auto folder = directory / "format-oldest";
+    WriteFormatFolder(source, folder, DiskCache::OldestForeignFormatVersion, DiskCache::OldestForeignFormatVersion);
+    const auto summary = AgcDriver::ComputePrewarm::ImportVersionFolder(folder, manifest, &target32, &target64);
+    Require(summary.has_value() && summary->sourceVersion == version && summary->journalPipelines == 1u && summary->linkedPipelines == 1u && summary->specializedEntries != 0u && summary->variantEntries != 0u && summary->pipelineRecords != 0u && summary->programRecords != 0u && summary->programsUnparsed == 0u, "a version folder of the oldest readable format whose version the manifest records as imported without pipeline records was not imported: " + describe(summary));
+    const auto imported = Manifest::Read(manifest);
+    const auto pipeline = std::ranges::find_if(imported.pipelines, [&](const Manifest::PipelineRecord& record) { return record.key == key; });
+    Require(pipeline != imported.pipelines.end(), "the import did not attribute the journaled pipeline to its program");
+    Require(pipeline->Specialized() == recorded->Specialized() && pipeline->classes == recorded->classes && pipeline->constants == recorded->constants && pipeline->bindings == recorded->bindings && pipeline->pushBytes == recorded->pushBytes && pipeline->identity == recorded->identity && pipeline->spirvWords == recorded->spirvWords, "the pipeline record imported from the earlier format differs from the one the dispatch recorded");
+    const auto rebuiltProgram = std::ranges::find_if(imported.programs, [&](const Manifest::ProgramRecord& record) { return record.key == key; });
+    Require(rebuiltProgram != imported.programs.end() && (rebuiltProgram->flags & Manifest::ProgramReconstructed) != 0u && !rebuiltProgram->request.empty(), "the import did not rebuild the program's request from the earlier format's key");
+    auto rebuilt = ShaderRecompiler::RequestSerializer{}.Deserialize(rebuiltProgram->request);
+    rebuilt.request.target = target32;
+    Require(AgcDriver::ComputePrewarm::KeyOf(rebuilt.request) == key, "the request rebuilt from the earlier format has another program key");
+    const auto again = AgcDriver::ComputePrewarm::ImportVersionFolder(folder, manifest, &target32, &target64);
+    Require(again.has_value() && again->pipelineRecords == 0u && Manifest::Read(manifest).validBytes == imported.validBytes, "a version whose pipeline records the manifest holds was imported again");
+    std::puts("compute prewarm import of an earlier format: entries of the oldest readable format whose artifact tails do not decode give the recorded pipeline and its program's request, a version recorded as imported without pipelines is imported again, and other formats and empty imports write nothing");
+}
+
 std::filesystem::path PipelineCacheFile() {
     char version[17];
     std::snprintf(version, sizeof(version), "%016llx", static_cast<unsigned long long>(ShaderRecompiler::ShaderDiskCache::SourceVersion()));
@@ -720,6 +807,7 @@ int main(int argc, char** argv) {
         else if (mode == "--predict") PredictTest(false);
         else if (mode == "--predict-current") PredictTest(true);
         else if (mode == "--import") ImportTest(directory);
+        else if (mode == "--import-earlier-format") ImportEarlierFormatTest(directory);
         else if (mode == "--precompile") PrecompileTest();
         else if (mode == "--milestones") MilestoneTest();
         else if (mode == "--precompile-until-present") PrecompileUntilPresentTest();

@@ -14,6 +14,7 @@
 #include "Optimization/SrtWalker/SrtTape.hpp"
 #include "IntermediateRepresentation/IrBlock.hpp"
 #include "tests/CommandLineArgument.hpp"
+#include "ForeignCacheEntryFixture.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -1921,6 +1922,83 @@ int runKeyParsers() {
     require(sawVariant && sawSpecialized, "the compute fixture did not store a variant entry and a specialized entry");
     removeCacheDirectory(directory);
     std::cout << "compute cache keys, variant keys and entries of another source version parse back into their requests, modules and specializations\n";
+    return 0;
+}
+
+int runForeignFormats() {
+    namespace Fixture = ForeignCacheEntryFixture;
+    const auto directory = std::filesystem::temp_directory_path() / ("aps5-foreign-formats-" + std::to_string(std::random_device{}()));
+    std::filesystem::remove_all(directory);
+    setEnvironment("ANYPS5_NO_SHADER_CACHE", "0");
+    setPathEnvironment("ANYPS5_SHADER_CACHE_DIR", directory);
+    require(ShaderDiskCache::Enabled(), "the disk cache is not enabled");
+    ComputeRequest plain(true);
+    const auto atUse = Recompile(plain.request);
+    require(atUse.moduleSpecialization != nullptr, "the compute fixture's result does not name its specialization");
+    const auto handle = PrepareShader(plain.request);
+    const auto& prepared = GetPreparedArtifact(*handle).spirv;
+    const auto content = prepared.ContentHash();
+    ShaderDiskCache::Flush();
+    std::optional<Fixture::Entry> variant;
+    std::optional<ShaderDiskCache::VariantKeyFields> variantFields;
+    std::optional<Fixture::Entry> specialized;
+    for (const auto& path : cacheEntries()) {
+        std::vector<std::byte> file;
+        require(ReadWholeFile(path, file), "cannot read a cache entry");
+        auto entry = Fixture::Decode(file);
+        require(entry.has_value() && entry->format == ShaderDiskCache::FormatVersion && entry->sourceVersion == ShaderDiskCache::SourceVersion() && Fixture::Encode(*entry) == file, "the hand encoding of the entry header, key, padding and payload is not the writer's");
+        if (const auto fields = ParseSpecializedCacheKey(entry->key)) {
+            if (fields->base == content && fields->constants == atUse.moduleSpecialization->constants) specialized = std::move(entry);
+            continue;
+        }
+        auto fields = ShaderDiskCache::ParseVariantKey(entry->key);
+        if (!fields.has_value() || !std::ranges::equal(fields->code, plain.request.shader.code)) continue;
+        variant = std::move(entry);
+        variantFields = std::move(fields);
+    }
+    require(variant.has_value() && specialized.has_value(), "the compute fixture did not store a variant entry and a specialized entry");
+    const auto cutTail = Fixture::ModuleWithCutTail(variant->payload);
+    require(!cutTail.empty(), "the variant entry has no artifact tail after its SPIR-V");
+    CompiledVariant decoded;
+    require(ShaderDiskCache::DecodeEntry(Fixture::Encode({ShaderDiskCache::FormatVersion, ShaderDiskCache::SourceVersion(), variant->key, variant->payload}), variant->key, decoded) == ShaderDiskCache::LoadStatus::Loaded, "the hand-encoded current entry does not load");
+    require(ShaderDiskCache::DecodeEntry(Fixture::Encode({ShaderDiskCache::FormatVersion, ShaderDiskCache::SourceVersion(), variant->key, cutTail}), variant->key, decoded) == ShaderDiskCache::LoadStatus::Rejected, "an artifact whose tail was cut short decodes");
+    const std::vector<std::byte> tail{std::byte{1}, std::byte{2}, std::byte{3}};
+    require(ShaderDiskCache::ForeignArtifactContent(Fixture::ArtifactModule(RuntimeAbi::Version, prepared.Words(), {})) == content, "a bare runtime ABI version and SPIR-V did not give their module");
+    require(!ShaderDiskCache::ForeignArtifactContent(Fixture::ArtifactModule(RuntimeAbi::Version + 1u, prepared.Words(), tail)).has_value(), "an artifact of another runtime ABI gave its module");
+    require(!ShaderDiskCache::ForeignArtifactContent(Fixture::ArtifactModule(RuntimeAbi::Version, {}, tail)).has_value(), "an artifact without SPIR-V gave a module");
+    auto cut = Fixture::ArtifactModule(RuntimeAbi::Version, prepared.Words(), {});
+    cut.pop_back();
+    require(!ShaderDiskCache::ForeignArtifactContent(cut).has_value(), "an artifact whose SPIR-V was cut short gave a module");
+    const auto foreign = ShaderDiskCache::SourceVersion() ^ 0x5a5a5a5a5a5a5a5aull;
+    for (const auto format : {ShaderDiskCache::OldestForeignFormatVersion - 1u, ShaderDiskCache::OldestForeignFormatVersion, ShaderDiskCache::FormatVersion, ShaderDiskCache::FormatVersion + 1u}) {
+        const auto what = "an entry of format " + std::to_string(format);
+        auto key = variant->key;
+        Fixture::SetKeyFormat(key, format);
+        const auto file = Fixture::Encode({format, foreign, key, cutTail});
+        const auto path = directory / "foreign" / ("variant-" + std::to_string(format) + ".bin");
+        require(WriteFileAtomically(path, file), "cannot write " + what);
+        const auto specializedFile = Fixture::Encode({format, foreign, specialized->key, specialized->payload});
+        const auto specializedPath = directory / "foreign" / ("specialized-" + std::to_string(format) + ".bin");
+        require(WriteFileAtomically(specializedPath, specializedFile), "cannot write a specialized " + what);
+        const auto header = ShaderDiskCache::ReadForeignEntry(path, false);
+        const auto whole = ShaderDiskCache::ReadForeignEntry(path, true);
+        const auto fields = ShaderDiskCache::ParseVariantKey(key);
+        const auto specializedWhole = ShaderDiskCache::ReadForeignEntry(specializedPath, true);
+        if (!ShaderDiskCache::ReadableForeignFormat(format)) {
+            require(!header.has_value() && !whole.has_value() && !fields.has_value() && !specializedWhole.has_value() && !ShaderDiskCache::ReadForeignEntry(specializedPath, false).has_value(), what + " was read");
+            continue;
+        }
+        require(header.has_value() && header->format == format && header->sourceVersion == foreign && header->key == key && header->payloadBytes == cutTail.size() && header->payload.empty(), what + ": its header and key were not read");
+        require(whole.has_value() && whole->format == format && whole->payload == cutTail, what + ": its payload was not read");
+        require(fields.has_value() && fields->format == format && fields->sourceVersion == variantFields->sourceVersion && fields->request == variantFields->request && fields->code == variantFields->code && fields->hostSubgroupSize == variantFields->hostSubgroupSize, what + ": its variant key did not parse into the request it was written for");
+        require(ShaderDiskCache::ForeignArtifactContent(whole->payload) == content, what + ": the SPIR-V of an artifact whose tail does not decode was not read");
+        require(specializedWhole.has_value() && specializedWhole->format == format && specializedWhole->key == specialized->key && specializedWhole->payload == specialized->payload, "a specialized " + what + " was not read");
+        require(ShaderDiskCache::DecodeEntry(file, key, decoded) == ShaderDiskCache::LoadStatus::Rejected, what + " of another source version loads for use");
+        const auto expected = format == ShaderDiskCache::FormatVersion ? ShaderDiskCache::LoadStatus::Loaded : ShaderDiskCache::LoadStatus::Rejected;
+        require(ShaderDiskCache::DecodeEntry(Fixture::Encode({format, ShaderDiskCache::SourceVersion(), key, variant->payload}), key, decoded) == expected, what + " of this source version does not load only in the current format");
+    }
+    removeCacheDirectory(directory);
+    std::cout << "entries of formats " << ShaderDiskCache::OldestForeignFormatVersion << " to " << ShaderDiskCache::FormatVersion << " give their headers, keys and leading SPIR-V to the foreign readers, other formats are refused, and only the current format loads for use\n";
     return 0;
 }
 
@@ -3842,6 +3920,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--specialized-reload") return runSpecializedReload();
         if (argc == 2 && std::string_view(argv[1]) == "--recorded-specialization") return runRecordedSpecialization();
         if (argc == 2 && std::string_view(argv[1]) == "--key-parsers") return runKeyParsers();
+        if (argc == 2 && std::string_view(argv[1]) == "--foreign-formats") return runForeignFormats();
         if (argc == 2 && std::string_view(argv[1]).starts_with("--load-plan")) return runPlanLoadingProcess(argv[1]);
         if (argc == 3 && std::string_view(argv[1]) == "--entry-name") return computeEntryName() == argv[2] ? 0 : 1;
         verifyTraceSwitchKeepsKey(argv[0]);

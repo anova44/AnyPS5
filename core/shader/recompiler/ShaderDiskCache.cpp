@@ -161,6 +161,7 @@ static_assert(fieldCount<ResourceBlock>() == 5, "ResourceBlock changed: update t
 static_assert(fieldCount<SrtRead>() == 2, "SrtRead changed: update the plan encoder");
 static_assert(fieldCount<UniformFill>() == 5, "UniformFill changed: update the plan encoder");
 static_assert(fieldCount<UniformFillPlan>() == 2, "UniformFillPlan changed: update the plan encoder");
+static_assert(FormatVersion == 101 && OldestForeignFormatVersion == 100, "FormatVersion changed: raise OldestForeignFormatVersion unless the new format lays out the entry header, the cache keys and the artifact's leading runtime ABI version and SPIR-V as the formats from OldestForeignFormatVersion do");
 
 constexpr std::uint32_t FileMagic = 0x43535041u;
 
@@ -632,9 +633,13 @@ void encodeArtifact(Writer& writer, const CompiledShaderArtifact& result) {
     writer.Value(result.loopGuarded);
 }
 
+void decodeArtifactModule(Reader& reader, std::uint32_t& runtimeAbiVersion, SharedSpirv& spirv) {
+    reader.Value(runtimeAbiVersion);
+    spirv = reader.Spirv();
+}
+
 void decodeArtifact(Reader& reader, CompiledShaderArtifact& result) {
-    reader.Value(result.runtimeAbiVersion);
-    result.spirv = reader.Spirv();
+    decodeArtifactModule(reader, result.runtimeAbiVersion, result.spirv);
     reader.Value(result.bdaAbiVersion);
     reader.Value(result.windowLaneGuards);
     reader.Value(result.descriptorFaults);
@@ -2303,17 +2308,18 @@ std::optional<ForeignEntry> ReadForeignEntry(const std::filesystem::path& file, 
         if (!input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()))) return std::nullopt;
         FileHeader header;
         std::memcpy(&header, bytes.data(), sizeof(header));
-        if (header.magic != FileMagic || header.format != FormatVersion || header.keyBytes > (std::uint64_t{1} << 30u)) return std::nullopt;
+        if (header.magic != FileMagic || !ReadableForeignFormat(header.format) || header.keyBytes > (std::uint64_t{1} << 30u)) return std::nullopt;
         bytes.resize(sizeof(FileHeader) + static_cast<std::size_t>(header.keyBytes));
         if (!input.read(reinterpret_cast<char*>(bytes.data() + sizeof(FileHeader)), static_cast<std::streamsize>(header.keyBytes))) return std::nullopt;
     }
     if (bytes.size() < sizeof(FileHeader)) return std::nullopt;
     FileHeader header;
     std::memcpy(&header, bytes.data(), sizeof(header));
-    if (header.magic != FileMagic || header.format != FormatVersion || header.keyBytes > bytes.size() - sizeof(FileHeader)) return std::nullopt;
+    if (header.magic != FileMagic || !ReadableForeignFormat(header.format) || header.keyBytes > bytes.size() - sizeof(FileHeader)) return std::nullopt;
     const auto key = std::span<const std::byte>(bytes).subspan(sizeof(FileHeader), static_cast<std::size_t>(header.keyBytes));
     if (HashBytes(key) != header.keyHash) return std::nullopt;
     ForeignEntry entry;
+    entry.format = header.format;
     entry.sourceVersion = header.sourceVersion;
     entry.payloadBytes = header.payloadBytes;
     entry.key.assign(key.begin(), key.end());
@@ -2340,13 +2346,12 @@ std::optional<VariantKeyFields> ParseVariantKey(std::span<const std::byte> key) 
         position += bytes;
     };
     std::uint32_t magic = 0;
-    std::uint32_t format = 0;
     VariantKeyFields fields;
     take(&magic, sizeof(magic));
-    take(&format, sizeof(format));
+    take(&fields.format, sizeof(fields.format));
     take(&fields.sourceVersion, sizeof(fields.sourceVersion));
     take(&fields.gcn, sizeof(fields.gcn));
-    if (!ok || magic != FileMagic || format != FormatVersion) return std::nullopt;
+    if (!ok || magic != FileMagic || !ReadableForeignFormat(fields.format)) return std::nullopt;
     std::uint32_t kind = 0;
     if (key.size() - position >= sizeof(kind)) {
         std::memcpy(&kind, key.data() + position, sizeof(kind));
@@ -2372,10 +2377,11 @@ std::optional<VariantKeyFields> ParseVariantKey(std::span<const std::byte> key) 
 
 std::optional<SpirvContentHash> ForeignArtifactContent(std::span<const std::byte> payload) {
     Reader reader(payload);
-    CompiledShaderArtifact artifact;
-    decodeArtifact(reader, artifact);
-    if (!reader.Ok() || artifact.runtimeAbiVersion != RuntimeAbi::Version || artifact.spirv.empty()) return std::nullopt;
-    return artifact.spirv.ContentHash();
+    std::uint32_t runtimeAbiVersion = 0;
+    SharedSpirv spirv;
+    decodeArtifactModule(reader, runtimeAbiVersion, spirv);
+    if (!reader.Ok() || runtimeAbiVersion != RuntimeAbi::Version || spirv.empty()) return std::nullopt;
+    return spirv.ContentHash();
 }
 
 }

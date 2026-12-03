@@ -19,6 +19,11 @@ struct NanSpeculationConfig;
 namespace ShaderRecompiler::ShaderDiskCache {
 
 inline constexpr std::uint32_t FormatVersion = 101;
+inline constexpr std::uint32_t OldestForeignFormatVersion = 100;
+
+[[nodiscard]] constexpr bool ReadableForeignFormat(std::uint32_t format) {
+    return format >= OldestForeignFormatVersion && format <= FormatVersion;
+}
 
 enum class LoadStatus {
     Loaded,
@@ -92,6 +97,7 @@ void Shutdown();
 [[nodiscard]] Counters Totals();
 
 struct ForeignEntry {
+    std::uint32_t format = 0;
     std::uint64_t sourceVersion = 0;
     std::uint64_t payloadBytes = 0;
     std::vector<std::byte> key;
@@ -101,6 +107,7 @@ struct ForeignEntry {
 [[nodiscard]] std::optional<ForeignEntry> ReadForeignEntry(const std::filesystem::path& file, bool withPayload);
 
 struct VariantKeyFields {
+    std::uint32_t format = 0;
     std::uint64_t sourceVersion = 0;
     std::uint8_t gcn = 0;
     std::vector<std::uint64_t> request;

@@ -119,10 +119,7 @@ std::optional<ImportSummary> ImportVersionFolder(const std::filesystem::path& fo
     summary.sourceVersion = journal->sourceVersion;
     summary.journalPipelines = journaled.size();
     const auto existing = Manifest::Read(manifest, false);
-    const auto imported = [&](std::uint64_t version) {
-        return std::ranges::any_of(existing.versions, [&](const Manifest::VersionRecord& record) { return record.sourceVersion == version && record.origin == Manifest::OriginImported; }) || std::ranges::any_of(existing.pipelines, [&](const Manifest::PipelineRecord& record) { return record.sourceVersion == version; });
-    };
-    if (imported(summary.sourceVersion)) return summary;
+    if (std::ranges::any_of(existing.pipelines, [&](const Manifest::PipelineRecord& record) { return record.sourceVersion == summary.sourceVersion; })) return summary;
     std::unordered_map<ShaderRecompiler::SpirvContentHash, std::vector<SpecializedEntry>, ContentKey> specialized;
     std::unordered_map<ShaderRecompiler::SpirvContentHash, std::vector<std::size_t>, ContentKey> variantsByBase;
     std::vector<VariantEntry> variants;
@@ -147,7 +144,7 @@ std::optional<ImportSummary> ImportVersionFolder(const std::filesystem::path& fo
             continue;
         }
         auto fields = ShaderRecompiler::ShaderDiskCache::ParseVariantKey(header->key);
-        if (!fields.has_value() || fields->request[1] != static_cast<std::uint64_t>(ShaderRecompiler::ShaderStage::Compute) || fields->request.size() < 5u) continue;
+        if (!fields.has_value() || fields->format != header->format || fields->request[1] != static_cast<std::uint64_t>(ShaderRecompiler::ShaderStage::Compute) || fields->request.size() < 5u) continue;
         const auto key = KeyOfWords(fields->request);
         if (!key.has_value()) continue;
         const auto whole = ShaderRecompiler::ShaderDiskCache::ReadForeignEntry(path, true);
@@ -223,6 +220,7 @@ std::optional<ImportSummary> ImportVersionFolder(const std::filesystem::path& fo
         records.push_back(Manifest::Encode(record));
         ++summary.programRecords;
     }
+    if (summary.pipelineRecords == 0u) return summary;
     const auto later = laterVersions(existing, folder.parent_path(), used);
     summary.laterVersions = later.size();
     records.insert(records.end(), later.begin(), later.end());
