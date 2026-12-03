@@ -35,6 +35,7 @@
 #include <fstream>
 #include <future>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -490,9 +491,9 @@ void PrecompileTest() {
         if (!file.empty()) before = std::filesystem::file_size(file, error);
         const auto listed = AgcDriver::ComputePrewarm::Precompile(device, {2u, std::nullopt, true});
         Require(listed.programs == 1u && listed.predictions == 1u, "the precompile list does not name the one recorded program and pipeline");
-        const auto summary = AgcDriver::ComputePrewarm::Precompile(device, {2u, std::uint64_t{0}, false});
+        const auto summary = AgcDriver::ComputePrewarm::Precompile(device, {2u, std::numeric_limits<std::uint64_t>::max() >> 21u, false});
         Require(summary.programsPrepared == 1u && summary.programsFailed == 0u && summary.programsOtherTarget == 0u, "the recorded program was not prepared from its request");
-        Require(summary.counters.built == 1u && summary.counters.failed == 0u && summary.counters.refusedIds + summary.counters.refusedShape + summary.counters.refusedPush + summary.counters.refusedClasses == 0u && device.ComputePipelinesCreated() == 1u, "the precompile did not build the recorded pipeline: " + std::to_string(summary.counters.built) + " built, " + std::to_string(summary.counters.failed) + " failed");
+        Require(summary.counters.built == 1u && summary.counters.failed == 0u && summary.counters.refusedIds + summary.counters.refusedShape + summary.counters.refusedPush + summary.counters.refusedClasses == 0u && device.ComputePipelinesCreated() == 1u, "the precompile did not build the recorded pipeline while it kept more memory free than any machine has, which only the one worker it always admits can: " + std::to_string(summary.counters.built) + " built, " + std::to_string(summary.counters.failed) + " failed");
         AgcDriver::ComputePrewarm::Flush();
         Require(std::ranges::none_of(Manifest::Read(Manifest::DefaultPath()).pipelines, [](const Manifest::PipelineRecord& record) { return record.sourceVersion == ShaderRecompiler::ShaderDiskCache::SourceVersion(); }), "the precompile recorded a pipeline no dispatch used");
     }
@@ -501,7 +502,7 @@ void PrecompileTest() {
     Require(!file.empty() && std::filesystem::exists(file, error), "the precompile device did not save the version's pipeline cache");
     constexpr std::uintmax_t EmptyCacheBytes = 24u + 32u;
     if (before > EmptyCacheBytes) Require(std::filesystem::file_size(file, error) > before, "the precompile device did not save the pipeline it built into the version's pipeline cache");
-    std::puts("compute prewarm precompile: a recorded program and pipeline are built into the pipeline cache without a dispatch");
+    std::puts("compute prewarm precompile: a recorded program and pipeline are built into the pipeline cache without a dispatch, by the one worker the memory gate always admits");
 }
 
 ShaderRecompiler::RecompileResult WithExtraConstant(const ShaderRecompiler::RecompileResult& atUse, std::uint32_t value) {
