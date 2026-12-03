@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <limits>
 #include <map>
@@ -139,6 +140,64 @@ void Mark(VkPipelineCache cache, std::size_t index, std::byte value) {
     caches.at(cache).at(index) = value;
 }
 
+void SetSetting(const char* name, const char* value) {
+#ifdef _WIN32
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
+}
+
+int RunSpacing(PipelineCache& cache, const std::filesystem::path& file) {
+    SetSetting("APS5_PIPELINE_CACHE_SAVE_SPACING_SECONDS", "3600");
+    const auto first = Read(file);
+    Grow(cache.Handle());
+    PipelineCacheTestAccess::SavePeriodically(cache);
+    Check(Read(file) == first, "a periodic save inside the spacing wrote the cache file");
+    cache.SaveNow();
+    Check(Read(file).size() == 24 + 128, "a requested save inside the spacing did not write the grown cache");
+    Grow(cache.Handle(), 160);
+    PipelineCacheTestAccess::SavePeriodically(cache);
+    Check(Read(file).size() == 24 + 128, "a periodic save inside the spacing of a requested save wrote the cache file");
+    SetSetting("APS5_PIPELINE_CACHE_SAVE_SPACING_SECONDS", "0");
+    PipelineCacheTestAccess::SavePeriodically(cache);
+    Check(Read(file).size() == 24 + 160, "a periodic save with no spacing did not write the grown cache");
+    std::puts("spacing: periodic saves wait out the spacing after the last write, requested saves do not, and 0 saves every time");
+    return 0;
+}
+
+int RunSpacingRetry(PipelineCache& cache, const std::filesystem::path& file) {
+    SetSetting("APS5_PIPELINE_CACHE_SAVE_SPACING_SECONDS", "3600");
+    const auto first = Read(file);
+    Grow(cache.Handle());
+    std::promise<void> held;
+    std::promise<void> release;
+    auto released = release.get_future();
+    std::thread holder([&] {
+        const auto lock = cache.Synchronization().LockForPipelineUse();
+        held.set_value();
+        released.wait();
+    });
+    held.get_future().wait();
+    PipelineCacheTestAccess::SavePeriodically(cache);
+    const bool spaced = Read(file) == first;
+    cache.SaveUnlessBusy();
+    const bool skipped = Read(file) == first;
+    release.set_value();
+    holder.join();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(PipelineCache::SaveIntervalSeconds * 300);
+    bool retried = false;
+    while (!retried && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(20ms);
+        retried = Read(file).size() == 24 + 128;
+    }
+    Check(spaced, "a periodic save inside the spacing wrote the cache file while a pipeline was being created");
+    Check(skipped, "a save unless busy wrote the cache file while a pipeline was being created");
+    Check(retried, "the retry of a save skipped for a pipeline creation waited out the spacing");
+    std::puts("spacing-retry: the saver retried a save skipped for a pipeline creation inside the spacing and wrote it once the creation finished");
+    return 0;
+}
+
 #ifdef _WIN32
 std::byte Filler(std::size_t index) {
     return static_cast<std::byte>((index * 7u + (index >> 12u)) & 0xffu);
@@ -258,6 +317,40 @@ std::uint64_t FreeMebibytes() {
     status.dwLength = sizeof(status);
     Check(GlobalMemoryStatusEx(&status) != 0, "could not read the host's free memory");
     return status.ullAvailPhys >> 20u;
+}
+
+int RunSpacingPutOff(std::unique_ptr<PipelineCache> cache, const std::filesystem::path& file) {
+    const std::size_t large = (std::size_t{70} << 20u) + 12345u;
+    const auto small = Read(file);
+    FillLarge(cache->Handle(), large);
+    Check(FreeMebibytes() > 256, "the host has too little free memory for this test");
+    _putenv_s("APS5_PIPELINE_CACHE_MAPPED_SAVE_MB", "off");
+    _putenv_s("APS5_PIPELINE_CACHE_SAVE_FREE_MB", "100000000");
+    _putenv_s("APS5_PIPELINE_CACHE_SAVE_SPACING_SECONDS", "3600");
+    const auto postponedBefore = PipelineCache::PostponedSaves();
+    for (std::uint64_t tick = 0; tick <= PipelineCache::PutOffsBeforeForcedSave; ++tick) PipelineCacheTestAccess::SavePeriodically(*cache);
+    Check(Read(file) == small, "a periodic save inside the spacing replaced the file");
+    Check(PipelineCache::PostponedSaves() == postponedBefore, "a periodic save inside the spacing was counted as put off");
+    _putenv_s("APS5_PIPELINE_CACHE_SAVE_SPACING_SECONDS", "2");
+    std::this_thread::sleep_for(2100ms);
+    std::uint64_t ticks = 0;
+    while (!HoldsLarge(file, large) && ticks <= PipelineCache::PutOffsBeforeForcedSave) {
+        PipelineCacheTestAccess::SavePeriodically(*cache);
+        ++ticks;
+    }
+    Check(HoldsLarge(file, large), "periodic saves under the reserve after the spacing never reached the forced save");
+    const auto putOff = PipelineCache::PostponedSaves() - postponedBefore;
+    Check(putOff >= PipelineCache::PutOffsBeforeForcedSave, "a periodic save under the reserve was written before enough saves in a row were put off");
+    _putenv_s("APS5_PIPELINE_CACHE_SAVE_SPACING_SECONDS", "3600");
+    const auto saved = Read(file);
+    FillLarge(cache->Handle(), large + 4096);
+    PipelineCacheTestAccess::SavePeriodically(*cache);
+    Check(Read(file) == saved && PipelineCache::PostponedSaves() - postponedBefore == putOff, "a periodic save inside the spacing of the forced save was attempted");
+    _putenv_s("APS5_PIPELINE_CACHE_SAVE_FREE_MB", "0");
+    cache.reset();
+    Check(HoldsLarge(file, large + 4096), "the teardown save does not hold the cache's bytes");
+    std::printf("spacing-put-off: spaced periodic saves were not put off, then %llu put off in a row after the spacing led to the forced save\n", static_cast<unsigned long long>(putOff));
+    return 0;
 }
 
 int RunUnthrottled(bool enrollment, std::unique_ptr<PipelineCache> cache, const std::filesystem::path& file, const std::filesystem::path& root, const Context& context, const VkPhysicalDeviceProperties& properties) {
@@ -393,9 +486,10 @@ int RunMapped(bool lowMemory, std::unique_ptr<PipelineCache> cache, const std::f
 }
 
 int main(int argc, char** argv) {
-    Check(argc == 2, "expected startup, now, busy, destructor, worker, read-retry, first-save, external-merge, mapped, mapped-low-memory, mapped-default, mapped-no-slot, mapped-no-protection, mapped-no-helper, mapped-working-set, mapped-stress, mapped-starved, put-off or setting");
+    Check(argc == 2, "expected startup, now, busy, destructor, worker, read-retry, first-save, external-merge, mapped, mapped-low-memory, mapped-default, mapped-no-slot, mapped-no-protection, mapped-no-helper, mapped-working-set, mapped-stress, mapped-starved, put-off, setting, spacing, spacing-retry or spacing-put-off");
     const std::string_view mode(argv[1]);
-    Check(mode == "startup" || mode == "now" || mode == "busy" || mode == "destructor" || mode == "worker" || mode == "read-retry" || mode == "first-save" || mode == "external-merge" || mode == "mapped" || mode == "mapped-low-memory" || mode == "mapped-default" || mode == "mapped-no-slot" || mode == "mapped-no-protection" || mode == "mapped-no-helper" || mode == "mapped-working-set" || mode == "mapped-stress" || mode == "mapped-starved" || mode == "put-off" || mode == "setting", "unknown mode");
+    Check(mode == "startup" || mode == "now" || mode == "busy" || mode == "destructor" || mode == "worker" || mode == "read-retry" || mode == "first-save" || mode == "external-merge" || mode == "mapped" || mode == "mapped-low-memory" || mode == "mapped-default" || mode == "mapped-no-slot" || mode == "mapped-no-protection" || mode == "mapped-no-helper" || mode == "mapped-working-set" || mode == "mapped-stress" || mode == "mapped-starved" || mode == "put-off" || mode == "setting" || mode == "spacing" || mode == "spacing-retry" || mode == "spacing-put-off", "unknown mode");
+    if (mode == "worker") SetSetting("APS5_PIPELINE_CACHE_SAVE_SPACING_SECONDS", "0");
     if (mode == "put-off") {
         const std::uint64_t mib = std::uint64_t{1} << 20u;
         const auto limit = PipelineCache::PutOffsBeforeForcedSave;
@@ -418,7 +512,7 @@ int main(int argc, char** argv) {
         return 0;
     }
 #ifndef _WIN32
-    if (mode == "read-retry" || mode.starts_with("mapped")) return 77;
+    if (mode == "read-retry" || mode == "spacing-put-off" || mode.starts_with("mapped")) return 77;
 #endif
     const auto root = std::filesystem::temp_directory_path() / ("aps5-cache-allocation-" + std::to_string(std::random_device{}()));
     Check(std::filesystem::create_directory(root), "test cache directory already exists");
@@ -479,6 +573,12 @@ int main(int argc, char** argv) {
     std::filesystem::path file;
     for (const auto& entry : std::filesystem::recursive_directory_iterator(root)) if (entry.path().extension() == ".bin") file = entry.path();
     Check(!file.empty(), "initial save created no cache file");
+    if (mode == "spacing" || mode == "spacing-retry") {
+        const int result = mode == "spacing" ? RunSpacing(*cache, file) : RunSpacingRetry(*cache, file);
+        cache.reset();
+        Check(caches.empty(), "the spacing test leaked Vulkan objects");
+        return result;
+    }
     if (mode == "first-save") {
         Grow(cache->Handle());
         const auto before = creations.load();
@@ -536,6 +636,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (mode == "mapped-starved") return RunStarved(std::move(cache), file);
+    if (mode == "spacing-put-off") return RunSpacingPutOff(std::move(cache), file);
     if (mode == "mapped" || mode == "mapped-low-memory") return RunMapped(mode == "mapped-low-memory", std::move(cache), file, context, properties);
     if (mode == "read-retry") {
         {

@@ -3,6 +3,7 @@
 
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -63,7 +64,7 @@ private:
     void markSeeded(const std::string& note) const;
     std::optional<FileHeader> readHeader() const;
     void load(std::vector<std::byte>& initialData);
-    void save(bool final, bool waitForPipelines);
+    void save(bool final, bool waitForPipelines, bool periodic = false);
     void run();
 
     Context context;
@@ -75,6 +76,7 @@ private:
     std::size_t loadedBytes = 0;
     std::size_t settledBytes = 0;
     std::optional<FileHeader> settledFile;
+    std::optional<std::chrono::steady_clock::time_point> lastWritten;
     std::string seededFrom;
     std::uint64_t putOffInARow = 0;
     std::mutex mutex;
@@ -87,6 +89,9 @@ private:
 struct PipelineCacheTestAccess {
     static bool HasHeader(const PipelineCache& cache) {
         return cache.readHeader().has_value();
+    }
+    static void SavePeriodically(PipelineCache& cache) {
+        cache.save(false, false, true);
     }
 };
 

@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineCache.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/HostMemory.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "ShaderCacheDirectory.hpp"
 #include "ShaderDiskCache.hpp"
@@ -43,24 +44,11 @@ bool profiling() {
 
 constexpr std::size_t CheckedSaveBytes = std::size_t{64} << 20u;
 constexpr std::uint64_t LargestDefaultReserveBytes = std::uint64_t{4096} << 20u;
+constexpr std::uint64_t DefaultSaveSpacingSeconds = 600;
 
 std::atomic<std::uint64_t> mappedSaves{0};
 std::atomic<std::uint64_t> mappedWindows{0};
 std::atomic<std::uint64_t> postponedSaves{0};
-
-struct HostMemory {
-    std::uint64_t available = 0;
-    std::uint64_t installed = 0;
-};
-
-HostMemory hostMemory() {
-#ifdef _WIN32
-    MEMORYSTATUSEX status{};
-    status.dwLength = sizeof(status);
-    if (GlobalMemoryStatusEx(&status)) return {status.ullAvailPhys, status.ullTotalPhys};
-#endif
-    return {};
-}
 
 std::optional<std::uint64_t> setting(const char* name, const char* text, unsigned shift, unsigned index) {
     if (text == nullptr || *text == '\0') return std::nullopt;
@@ -73,6 +61,11 @@ std::optional<std::uint64_t> setting(const char* name, const char* text, unsigne
 std::uint64_t saveReserveBytes(const HostMemory& memory) {
     const auto value = setting("APS5_PIPELINE_CACHE_SAVE_FREE_MB", std::getenv("APS5_PIPELINE_CACHE_SAVE_FREE_MB"), 20u, 0u);
     return value.has_value() ? *value : std::min(LargestDefaultReserveBytes, memory.installed / 16u);
+}
+
+std::chrono::seconds saveSpacing() {
+    const auto value = setting("APS5_PIPELINE_CACHE_SAVE_SPACING_SECONDS", std::getenv("APS5_PIPELINE_CACHE_SAVE_SPACING_SECONDS"), 0u, 3u);
+    return std::chrono::seconds(static_cast<std::chrono::seconds::rep>(std::min<std::uint64_t>(value.value_or(DefaultSaveSpacingSeconds), std::uint64_t{1} << 40u)));
 }
 
 #ifdef _WIN32
@@ -106,6 +99,15 @@ std::mutex& pathMutex(const std::filesystem::path& path) {
     return registry.paths[path];
 }
 
+}
+
+HostMemory HostMemoryNow() {
+#ifdef _WIN32
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    if (GlobalMemoryStatusEx(&status)) return {status.ullAvailPhys, status.ullTotalPhys};
+#endif
+    return {};
 }
 
 PipelineCache::PipelineCache(const Context& context, const VkPhysicalDeviceProperties& properties, bool loadFromFile) : context(context), properties(properties) {
@@ -359,7 +361,7 @@ void PipelineCache::load(std::vector<std::byte>& initialData) {
     std::fprintf(stderr, "[pipeline-cache] loaded %.1f KiB from %s\n", static_cast<double>(initialData.size()) / 1024.0, path.string().c_str());
 }
 
-void PipelineCache::save(bool final, bool waitForPipelines) try {
+void PipelineCache::save(bool final, bool waitForPipelines, bool periodic) try {
     if (path.empty()) return;
     const bool retried = skippedSave.exchange(false, std::memory_order_acq_rel);
     const auto skipped = [&] {
@@ -371,6 +373,10 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
         wake.notify_all();
     };
     std::lock_guard pathLock(pathMutex(path));
+    if (periodic && !retried && lastWritten.has_value()) {
+        const auto spacing = saveSpacing();
+        if (spacing.count() != 0 && std::chrono::steady_clock::now() - *lastWritten < spacing) return;
+    }
     const auto getData = context.Function<PFN_vkGetPipelineCacheData>("vkGetPipelineCacheData");
     const auto snapshot = [&] { return waitForPipelines ? synchronization.LockForSnapshot() : synchronization.TryLockForSnapshot(); };
     std::size_t liveBytes = 0;
@@ -458,7 +464,7 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
         }
         const auto affordable = [&](std::uint64_t held) {
             if (final || size < CheckedSaveBytes) return true;
-            const auto memory = hostMemory();
+            const auto memory = HostMemoryNow();
             const auto reserve = saveReserveBytes(memory);
             if (AffordsSave(memory.available, held, reserve, 0)) return true;
             if (AffordsSave(memory.available, held, reserve, putOffInARow)) {
@@ -523,6 +529,7 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
         }
     }
     settle(header);
+    lastWritten = std::chrono::steady_clock::now();
     if (source == cache) holdsFile = true;
     if (!seededFrom.empty()) markSeeded(std::exchange(seededFrom, {}));
     if (retried) std::fprintf(stderr, "[pipeline-cache] saved after a skipped save: %.1f KiB to %s in %.1f ms\n", static_cast<double>(size) / 1024.0, path.string().c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
@@ -576,7 +583,7 @@ void PipelineCache::run() {
         }
         if (stopping) break;
         lock.unlock();
-        save(false, false);
+        save(false, false, true);
         lock.lock();
     }
 }
