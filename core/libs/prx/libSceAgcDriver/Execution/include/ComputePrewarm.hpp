@@ -87,6 +87,7 @@ struct PrecompileSummary {
     std::uint64_t programsFailed = 0;
     std::uint64_t programsOtherTarget = 0;
     std::uint64_t predictions = 0;
+    std::vector<std::uint64_t> programFirstUses;
     std::optional<Graphics::PrewarmManifest::PresentStop> stop;
     std::uint64_t leftOut = 0;
     std::optional<std::string> busy;

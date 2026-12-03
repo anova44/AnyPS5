@@ -132,6 +132,12 @@ struct Job {
     std::shared_ptr<const Manifest::PipelineRecord> record;
 };
 
+struct PredictedProgram {
+    Manifest::ProgramRecord record;
+    std::uint64_t predictions = 0;
+    std::uint64_t firstUse = 0;
+};
+
 struct Atomics {
     std::atomic<std::uint64_t> predicted{0};
     std::atomic<std::uint64_t> built{0};
@@ -376,7 +382,7 @@ public:
         return queued;
     }
 
-    std::vector<std::pair<Manifest::ProgramRecord, std::uint64_t>> PredictedRequests() {
+    std::vector<PredictedProgram> PredictedRequests() {
         auto contents = Manifest::Read(path, true);
         std::lock_guard lock(mutex);
         std::map<std::uint64_t, std::size_t> rank;
@@ -388,8 +394,12 @@ public:
             auto& slot = best[record.key];
             if (slot.second == nullptr || found->second < slot.first) slot = {found->second, &record};
         }
-        std::vector<std::pair<Manifest::ProgramRecord, std::uint64_t>> requests;
-        for (const auto& [key, slot] : best) requests.emplace_back(std::move(*slot.second), predictions.at(key).size());
+        std::vector<PredictedProgram> requests;
+        for (const auto& [key, slot] : best) {
+            const auto& records = predictions.at(key);
+            requests.push_back({std::move(*slot.second), records.size(), records.front()->sequence});
+        }
+        std::ranges::stable_sort(requests, {}, &PredictedProgram::firstUse);
         return requests;
     }
 
@@ -890,7 +900,10 @@ PrecompileSummary Precompile(VulkanDevice& device, const PrecompileOptions& opti
     }
     auto requests = service.PredictedRequests();
     summary.programs = requests.size();
-    for (const auto& [record, predictions] : requests) summary.predictions += predictions;
+    for (const auto& request : requests) {
+        summary.predictions += request.predictions;
+        summary.programFirstUses.push_back(request.firstUse);
+    }
     if (options.listOnly) {
         summary.counters = Totals();
         return summary;
@@ -916,7 +929,7 @@ PrecompileSummary Precompile(VulkanDevice& device, const PrecompileOptions& opti
             if (run->Halted() || run->CheckBusy()) return;
             const auto index = next.fetch_add(1, std::memory_order_relaxed);
             if (index >= requests.size()) return;
-            const auto& [record, predictions] = requests[index];
+            const auto& record = requests[index].record;
             try {
                 auto deserialized = std::make_unique<ShaderRecompiler::DeserializedRequest>(ShaderRecompiler::RequestSerializer{}.Deserialize(record.request));
                 auto& request = deserialized->request;

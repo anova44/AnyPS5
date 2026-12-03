@@ -592,6 +592,36 @@ void PrecompileUntilPresentTest() {
     std::puts("compute prewarm until present: the precompile keeps the pipelines the newest earlier version first used before the chosen present");
 }
 
+void PrecompileOrderTest() {
+    AgcDriver::VulkanDevice device(AgcDriver::VulkanDevice::Precompile{});
+    const auto earlier = ShaderRecompiler::ShaderDiskCache::SourceVersion() ^ 0x5a5a5a5a5a5a5a5aull;
+    std::vector<Manifest::Record> records{Manifest::Encode(Manifest::VersionRecord{earlier, Manifest::OriginRecorded, 0})};
+    const auto program = [&](std::uint64_t codeHash, std::uint64_t firstUse) {
+        const Manifest::ProgramKey key{codeHash, 0x77u, 64u, static_cast<std::uint32_t>(ShaderRecompiler::ShaderStage::Compute)};
+        records.push_back(Manifest::Encode(Manifest::ProgramRecord{earlier, key, 64u, Manifest::ProgramHasRequest, "request"}));
+        for (const auto sequence : {firstUse + 20u, firstUse}) {
+            Manifest::PipelineRecord pipeline;
+            pipeline.sourceVersion = earlier;
+            pipeline.key = key;
+            pipeline.sequence = sequence;
+            pipeline.spirvWords = 100u;
+            pipeline.flags = Manifest::PipelineSpecialized;
+            pipeline.constants = {{1u, static_cast<std::uint32_t>(sequence)}};
+            records.push_back(Manifest::Encode(pipeline));
+        }
+    };
+    program(1u, 9u);
+    program(2u, 3u);
+    program(3u, 6u);
+    Require(Manifest::Append(Manifest::DefaultPath(), records), "the manifest could not be written");
+    AgcDriver::ComputePrewarm::PrecompileOptions options;
+    options.listOnly = true;
+    const auto summary = AgcDriver::ComputePrewarm::Precompile(device, options);
+    Require(summary.programs == 3u && summary.predictions == 6u, "the precompile does not list the three recorded programs and their six pipelines");
+    Require(summary.programFirstUses == std::vector<std::uint64_t>{3u, 6u, 9u}, "the precompile does not prepare the programs in the order the earlier run first used their pipelines, so the pipelines a title needs first are not built first");
+    std::puts("compute prewarm precompile order: programs are prepared in the order of their first predicted pipeline's first use");
+}
+
 void BusyProcessTest(const std::filesystem::path& directory) {
     using AgcDriver::ComputePrewarm::BusyReason;
     const auto idle = directory / "idle.exe";
@@ -692,6 +722,7 @@ int main(int argc, char** argv) {
         else if (mode == "--precompile") PrecompileTest();
         else if (mode == "--milestones") MilestoneTest();
         else if (mode == "--precompile-until-present") PrecompileUntilPresentTest();
+        else if (mode == "--precompile-order") PrecompileOrderTest();
         else if (mode == "--busy-process") BusyProcessTest(directory);
         else if (mode == "--precompile-busy") PrecompileBusyTest();
         else if (mode == "--replacement") ReplacementTest();
