@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/PrewarmGate.hpp"
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -41,6 +42,32 @@ int main() {
     Check(AgcDriver::PrecompileWorkersFor(0u) == 1u && AgcDriver::PrecompileWorkersFor(1u) == 1u && AgcDriver::PrecompileWorkersFor(2u) == 1u, "a machine with fewer than two hardware threads, or an unknown count, did not get one precompile worker");
     Check(AgcDriver::PrecompileWorkersFor(4u) == 3u && AgcDriver::PrecompileWorkersFor(8u) == 6u && AgcDriver::PrecompileWorkersFor(16u) == 12u && AgcDriver::PrecompileWorkersFor(6u) == 4u, "the precompile default is not three quarters of the hardware threads");
     Check(AgcDriver::PrecompileWorkersFor(128u) == 64u && AgcDriver::PrecompileWorkersFor(0xffffffffu) == 64u, "the precompile default is not capped at the 64 workers --workers accepts");
-    std::puts("prewarm gate: reserve and estimates, the at-use doubling for giants, reservations, unknown memory, order and the precompile worker default");
+    AgcDriver::PrewarmGate sized;
+    sized.giantBytes = 1536u * MiB;
+    sized.smallBytes = 256u * MiB;
+    sized.giantWords = 500000u;
+    sized.giantBaseBytes = 820u * MiB;
+    sized.giantBytesPerMillionWords = 1045u * MiB;
+    Check(sized.Estimate(Small) == 256u * MiB && sized.Estimate(600000u) == 1536u * MiB, "a small module, or a giant whose word-sized estimate is below the giant floor, did not get its fixed estimate");
+    Check(sized.Estimate(1200000u) == 820u * MiB + 1254u * MiB && sized.Estimate(1800000u) == 820u * MiB + 1881u * MiB, "a large giant's estimate does not grow with its words");
+    AgcDriver::PrewarmGate committed;
+    committed.reserveBytes = 2048u * MiB;
+    committed.smallBytes = 256u * MiB;
+    Check(committed.Admits(Small, 8192u * MiB, 0u, false, 1u, (2048u + 256u) * MiB) && !committed.Admits(Small, 8192u * MiB, 0u, false, 1u, (2048u + 256u) * MiB - 1u), "a job was not held to the commit headroom as well as the free memory");
+    Check(!committed.Admits(Small, 8192u * MiB, 1024u * MiB, false, 1u, (2048u + 256u + 1023u) * MiB) && committed.Admits(Small, 8192u * MiB, 1024u * MiB, false, 1u, (2048u + 256u + 1024u) * MiB), "the running jobs' reservations were not taken from the commit headroom");
+    Check(committed.Admits(Small, 8192u * MiB, 0u, false, 1u, 0u), "an unknown commit headroom held a job back");
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::time_point{} + std::chrono::hours(1);
+    const auto recent = std::chrono::seconds(10);
+    const std::array<AgcDriver::RunningReservation, 0> none{};
+    Check(AgcDriver::OutstandingReservation(none, 4096u * MiB, start, recent) == 0u, "no running job still reserved memory");
+    const std::array<AgcDriver::RunningReservation, 2> settled{{{1u, 1536u * MiB, start, 1000u * MiB}, {2u, 1536u * MiB, start + std::chrono::seconds(5), 1500u * MiB}}};
+    const auto later = start + std::chrono::seconds(60);
+    Check(AgcDriver::OutstandingReservation(settled, 1000u * MiB, later, recent) == 3072u * MiB, "running jobs that have not grown did not keep their whole reservations");
+    Check(AgcDriver::OutstandingReservation(settled, 3000u * MiB, later, recent) == 1072u * MiB, "growth was not measured from the oldest running job's admission");
+    Check(AgcDriver::OutstandingReservation(settled, 9000u * MiB, later, recent) == 0u, "jobs that grew past their reservations still reserved memory");
+    Check(AgcDriver::OutstandingReservation(settled, 9000u * MiB, start + std::chrono::seconds(12), recent) == 1536u * MiB, "a job admitted in the last 10 s did not keep its whole estimate");
+    Check(AgcDriver::OutstandingReservation(settled, 500u * MiB, later, recent) == 3072u * MiB, "a process that shrank below the oldest job's sample released reservations");
+    std::puts("prewarm gate: reserve and estimates, the at-use doubling for giants, reservations, unknown memory, order, the precompile worker default, word-sized giant estimates, commit headroom and outstanding reservations");
     return 0;
 }

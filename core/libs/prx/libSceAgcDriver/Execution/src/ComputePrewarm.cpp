@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/ComputePrewarm.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PrewarmGate.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
@@ -48,6 +49,7 @@ namespace {
 namespace Manifest = Graphics::PrewarmManifest;
 
 constexpr std::uint64_t GiantWords = 500000u;
+constexpr auto RecentReservation = std::chrono::seconds(10);
 
 std::uint64_t configured(const char* name, std::uint64_t fallback) {
     const char* text = std::getenv(name);
@@ -157,6 +159,8 @@ struct Atomics {
     std::atomic<std::uint64_t> unused{0};
     std::atomic<std::uint64_t> offerFailures{0};
     std::atomic<std::uint64_t> lowestFree{0};
+    std::atomic<std::uint64_t> lowestCommit{0};
+    std::atomic<std::uint64_t> peakRunning{0};
 };
 
 void lowerThisThread() {
@@ -359,6 +363,8 @@ public:
         totals.running = running;
         totals.reservedBytes = reserved;
         totals.lowestFreeBytes = counters.lowestFree.load(std::memory_order_relaxed);
+        totals.lowestCommitBytes = counters.lowestCommit.load(std::memory_order_relaxed);
+        totals.peakRunning = counters.peakRunning.load(std::memory_order_relaxed);
         return totals;
     }
 
@@ -410,6 +416,8 @@ public:
     std::vector<Job> ready;
     std::size_t running = 0;
     std::uint64_t reserved = 0;
+    std::vector<RunningReservation> reservations;
+    std::uint64_t nextReservation = 0;
     RunImpl* bound = nullptr;
     std::uint64_t predictedPrograms = 0;
     std::uint64_t predictedPipelines = 0;
@@ -505,10 +513,10 @@ private:
 };
 
 std::string describe(const Counters& counters) {
-    char line[768];
-    std::snprintf(line, sizeof(line), "[prewarm] predicted %llu, waiting for their program %llu, queued %llu, running %llu, built %llu, used %llu, unused %llu, present %llu; skipped: %llu specialization ids, %llu binding shape, %llu push constants, %llu classes, %llu failed; refused at use %llu; unattributed results %llu; memory held back %llu times, lowest free %llu MiB, reserved %llu MiB",
+    char line[896];
+    std::snprintf(line, sizeof(line), "[prewarm] predicted %llu, waiting for their program %llu, queued %llu, running %llu, built %llu, used %llu, unused %llu, present %llu; skipped: %llu specialization ids, %llu binding shape, %llu push constants, %llu classes, %llu failed; refused at use %llu; unattributed results %llu; memory held back %llu times, lowest free %llu MiB, lowest commit headroom %llu MiB, reserved %llu MiB, most running %llu",
                   static_cast<unsigned long long>(counters.predicted), static_cast<unsigned long long>(counters.waiting), static_cast<unsigned long long>(counters.queued), static_cast<unsigned long long>(counters.running), static_cast<unsigned long long>(counters.built), static_cast<unsigned long long>(counters.used), static_cast<unsigned long long>(counters.unused), static_cast<unsigned long long>(counters.present),
-                  static_cast<unsigned long long>(counters.refusedIds), static_cast<unsigned long long>(counters.refusedShape), static_cast<unsigned long long>(counters.refusedPush), static_cast<unsigned long long>(counters.refusedClasses), static_cast<unsigned long long>(counters.failed), static_cast<unsigned long long>(counters.refusedAtUse), static_cast<unsigned long long>(counters.unattributed), static_cast<unsigned long long>(counters.memoryHeld), static_cast<unsigned long long>(counters.lowestFreeBytes >> 20u), static_cast<unsigned long long>(counters.reservedBytes >> 20u));
+                  static_cast<unsigned long long>(counters.refusedIds), static_cast<unsigned long long>(counters.refusedShape), static_cast<unsigned long long>(counters.refusedPush), static_cast<unsigned long long>(counters.refusedClasses), static_cast<unsigned long long>(counters.failed), static_cast<unsigned long long>(counters.refusedAtUse), static_cast<unsigned long long>(counters.unattributed), static_cast<unsigned long long>(counters.memoryHeld), static_cast<unsigned long long>(counters.lowestFreeBytes >> 20u), static_cast<unsigned long long>(counters.lowestCommitBytes >> 20u), static_cast<unsigned long long>(counters.reservedBytes >> 20u), static_cast<unsigned long long>(counters.peakRunning));
     return line;
 }
 
@@ -591,6 +599,7 @@ private:
         for (;;) {
             Job job;
             std::uint64_t estimate = 0;
+            std::uint64_t reservation = 0;
             {
                 std::unique_lock lock(service.mutex);
                 for (;;) {
@@ -599,18 +608,27 @@ private:
                         std::vector<std::uint64_t> words;
                         words.reserve(service.ready.size());
                         for (const auto& candidate : service.ready) words.push_back(candidate.record->spirvWords);
-                        const auto available = Graphics::HostMemoryNow().available;
-                        if (available != 0u) {
-                            const auto lowest = service.counters.lowestFree.load(std::memory_order_relaxed);
-                            if (lowest == 0u || available < lowest) service.counters.lowestFree.store(available, std::memory_order_relaxed);
-                        }
-                        const auto selected = gate.Select(words, available, service.reserved, device.ComputeCompilesAtUse() != 0u, service.running);
+                        const auto memory = Graphics::HostMemoryNow();
+                        const auto lowestOf = [](std::atomic<std::uint64_t>& lowest, std::uint64_t value) {
+                            if (value == 0u) return;
+                            const auto current = lowest.load(std::memory_order_relaxed);
+                            if (current == 0u || value < current) lowest.store(value, std::memory_order_relaxed);
+                        };
+                        lowestOf(service.counters.lowestFree, memory.available);
+                        lowestOf(service.counters.lowestCommit, memory.commitAvailable);
+                        const auto now = std::chrono::steady_clock::now();
+                        const auto privateNow = mode == Mode::Precompile ? ReadProcessPrivateBytes() : std::nullopt;
+                        const auto reserved = privateNow.has_value() ? OutstandingReservation(service.reservations, *privateNow, now, RecentReservation) : service.reserved;
+                        const auto selected = gate.Select(words, memory.available, reserved, device.ComputeCompilesAtUse() != 0u, service.running, memory.commitAvailable);
                         if (selected.has_value()) {
                             job = std::move(service.ready[*selected]);
                             service.ready.erase(service.ready.begin() + static_cast<std::ptrdiff_t>(*selected));
                             estimate = gate.Estimate(words[*selected]);
                             service.reserved += estimate;
                             ++service.running;
+                            reservation = service.nextReservation++;
+                            service.reservations.push_back({reservation, estimate, now, privateNow.value_or(0u)});
+                            if (service.running > service.counters.peakRunning.load(std::memory_order_relaxed)) service.counters.peakRunning.store(service.running, std::memory_order_relaxed);
                             break;
                         }
                         service.counters.memoryHeld.fetch_add(1, std::memory_order_relaxed);
@@ -625,6 +643,7 @@ private:
                     std::ranges::stable_sort(service.ready, {}, [](const Job& queued) { return queued.record->sequence; });
                     service.reserved -= estimate;
                     --service.running;
+                    std::erase_if(service.reservations, [&](const RunningReservation& held) { return held.id == reservation; });
                 }
                 service.changed.notify_all();
                 return;
@@ -634,6 +653,7 @@ private:
                 std::lock_guard lock(service.mutex);
                 service.reserved -= estimate;
                 --service.running;
+                std::erase_if(service.reservations, [&](const RunningReservation& held) { return held.id == reservation; });
                 if (kept && replaceable) built.push_back(std::move(job));
             }
             service.changed.notify_all();
@@ -717,6 +737,8 @@ PrewarmGate gateFor(Mode mode) {
     gate.giantBytes = configured("APS5_PREWARM_GIANT_MB", 1536u) << 20u;
     gate.smallBytes = configured("APS5_PREWARM_SMALL_MB", 256u) << 20u;
     gate.giantWords = GiantWords;
+    gate.giantBaseBytes = std::uint64_t{820} << 20u;
+    gate.giantBytesPerMillionWords = std::uint64_t{1045} << 20u;
     gate.alwaysOne = mode == Mode::Precompile;
     return gate;
 }

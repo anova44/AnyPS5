@@ -105,7 +105,7 @@ HostMemory HostMemoryNow() {
 #ifdef _WIN32
     MEMORYSTATUSEX status{};
     status.dwLength = sizeof(status);
-    if (GlobalMemoryStatusEx(&status)) return {status.ullAvailPhys, status.ullTotalPhys};
+    if (GlobalMemoryStatusEx(&status)) return {status.ullAvailPhys, status.ullTotalPhys, status.ullAvailPageFile};
 #endif
     return {};
 }

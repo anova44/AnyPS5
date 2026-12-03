@@ -70,6 +70,8 @@ struct Counters {
     std::uint64_t unused = 0;
     std::uint64_t lowestFreeBytes = 0;
     std::uint64_t reservedBytes = 0;
+    std::uint64_t lowestCommitBytes = 0;
+    std::uint64_t peakRunning = 0;
 };
 
 [[nodiscard]] Counters Totals();
