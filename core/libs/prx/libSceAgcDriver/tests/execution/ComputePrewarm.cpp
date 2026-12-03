@@ -341,7 +341,31 @@ void ImportTest(const std::filesystem::path& directory) {
     Require(AgcDriver::ComputePrewarm::KeyOf(rebuilt.request) == key, "the rebuilt request has another program key");
     const auto again = AgcDriver::ComputePrewarm::ImportVersionFolder(ShaderRecompiler::ShaderDiskCache::EntryDirectory(), manifest, &target32, &target64);
     Require(again.has_value() && again->pipelineRecords == 0u && Manifest::Read(manifest).pipelines.size() == imported.pipelines.size(), "a second import of the same folder wrote its records again");
-    std::puts("compute prewarm import: a version folder's journal and cache entries give the recorded pipeline and its program's request");
+    const auto version = ShaderRecompiler::ShaderDiskCache::SourceVersion();
+    const auto folder = ShaderRecompiler::ShaderDiskCache::EntryDirectory();
+    std::error_code error;
+    auto stamp = std::filesystem::last_write_time(folder / "last-used", error);
+    if (error) stamp = std::filesystem::last_write_time(folder, error);
+    Require(!error, "the version folder has no last use time");
+    const auto recordedFolder = [&](std::uint64_t recorded, std::filesystem::file_time_type used) {
+        char name[17];
+        std::snprintf(name, sizeof(name), "%016llx", static_cast<unsigned long long>(recorded));
+        const auto path = folder.parent_path() / name;
+        std::filesystem::create_directories(path);
+        std::ofstream(path / "last-used", std::ios::binary).close();
+        std::filesystem::last_write_time(path / "last-used", used);
+    };
+    const auto newer = version ^ 0x5a5a5a5a5a5a5a5aull;
+    const auto older = version ^ 0x3c3c3c3c3c3c3c3cull;
+    recordedFolder(newer, stamp + std::chrono::hours(1));
+    recordedFolder(older, stamp - std::chrono::hours(1));
+    const auto ordered = directory / "ordered.manifest";
+    Require(Manifest::Append(ordered, std::vector<Manifest::Record>{Manifest::Encode(PipelineRecordOf(program, atUse, older)), Manifest::Encode(PipelineRecordOf(program, atUse, newer))}), "the manifest with recorded versions could not be written");
+    const auto beside = AgcDriver::ComputePrewarm::ImportVersionFolder(folder, ordered, &target32, &target64);
+    Require(beside.has_value() && beside->pipelineRecords != 0u && beside->laterVersions == 1u, "the folder was not imported beside the recorded versions, or not exactly the version used after it was kept newer");
+    const auto order = Manifest::Read(ordered).versionOrder;
+    Require(order == std::vector<std::uint64_t>{newer, version, older}, "an imported folder did not take its place between the recorded versions used after and before it");
+    std::puts("compute prewarm import: a version folder's journal and cache entries give the recorded pipeline and its program's request, and the import ranks below versions used after it");
 }
 
 std::filesystem::path PipelineCacheFile() {

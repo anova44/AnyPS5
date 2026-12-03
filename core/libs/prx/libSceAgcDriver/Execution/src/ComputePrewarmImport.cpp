@@ -11,6 +11,7 @@
 #include <cstring>
 #include <filesystem>
 #include <map>
+#include <optional>
 #include <set>
 #include <string_view>
 #include <unordered_map>
@@ -54,12 +55,38 @@ struct VariantEntry {
     ShaderRecompiler::ShaderDiskCache::VariantKeyFields fields;
 };
 
-std::int64_t lastUsedSeconds(const std::filesystem::path& folder) {
+std::optional<std::int64_t> lastUsedSeconds(const std::filesystem::path& folder) {
     std::error_code error;
     auto stamp = std::filesystem::last_write_time(folder / "last-used", error);
     if (error) stamp = std::filesystem::last_write_time(folder, error);
-    if (error) return 0;
+    if (error) return std::nullopt;
     return std::chrono::duration_cast<std::chrono::seconds>(stamp.time_since_epoch()).count();
+}
+
+std::filesystem::path versionFolder(const std::filesystem::path& root, std::uint64_t version) {
+    char name[17];
+    std::snprintf(name, sizeof(name), "%016llx", static_cast<unsigned long long>(version));
+    return root / name;
+}
+
+std::vector<Manifest::Record> laterVersions(const Manifest::Contents& existing, const std::filesystem::path& root, std::int64_t importedUsed) {
+    std::map<std::uint64_t, Manifest::VersionRecord> described;
+    for (const auto& record : existing.versions) {
+        const auto [slot, added] = described.try_emplace(record.sourceVersion, record);
+        if (added) continue;
+        if (record.origin == Manifest::OriginImported) slot->second.origin = record.origin;
+        slot->second.folderLastUsed = std::max(slot->second.folderLastUsed, record.folderLastUsed);
+    }
+    std::vector<Manifest::Record> records;
+    for (auto version = existing.versionOrder.rbegin(); version != existing.versionOrder.rend(); ++version) {
+        const auto found = described.find(*version);
+        auto used = lastUsedSeconds(versionFolder(root, *version));
+        if (!used.has_value() && found != described.end() && found->second.folderLastUsed != 0) used = found->second.folderLastUsed;
+        if (!used.has_value() || *used <= importedUsed) continue;
+        const auto origin = found != described.end() ? found->second.origin : Manifest::OriginRecorded;
+        records.push_back(Manifest::Encode(Manifest::VersionRecord{*version, origin, *used}));
+    }
+    return records;
 }
 
 std::uint32_t moduleFlags(const ShaderRecompiler::RecompileResult& module, bool specialized) {
@@ -93,7 +120,7 @@ std::optional<ImportSummary> ImportVersionFolder(const std::filesystem::path& fo
     summary.journalPipelines = journaled.size();
     const auto existing = Manifest::Read(manifest, false);
     const auto imported = [&](std::uint64_t version) {
-        return std::ranges::any_of(existing.versions, [&](const Manifest::VersionRecord& record) { return record.sourceVersion == version; }) || std::ranges::any_of(existing.pipelines, [&](const Manifest::PipelineRecord& record) { return record.sourceVersion == version; });
+        return std::ranges::any_of(existing.versions, [&](const Manifest::VersionRecord& record) { return record.sourceVersion == version && record.origin == Manifest::OriginImported; }) || std::ranges::any_of(existing.pipelines, [&](const Manifest::PipelineRecord& record) { return record.sourceVersion == version; });
     };
     if (imported(summary.sourceVersion)) return summary;
     std::unordered_map<ShaderRecompiler::SpirvContentHash, std::vector<SpecializedEntry>, ContentKey> specialized;
@@ -136,7 +163,8 @@ std::optional<ImportSummary> ImportVersionFolder(const std::filesystem::path& fo
         ++summary.variantEntries;
     }
     std::vector<Manifest::Record> records;
-    records.push_back(Manifest::Encode(Manifest::VersionRecord{summary.sourceVersion, Manifest::OriginImported, lastUsedSeconds(folder)}));
+    const auto used = lastUsedSeconds(folder).value_or(0);
+    records.push_back(Manifest::Encode(Manifest::VersionRecord{summary.sourceVersion, Manifest::OriginImported, used}));
     std::set<std::uint64_t> written;
     std::set<ProgramKey> programs;
     const auto emit = [&](const JournaledModule& module, const VariantEntry& variant, const SpecializedEntry* specialization) {
@@ -195,6 +223,9 @@ std::optional<ImportSummary> ImportVersionFolder(const std::filesystem::path& fo
         records.push_back(Manifest::Encode(record));
         ++summary.programRecords;
     }
+    const auto later = laterVersions(existing, folder.parent_path(), used);
+    summary.laterVersions = later.size();
+    records.insert(records.end(), later.begin(), later.end());
     constexpr std::size_t Batch = 256u;
     for (std::size_t first = 0; first < records.size(); first += Batch) {
         const auto count = std::min(Batch, records.size() - first);
