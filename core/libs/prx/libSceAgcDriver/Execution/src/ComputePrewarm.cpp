@@ -513,7 +513,7 @@ std::string describe(const Counters& counters) {
 
 class RunImpl final : public Run {
 public:
-    RunImpl(Service& service, VulkanDevice& device, PrewarmGate gate, std::uint32_t threads, Mode mode, std::function<std::optional<std::string>()> busy) : service(service), device(device), gate(gate), mode(mode), busy(std::move(busy)) {
+    RunImpl(Service& service, VulkanDevice& device, PrewarmGate gate, std::uint32_t threads, Mode mode, std::function<std::optional<std::string>()> busy) : service(service), device(device), gate(gate), mode(mode), replaceable(mode == Mode::Game && device.Window() == nullptr), busy(std::move(busy)) {
         workers.reserve(threads);
         for (std::uint32_t index = 0; index < threads; ++index) workers.push_back(Libc::StartHostThread([this] { work(); }));
         reporter = Libc::StartHostThread([this] { report(); });
@@ -623,7 +623,7 @@ private:
                 std::lock_guard lock(service.mutex);
                 service.reserved -= estimate;
                 --service.running;
-                if (kept) built.push_back(std::move(job));
+                if (kept && replaceable) built.push_back(std::move(job));
             }
             service.changed.notify_all();
         }
@@ -688,6 +688,7 @@ private:
     VulkanDevice& device;
     PrewarmGate gate;
     Mode mode;
+    bool replaceable;
     std::function<std::optional<std::string>()> busy;
     std::optional<std::string> halted;
     bool stopping = false;
