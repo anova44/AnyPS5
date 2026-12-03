@@ -1,3 +1,7 @@
+if(TARGET agc_driver_compute_prewarm_tests)
+    target_include_directories(agc_driver_compute_prewarm_tests SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/3rdparty/zstd/lib)
+    target_link_libraries(agc_driver_compute_prewarm_tests PRIVATE libzstd_static)
+endif()
 if(BUILD_TESTING AND TARGET agc_driver_compute_prewarm_tests)
     foreach(mode refused-at-use await-prewarming predict predict-current import import-earlier-format import-without-compute precompile milestones precompile-until-present busy-process replacement prewarm-failure precompile-busy precompile-order)
         string(REPLACE "-" "_" name ${mode})

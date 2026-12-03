@@ -330,7 +330,7 @@ void requireSameResult(const RecompileResult& left, const RecompileResult& right
     require(left.workgroupMemoryDwords == right.workgroupMemoryDwords, prefix + "workgroup memory stride differs");
     require(left.poisonedSrtReads == right.poisonedSrtReads, prefix + "poisoned SRT read counts differ");
     require(left.shaderDataUserWords == right.shaderDataUserWords, prefix + "shader-data user words differ");
-    require(left.imageTableRanges == right.imageTableRanges && left.imageTableShader == right.imageTableShader && left.imageTableFaults == right.imageTableFaults && left.imageTablePoison.size() == right.imageTablePoison.size(), prefix + "image table invocation data differs");
+    require(left.imageTableRanges == right.imageTableRanges && left.imageTableShader == right.imageTableShader && left.imageTableFaults == right.imageTableFaults && left.imageTablesSlim == right.imageTablesSlim && left.imageTablePoison.size() == right.imageTablePoison.size(), prefix + "image table invocation data differs");
     require(left.imageTableReadRanges == right.imageTableReadRanges, prefix + "image table read ranges differ");
     require(left.userDataRegisterReads == right.userDataRegisterReads, prefix + "user data register read mask differs");
     for (std::size_t i = 0; i < left.imageTablePoison.size(); ++i) {
@@ -441,6 +441,7 @@ RecompileResult sampleResult() {
     result.imageTableReadRanges = {{{0x1000u, 32u}, {0x1040u, 32u}}, {}, {{0x5000000000ull, 16u}}};
     result.imageTableShader = 0x80003aa700ull;
     result.imageTableFaults = 3u;
+    result.imageTablesSlim = true;
     result.userDataRegisterReads = (std::uint64_t{1} << 63u) | (std::uint64_t{1} << 32u) | 0x25u;
     return result;
 }
@@ -1969,8 +1970,18 @@ int runForeignFormats() {
     auto cut = Fixture::ArtifactModule(RuntimeAbi::Version, prepared.Words(), {});
     cut.pop_back();
     require(!ShaderDiskCache::ForeignArtifactContent(cut).has_value(), "an artifact whose SPIR-V was cut short gave a module");
+    auto unmarked = atUse;
+    unmarked.imageTablesSlim = false;
+    auto marked = atUse;
+    marked.imageTablesSlim = true;
+    std::vector<std::byte> result;
+    ShaderDiskCache::EncodeResult(unmarked, result);
+    std::vector<std::byte> markedResult;
+    ShaderDiskCache::EncodeResult(marked, markedResult);
+    const auto earlierResult = Fixture::ResultWithoutTablesSlim(result, unmarked.shaderDataUserWords.size());
+    require(!earlierResult.empty() && Fixture::ResultWithoutTablesSlim(markedResult, marked.shaderDataUserWords.size()) == earlierResult, "the compute fixture's result does not end in its imageTablesSlim byte, an empty bindless table list, its workgroup memory and its shader data user words");
     const auto foreign = ShaderDiskCache::SourceVersion() ^ 0x5a5a5a5a5a5a5a5aull;
-    for (const auto format : {ShaderDiskCache::OldestForeignFormatVersion - 1u, ShaderDiskCache::OldestForeignFormatVersion, ShaderDiskCache::FormatVersion, ShaderDiskCache::FormatVersion + 1u}) {
+    for (auto format = ShaderDiskCache::OldestForeignFormatVersion - 1u; format <= ShaderDiskCache::FormatVersion + 1u; ++format) {
         const auto what = "an entry of format " + std::to_string(format);
         auto key = variant->key;
         Fixture::SetKeyFormat(key, format);
@@ -1984,8 +1995,10 @@ int runForeignFormats() {
         const auto whole = ShaderDiskCache::ReadForeignEntry(path, true);
         const auto fields = ShaderDiskCache::ParseVariantKey(key);
         const auto specializedWhole = ShaderDiskCache::ReadForeignEntry(specializedPath, true);
+        RecompileResult decodedResult;
         if (!ShaderDiskCache::ReadableForeignFormat(format)) {
             require(!header.has_value() && !whole.has_value() && !fields.has_value() && !specializedWhole.has_value() && !ShaderDiskCache::ReadForeignEntry(specializedPath, false).has_value(), what + " was read");
+            require(!ShaderDiskCache::DecodeResult(result, decodedResult, nullptr, format) && !ShaderDiskCache::DecodeResult(earlierResult, decodedResult, nullptr, format), "a result of " + what + " decodes");
             continue;
         }
         require(header.has_value() && header->format == format && header->sourceVersion == foreign && header->key == key && header->payloadBytes == cutTail.size() && header->payload.empty(), what + ": its header and key were not read");
@@ -1996,9 +2009,16 @@ int runForeignFormats() {
         require(ShaderDiskCache::DecodeEntry(file, key, decoded) == ShaderDiskCache::LoadStatus::Rejected, what + " of another source version loads for use");
         const auto expected = format == ShaderDiskCache::FormatVersion ? ShaderDiskCache::LoadStatus::Loaded : ShaderDiskCache::LoadStatus::Rejected;
         require(ShaderDiskCache::DecodeEntry(Fixture::Encode({format, ShaderDiskCache::SourceVersion(), key, variant->payload}), key, decoded) == expected, what + " of this source version does not load only in the current format");
+        const bool marks = format >= Fixture::TablesSlimFormat;
+        require(ShaderDiskCache::DecodeResult(marks ? result : earlierResult, decodedResult, nullptr, format), what + ": a result in its layout does not decode");
+        std::vector<std::byte> reencoded;
+        ShaderDiskCache::EncodeResult(decodedResult, reencoded);
+        require(reencoded == result, what + ": a result in its layout does not decode into the result it was written from");
+        require(!ShaderDiskCache::DecodeResult(marks ? earlierResult : result, decodedResult, nullptr, format), what + ": a result in the layout of another format decodes");
+        require(ShaderDiskCache::DecodeResult(marks ? markedResult : earlierResult, decodedResult, nullptr, format) && decodedResult.imageTablesSlim == marks, what + (marks ? ": a result marked imageTablesSlim lost its mark" : ": a result has imageTablesSlim set, which its format does not store"));
     }
     removeCacheDirectory(directory);
-    std::cout << "entries of formats " << ShaderDiskCache::OldestForeignFormatVersion << " to " << ShaderDiskCache::FormatVersion << " give their headers, keys and leading SPIR-V to the foreign readers, other formats are refused, and only the current format loads for use\n";
+    std::cout << "entries of formats " << ShaderDiskCache::OldestForeignFormatVersion << " to " << ShaderDiskCache::FormatVersion << " give their headers, keys and leading SPIR-V to the foreign readers and their results decode in their own layout, other formats are refused, and only the current format loads for use\n";
     return 0;
 }
 

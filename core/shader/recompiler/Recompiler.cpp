@@ -2333,6 +2333,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
         }
         result.imageTableRanges = snapshot.tables.ranges;
         result.imageTableShader = snapshot.tables.shader;
+        result.imageTablesSlim = true;
     } else if (!tables.map.empty()) {
         result.imageTablePoison.reserve(tables.poison.size());
         for (const auto& poison : tables.poison) result.imageTablePoison.push_back({poison.words, poison.dwordCount, poison.resource, static_cast<std::uint32_t>(poison.reason)});
@@ -3482,6 +3483,7 @@ std::string PatchedResultDifference(const RecompileResult& patched, const Recomp
         {"imageTableReadRanges", patched.imageTableReadRanges == full.imageTableReadRanges},
         {"imageTableShader", patched.imageTableShader == full.imageTableShader},
         {"imageTableFaults", patched.imageTableFaults == full.imageTableFaults},
+        {"imageTablesSlim", patched.imageTablesSlim == full.imageTablesSlim},
         {"bindlessTables", patched.bindlessTables == full.bindlessTables},
         {"workgroupMemoryDwords", patched.workgroupMemoryDwords == full.workgroupMemoryDwords},
         {"shaderDataUserWords", patched.shaderDataUserWords == full.shaderDataUserWords},

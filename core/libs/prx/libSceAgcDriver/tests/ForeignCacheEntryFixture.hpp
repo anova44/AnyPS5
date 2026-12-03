@@ -14,6 +14,7 @@ namespace ForeignCacheEntryFixture {
 constexpr std::uint32_t EntryMagic = 0x43535041u;
 constexpr std::size_t HeaderBytes = 48u;
 constexpr std::size_t PayloadAlignment = 8u;
+constexpr std::uint32_t TablesSlimFormat = 102u;
 
 struct Entry {
     std::uint32_t format = 0;
@@ -103,6 +104,17 @@ inline std::vector<std::byte> ModuleWithCutTail(std::span<const std::byte> paylo
     const auto module = ArtifactModuleBytes(payload);
     if (module == 0u || module == payload.size()) return {};
     return {payload.begin(), payload.begin() + static_cast<std::ptrdiff_t>(module) + 1};
+}
+
+inline std::vector<std::byte> ResultWithoutTablesSlim(std::span<const std::byte> result, std::size_t shaderDataUserWords) {
+    constexpr std::size_t emptyBindlessTables = sizeof(std::uint64_t);
+    const auto tail = emptyBindlessTables + sizeof(std::uint32_t) + sizeof(std::uint64_t) + shaderDataUserWords * sizeof(std::uint32_t);
+    if (result.size() < tail + 1u) return {};
+    const auto slim = result.size() - tail - 1u;
+    if (std::to_integer<std::uint8_t>(result[slim]) > 1u || At<std::uint64_t>(result, slim + 1u) != 0u || At<std::uint64_t>(result, slim + 1u + emptyBindlessTables + sizeof(std::uint32_t)) != shaderDataUserWords) return {};
+    std::vector<std::byte> earlier(result.begin(), result.begin() + static_cast<std::ptrdiff_t>(slim));
+    earlier.insert(earlier.end(), result.begin() + static_cast<std::ptrdiff_t>(slim) + 1, result.end());
+    return earlier;
 }
 
 }

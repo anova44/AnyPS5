@@ -161,7 +161,9 @@ static_assert(fieldCount<ResourceBlock>() == 5, "ResourceBlock changed: update t
 static_assert(fieldCount<SrtRead>() == 2, "SrtRead changed: update the plan encoder");
 static_assert(fieldCount<UniformFill>() == 5, "UniformFill changed: update the plan encoder");
 static_assert(fieldCount<UniformFillPlan>() == 2, "UniformFillPlan changed: update the plan encoder");
-static_assert(FormatVersion == 101 && OldestForeignFormatVersion == 100, "FormatVersion changed: raise OldestForeignFormatVersion unless the new format lays out the entry header, the cache keys and the artifact's leading runtime ABI version and SPIR-V as the formats from OldestForeignFormatVersion do");
+static_assert(FormatVersion == 102 && OldestForeignFormatVersion == 100, "FormatVersion changed: raise OldestForeignFormatVersion unless the new format lays out the entry header, the cache keys and the artifact's leading runtime ABI version and SPIR-V as the formats from OldestForeignFormatVersion do, and give DecodeResult the result layout of each format it reads");
+
+constexpr std::uint32_t ImageTablesSlimFormat = 102;
 
 constexpr std::uint32_t FileMagic = 0x43535041u;
 
@@ -749,6 +751,7 @@ void encodeInvocation(Writer& writer, const ShaderInvocation& invocation) {
     });
     writer.Value(invocation.imageTableShader);
     writer.Value(invocation.imageTableFaults);
+    writer.Value(invocation.imageTablesSlim);
     writer.List(invocation.bindlessTables, [](Writer& out, const BindlessImageAbi::TableRegistration& table) {
         out.Value(table.base);
         out.Value(table.records);
@@ -762,7 +765,7 @@ void encodeInvocation(Writer& writer, const ShaderInvocation& invocation) {
     });
 }
 
-void decodeInvocation(Reader& reader, ShaderInvocation& invocation) {
+void decodeInvocation(Reader& reader, ShaderInvocation& invocation, std::uint32_t format) {
     invocation.specializationId = 0;
     reader.List(invocation.specialization, 8, [](Reader& in, PipelineSpecializationConstant& constant) {
         in.Value(constant.id);
@@ -801,6 +804,8 @@ void decodeInvocation(Reader& reader, ShaderInvocation& invocation) {
     });
     reader.Value(invocation.imageTableShader);
     reader.Value(invocation.imageTableFaults);
+    invocation.imageTablesSlim = false;
+    if (format >= ImageTablesSlimFormat) reader.Value(invocation.imageTablesSlim);
     reader.List(invocation.bindlessTables, 24, [](Reader& in, BindlessImageAbi::TableRegistration& table) {
         in.Value(table.base);
         in.Value(table.records);
@@ -2134,10 +2139,11 @@ void EncodeResult(const RecompileResult& result, std::vector<std::byte>& out) {
     writer.Values(std::span<const std::uint32_t>(result.shaderDataUserWords));
 }
 
-bool DecodeResult(std::span<const std::byte> bytes, RecompileResult& result, std::shared_ptr<const void> owner) {
+bool DecodeResult(std::span<const std::byte> bytes, RecompileResult& result, std::shared_ptr<const void> owner, std::uint32_t format) {
+    if (!ReadableForeignFormat(format)) return false;
     Reader reader(bytes, std::move(owner));
     decodeArtifact(reader, result);
-    decodeInvocation(reader, result);
+    decodeInvocation(reader, result, format);
     reader.Value(result.workgroupMemoryDwords);
     reader.Values(result.shaderDataUserWords);
     result.drawKeyMemo = {};

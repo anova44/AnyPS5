@@ -6691,7 +6691,7 @@ std::string ResultDifference(const ShaderRecompiler::RecompileResult& a, const S
         {"fragment interface", a.parameterExports == b.parameterExports && a.fragmentParameters.size() == b.fragmentParameters.size() && a.meshBarycentrics.has_value() == b.meshBarycentrics.has_value() && a.stencilReferences == b.stencilReferences && a.stencilReplaySafe == b.stencilReplaySafe && a.stencilReferenceDword == b.stencilReferenceDword && a.layerReplaySafe == b.layerReplaySafe},
         {"push constants", a.pushConstants == b.pushConstants && a.readsDepthRemapPush == b.readsDepthRemapPush},
         {"user data", a.userDataRegisterReads == b.userDataRegisterReads && a.shaderDataUserWords == b.shaderDataUserWords && a.poisonedSrtReads == b.poisonedSrtReads},
-        {"image tables", samePoison && a.imageTableRanges == b.imageTableRanges && a.imageTableReadRanges == b.imageTableReadRanges && a.imageTableShader == b.imageTableShader && a.imageTableFaults == b.imageTableFaults},
+        {"image tables", samePoison && a.imageTableRanges == b.imageTableRanges && a.imageTableReadRanges == b.imageTableReadRanges && a.imageTableShader == b.imageTableShader && a.imageTableFaults == b.imageTableFaults && a.imageTablesSlim == b.imageTablesSlim},
         {"bindless tables", a.bindlessHeap == b.bindlessHeap && a.bindlessTables == b.bindlessTables},
         {"binding count", a.bindings.size() == b.bindings.size()},
     };
@@ -7030,6 +7030,7 @@ void verifyResultMemoDifference() {
          }},
         {"imageTableShader", [](RecompileResult& result) { result.imageTableShader ^= 1u; }},
         {"imageTableFaults", [](RecompileResult& result) { ++result.imageTableFaults; }},
+        {"imageTablesSlim", [](RecompileResult& result) { result.imageTablesSlim = !result.imageTablesSlim; }},
         {"bindlessTables", [](RecompileResult& result) { result.bindlessTables.push_back({.base = 0x10000u, .records = 4u}); }},
         {"workgroupMemoryDwords", [](RecompileResult& result) { ++result.workgroupMemoryDwords; }},
         {"shaderDataUserWords", [](RecompileResult& result) { result.shaderDataUserWords.push_back(9u); }},
@@ -9292,8 +9293,10 @@ void verifyUnboundTableResolution() {
                 require(result.imageTablePoison.size() == kept.size(), "unbound table resolution: the " + what + " result holds " + std::to_string(result.imageTablePoison.size()) + " poison records, expected " + std::to_string(kept.size()));
                 for (std::size_t record = 0; record < kept.size(); ++record) require(result.imageTablePoison[record].reason == static_cast<std::uint32_t>(kept[record].reason), "unbound table resolution: the " + what + " result kept the wrong poison record");
                 require(result.imageTableFaults == 0u && result.imageTableReadRanges.empty() && result.imageTableRanges == snapshot.tables.ranges && !result.imageTableRanges.empty() && result.imageTableShader == snapshot.tables.shader, "unbound table resolution: the " + what + " result kept its faults or read ranges, or lost its table ranges");
+                require(result.imageTablesSlim, "unbound table resolution: the " + what + " result was trimmed but not marked slim");
                 return;
             }
+            require(!result.imageTablesSlim, "unbound table resolution: the " + what + " result kept its full table data but was marked slim");
             require(result.imageTablePoison.size() == expected.poison.size(), "unbound table resolution: the " + what + " result holds " + std::to_string(result.imageTablePoison.size()) + " poison records, expected " + std::to_string(expected.poison.size()));
             for (std::size_t record = 0; record < expected.poison.size(); ++record) {
                 const auto& poison = result.imageTablePoison[record];

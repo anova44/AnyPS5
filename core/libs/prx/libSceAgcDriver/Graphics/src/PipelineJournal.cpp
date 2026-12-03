@@ -58,6 +58,7 @@ constexpr std::uint32_t FileMagic = 0x4c4a5041u;
 // Bumped when the recipe codec, CanonicalPipelineState or the store key change in a way the
 // layout guards above do not catch (a field renumbered or reinterpreted at the same size).
 constexpr std::uint32_t FileFormat = 20u;
+constexpr std::uint32_t UnrecordedResultFormat = 101u;
 constexpr std::uint32_t ModuleRecord = 1u;
 constexpr std::uint32_t GraphicsRecord = 2u;
 constexpr std::uint32_t ComputeRecord = 3u;
@@ -67,7 +68,7 @@ struct FileHeader {
     std::uint32_t magic;
     std::uint32_t format;
     std::uint32_t runtimeAbi;
-    std::uint32_t reserved;
+    std::uint32_t resultFormat;
     std::uint64_t sourceVersion;
     std::uint64_t device;
 };
@@ -1226,7 +1227,7 @@ private:
         }
         std::vector<std::byte> prefix;
         if (fresh) {
-            const FileHeader header{FileMagic, FileFormat, ShaderRecompiler::RuntimeAbi::Version, 0u, ShaderRecompiler::ShaderDiskCache::SourceVersion(), device.load(std::memory_order_relaxed)};
+            const FileHeader header{FileMagic, FileFormat, ShaderRecompiler::RuntimeAbi::Version, ShaderRecompiler::ShaderDiskCache::FormatVersion, ShaderRecompiler::ShaderDiskCache::SourceVersion(), device.load(std::memory_order_relaxed)};
             Writer writer(prefix);
             writer.Raw(header);
             prefix.resize(static_cast<std::size_t>(padded(prefix.size())));
@@ -1640,6 +1641,8 @@ std::optional<JournaledComputeSummary> ReadJournalComputeModules(const std::file
     if (!file.Open() || file.Size() < sizeof(FileHeader)) return std::nullopt;
     FileHeader header;
     if (!file.ReadValue(0, header) || header.magic != FileMagic || header.format != FileFormat || header.runtimeAbi != ShaderRecompiler::RuntimeAbi::Version) return std::nullopt;
+    const auto resultFormat = header.resultFormat != 0u ? header.resultFormat : UnrecordedResultFormat;
+    if (!ShaderRecompiler::ShaderDiskCache::ReadableForeignFormat(resultFormat)) return std::nullopt;
     JournaledComputeSummary summary;
     summary.sourceVersion = header.sourceVersion;
     std::map<ShaderRecompiler::PipelineIdentity, LoadedModule> modules;
@@ -1687,7 +1690,7 @@ std::optional<JournaledComputeSummary> ReadJournalComputeModules(const std::file
         std::vector<std::byte> payload(static_cast<std::size_t>(found->second.payloadBytes));
         std::vector<std::byte> module;
         auto result = std::make_shared<ShaderRecompiler::RecompileResult>();
-        if (!file.Read(found->second.payloadOffset, payload) || ShaderRecompiler::HashBytes(payload) != found->second.payloadHash || !expandModule(payload, module) || !ShaderRecompiler::ShaderDiskCache::DecodeResult(module, *result) || !(DescribedPipelineIdentity(*result) == identity)) {
+        if (!file.Read(found->second.payloadOffset, payload) || ShaderRecompiler::HashBytes(payload) != found->second.payloadHash || !expandModule(payload, module) || !ShaderRecompiler::ShaderDiskCache::DecodeResult(module, *result, nullptr, resultFormat) || !(DescribedPipelineIdentity(*result) == identity)) {
             ++summary.modulesMissing;
             continue;
         }

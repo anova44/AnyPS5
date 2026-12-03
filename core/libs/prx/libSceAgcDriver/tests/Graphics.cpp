@@ -9297,6 +9297,46 @@ void imageTableAllocationTests() {
     }
 }
 
+void slimImageTableGuardTests() {
+    namespace Abi = ShaderRecompiler::ImageTableAbi;
+    for (const bool mapped : {false, true}) {
+        for (const bool slim : {false, true}) {
+            if (!mapped && !slim) continue;
+            mock = MockVulkan{};
+            auto context = mockContext();
+            context.imageTableCapacity = 2;
+            context.limits.maxDescriptorSetSampledImages = 2;
+            context.limits.maxPerStageDescriptorSampledImages = 2;
+            {
+                ShaderRecompiler::RecompileResult program;
+                if (mapped) {
+                    auto map = makeBinding(Role::ImageTableMap, static_cast<std::uint32_t>(ShaderRecompiler::RuntimeAbi::Binding::ImageTableMap), 1, std::vector<std::uint32_t>(Abi::HeaderWords + 2u));
+                    map.guestDescriptor[Abi::HeaderVersion] = Abi::Version;
+                    map.guestDescriptor[Abi::HeaderElementCount] = 2u;
+                    map.guestDescriptor[Abi::HeaderElementFaults] = Abi::HeaderWords;
+                    map.guestDescriptor[Abi::HeaderSamplerFaults] = Abi::HeaderWords + 2u;
+                    program.bindings.push_back(std::move(map));
+                }
+                auto images = makeBinding(Role::ImageTable, ShaderRecompiler::RuntimeAbi::ImageTableBinding, 2u, std::vector<std::uint32_t>(16u));
+                images.kind = Kind::SampledImage;
+                images.imageShapes.resize(2u);
+                images.imageDepthCompare.resize(2u);
+                images.imageSamplers.resize(2u);
+                program.bindings.push_back(std::move(images));
+                program.imageTablesSlim = slim;
+                const AgcDriver::Graphics::CompiledShader shader{ShaderRecompiler::ShaderStage::Compute, &program, 0};
+                const auto build = [&] {
+                    AgcDriver::Graphics::ShaderResources resources(context, shader, {}, true);
+                    resources.Complete();
+                };
+                if (!slim) build();
+                else expectFailure(build, mapped ? "an image table map binding met a result built without table bindings" : "a table binding met a result built without table bindings");
+            }
+            Require(mock.live == 0, "the slim image table guard leaked Vulkan objects");
+        }
+    }
+}
+
 void imageTableSnapshotAllocationTests() {
     namespace Abi = ShaderRecompiler::ImageTableAbi;
     using namespace AgcDriver::Graphics;
@@ -17591,6 +17631,10 @@ int main(int argc, char** argv) {
             imageTableAllocationTests();
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--slim-image-table-guard") {
+            slimImageTableGuardTests();
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--image-table-snapshot") {
             imageTableSnapshotAllocationTests();
             return 0;
@@ -17790,6 +17834,7 @@ int main(int argc, char** argv) {
         descriptorCacheTests();
         bufferBudgetPlacementTests();
         imageTableAllocationTests();
+        slimImageTableGuardTests();
         imageTableSnapshotAllocationTests();
         samplerTableNonSeamlessCubeTests();
         samplerLodBiasTests();

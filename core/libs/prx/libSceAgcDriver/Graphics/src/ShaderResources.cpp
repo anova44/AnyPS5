@@ -6946,6 +6946,7 @@ bool SamplerTableUpdateAfterBind(const Context& context) {
 }
 
 ShaderResources::TableStage& ShaderResources::tableStage(const CompiledShader& shader) {
+    Require(!shader.program->imageTablesSlim, "a table binding met a result built without table bindings, whose table poison, read ranges and faults were trimmed");
     for (auto& table : tableStages) {
         if (table.program == shader.program) return table;
     }
