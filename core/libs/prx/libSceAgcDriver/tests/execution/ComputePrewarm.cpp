@@ -701,6 +701,7 @@ int main(int argc, char** argv) {
         SetEnvironment("APS5_PREWARM_RESERVE_MB", "0");
         SetEnvironment("APS5_PREWARM_SMALL_MB", "1");
         SetEnvironment("APS5_PREWARM_GIANT_MB", "1");
+        SetEnvironment("APS5_PIPELINE_BINARY_STORE", "0");
         struct Cleanup {
             std::filesystem::path directory;
             ~Cleanup() {
