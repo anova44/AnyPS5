@@ -13,6 +13,7 @@
 #include <span>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <limits>
 #include <iterator>
 #include <map>
@@ -172,7 +173,7 @@ struct MutationState {
     std::vector<std::pair<std::uintptr_t, std::size_t>> gpuMapped;
     std::vector<std::pair<std::uintptr_t, std::size_t>> unpinned;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> replaced;
-    std::vector<std::pair<std::uintptr_t, std::size_t>> untrapped;
+    std::vector<std::tuple<std::uintptr_t, std::size_t, bool>> untrapped;
     bool untracked = false;
 };
 
@@ -189,7 +190,8 @@ void resolveTrapsUnlocked(MutationState* state, std::uintptr_t address, std::siz
     }
     const auto pointer = reinterpret_cast<const void*>(begin);
     const auto span = static_cast<std::size_t>(end - begin);
-    if (!GuestWriteWatch::GuestWriteWatchBeginUntrappedAccess_nid_postfix(pointer, span)) {
+    const bool hostWrite = !GuestWriteWatch::GuestWriteWatchBeginUntrappedAccess_nid_postfix(pointer, span);
+    if (hostWrite) {
         state->lock.unlock();
         try {
             GuestWriteWatch::GuestWriteWatchBeginHostWrite_nid_postfix(pointer, span);
@@ -199,7 +201,7 @@ void resolveTrapsUnlocked(MutationState* state, std::uintptr_t address, std::siz
         }
         state->lock.lock();
     }
-    state->untrapped.emplace_back(begin, span);
+    state->untrapped.emplace_back(begin, span, hostWrite);
 #else
     static_cast<void>(state);
     static_cast<void>(address);
@@ -209,7 +211,10 @@ void resolveTrapsUnlocked(MutationState* state, std::uintptr_t address, std::siz
 
 void endUntrapped(MutationState* state) noexcept {
 #ifdef _WIN32
-    for (const auto& [address, bytes] : state->untrapped) GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(reinterpret_cast<const void*>(address), bytes);
+    for (const auto& [address, bytes, hostWrite] : state->untrapped) {
+        if (hostWrite) GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(reinterpret_cast<const void*>(address), bytes);
+        else GuestWriteWatch::GuestWriteWatchEndUntrappedAccess_nid_postfix(reinterpret_cast<const void*>(address), bytes);
+    }
 #else
     static_cast<void>(state);
 #endif
