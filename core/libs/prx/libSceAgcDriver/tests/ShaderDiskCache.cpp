@@ -1807,6 +1807,108 @@ struct ClockRequest {
     }
 };
 
+std::vector<std::filesystem::path> cacheEntries() {
+    std::vector<std::filesystem::path> entries;
+    for (const auto& item : std::filesystem::directory_iterator(ShaderDiskCache::EntryDirectory())) {
+        if (item.is_regular_file() && item.path().extension() == ".bin" && item.path().stem().string().size() == 32u) entries.push_back(item.path());
+    }
+    return entries;
+}
+
+void requireComputeRoundTrip(const RecompileRequest& request, const std::string& what) {
+    std::vector<std::uint64_t> words;
+    RecompileCacheKey::Build(request, words);
+    const auto parsed = RecompileCacheKey::ParseCompute(words, request.shader.code, request.target, request.layout);
+    require(parsed != nullptr, what + ": the compute key did not parse back into its request");
+    std::vector<std::uint64_t> rebuilt;
+    RecompileCacheKey::Build(parsed->request, rebuilt);
+    require(rebuilt == words && parsed->request.context.userData.size() == request.context.userData.size() && std::ranges::all_of(parsed->request.context.userData, [](std::uint32_t word) { return word == 0u; }), what + ": the parsed request does not build the key it came from with zero user data");
+    require(parsed->request.shader.codeAddress == 0u && parsed->request.context.memory.size() == 1u && parsed->request.context.memory[0].bytes.size() == request.shader.code.size_bytes() && parsed->request.layout.pushConstantSizeBytes == request.layout.pushConstantSizeBytes, what + ": the parsed request does not hold its code at address 0 or lost its layout");
+}
+
+int runKeyParsers() {
+    const auto directory = std::filesystem::temp_directory_path() / ("aps5-key-parsers-" + std::to_string(std::random_device{}()));
+    std::filesystem::remove_all(directory);
+    setEnvironment("ANYPS5_NO_SHADER_CACHE", "0");
+    setPathEnvironment("ANYPS5_SHADER_CACHE_DIR", directory);
+    require(ShaderDiskCache::Enabled(), "the disk cache is not enabled");
+    ComputeRequest plain(true);
+    requireComputeRoundTrip(plain.request, "a plain compute request");
+    ComputeRequest shaped(true);
+    shaped.request.context.floatMode = ShaderFloatMode{3u, true, true, false};
+    shaped.request.context.compute->partialThreads = {1u, 1u, 1u};
+    shaped.request.context.compute->groupIdEnable = {true, false, true};
+    shaped.request.context.convertedSamples = true;
+    const std::vector<std::uint32_t> fallbacks{0x40u, 0x80u};
+    const std::vector<std::uint32_t> splitState{3u, 7u, 11u};
+    shaped.request.context.linkedCallFallbacks = fallbacks;
+    shaped.request.context.splitState = splitState;
+    requireComputeRoundTrip(shaped.request, "a compute request with float mode, partial groups, fallbacks and split state");
+    std::vector<std::uint64_t> words;
+    RecompileCacheKey::Build(plain.request, words);
+    for (const auto marker : {std::uint64_t{0x6e616e73757070ull}, std::uint64_t{0x6c6f6f7067756172ull}}) {
+        auto marked = words;
+        marked.insert(marked.begin() + 4, marker);
+        require(RecompileCacheKey::ParseCompute(marked, plain.request.shader.code, plain.request.target, plain.request.layout) == nullptr, "a compute key with a runtime state marker was parsed");
+    }
+    auto otherTarget = plain.request.target;
+    otherTarget.subgroupSize = 64u;
+    require(RecompileCacheKey::ParseCompute(words, plain.request.shader.code, otherTarget, plain.request.layout) == nullptr, "a compute key was parsed against another target");
+    auto otherCode = plain.code;
+    otherCode.back() ^= 1u;
+    require(RecompileCacheKey::ParseCompute(words, otherCode, plain.request.target, plain.request.layout) == nullptr, "a compute key was parsed against other code");
+    ClockRequest fragment;
+    std::vector<std::uint64_t> fragmentWords;
+    RecompileCacheKey::Build(fragment.request, fragmentWords);
+    require(RecompileCacheKey::ParseCompute(fragmentWords, fragment.request.shader.code, fragment.request.target, fragment.request.layout) == nullptr, "a fragment key was parsed as a compute request");
+    std::vector<std::byte> key;
+    ShaderDiskCache::BuildKey(plain.request, 32u, key);
+    const auto variant = ShaderDiskCache::ParseVariantKey(key);
+    require(variant.has_value() && variant->sourceVersion == ShaderDiskCache::SourceVersion() && variant->request == words && std::ranges::equal(variant->code, plain.request.shader.code) && variant->hostSubgroupSize == 32u, "a variant key did not parse into its request words, code and subgroup size");
+    require(variant->layout.descriptorSet == plain.request.layout.descriptorSet && variant->layout.firstBinding == plain.request.layout.firstBinding && variant->layout.pushConstantOffsetBytes == plain.request.layout.pushConstantOffsetBytes && variant->layout.pushConstantSizeBytes == plain.request.layout.pushConstantSizeBytes, "a variant key did not parse into its binding layout");
+    std::vector<std::byte> planKey;
+    ShaderDiskCache::BuildPlanKey(plain.request, 32u, planKey);
+    require(!ShaderDiskCache::ParseVariantKey(planKey).has_value(), "a resource plan key was parsed as a variant key");
+    const auto atUse = Recompile(plain.request);
+    require(atUse.moduleSpecialization != nullptr, "the compute fixture's result does not name its specialization");
+    const auto handle = PrepareShader(plain.request);
+    ShaderDiskCache::Flush();
+    bool sawVariant = false;
+    bool sawSpecialized = false;
+    for (const auto& path : cacheEntries()) {
+        const auto header = ShaderDiskCache::ReadForeignEntry(path, false);
+        require(header.has_value() && header->payload.empty() && header->payloadBytes != 0u && header->sourceVersion == ShaderDiskCache::SourceVersion(), "an entry's header and key were not read on their own");
+        if (const auto fields = ParseSpecializedCacheKey(header->key)) {
+            if (fields->constants != atUse.moduleSpecialization->constants) continue;
+            require(fields->classes == atUse.moduleSpecialization->classes && fields->base == GetPreparedArtifact(*handle).spirv.ContentHash(), "the specialized entry's key does not name the base module and classes the result was specialized from");
+            const auto whole = ShaderDiskCache::ReadForeignEntry(path, true);
+            require(whole.has_value() && whole->payload.size() == atUse.spirv.size() * sizeof(std::uint32_t) && std::memcmp(whole->payload.data(), atUse.spirv.data(), whole->payload.size()) == 0, "the specialized entry does not hold the result's module");
+            sawSpecialized = true;
+            continue;
+        }
+        const auto parsed = ShaderDiskCache::ParseVariantKey(header->key);
+        if (!parsed.has_value() || parsed->request.size() < 2u || parsed->request[1] != static_cast<std::uint64_t>(ShaderStage::Compute) || !std::ranges::equal(parsed->code, plain.request.shader.code)) continue;
+        std::vector<std::byte> file;
+        require(ReadWholeFile(path, file), "cannot read the variant entry");
+        const std::uint64_t foreign = ShaderDiskCache::SourceVersion() ^ 0x5a5a5a5a5a5a5a5aull;
+        std::memcpy(file.data() + 8, &foreign, sizeof(foreign));
+        const auto copy = directory / "foreign" / path.filename();
+        require(WriteFileAtomically(copy, file), "cannot write the variant entry as another version's");
+        const auto entry = ShaderDiskCache::ReadForeignEntry(copy, true);
+        require(entry.has_value() && entry->sourceVersion == foreign && entry->key == header->key && !entry->payload.empty(), "an entry of another source version was not read");
+        const auto content = ShaderDiskCache::ForeignArtifactContent(entry->payload);
+        require(content.has_value() && *content == GetPreparedArtifact(*handle).spirv.ContentHash(), "the variant entry's artifact is not the prepared module");
+        file.back() ^= std::byte{1};
+        require(WriteFileAtomically(copy, file), "cannot corrupt the copied variant entry");
+        require(!ShaderDiskCache::ReadForeignEntry(copy, true).has_value() && ShaderDiskCache::ReadForeignEntry(copy, false).has_value(), "a corrupt payload was read with its entry, or its intact key was not");
+        sawVariant = true;
+    }
+    require(sawVariant && sawSpecialized, "the compute fixture did not store a variant entry and a specialized entry");
+    removeCacheDirectory(directory);
+    std::cout << "compute cache keys, variant keys and entries of another source version parse back into their requests, modules and specializations\n";
+    return 0;
+}
+
 std::string emissionFailure(const RecompileRequest& request) {
     try {
         static_cast<void>(PrepareShader(request));
@@ -3724,6 +3826,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--specialized-switch") return runSwitchedSpecialized();
         if (argc == 2 && std::string_view(argv[1]) == "--specialized-reload") return runSpecializedReload();
         if (argc == 2 && std::string_view(argv[1]) == "--recorded-specialization") return runRecordedSpecialization();
+        if (argc == 2 && std::string_view(argv[1]) == "--key-parsers") return runKeyParsers();
         if (argc == 2 && std::string_view(argv[1]).starts_with("--load-plan")) return runPlanLoadingProcess(argv[1]);
         if (argc == 3 && std::string_view(argv[1]) == "--entry-name") return computeEntryName() == argv[2] ? 0 : 1;
         verifyTraceSwitchKeepsKey(argv[0]);

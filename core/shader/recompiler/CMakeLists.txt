@@ -305,6 +305,7 @@ function(add_shader_recompiler target runtimeTarget)
             RecompileCacheKey::BuildInterface
             RecompileCacheKey::ContextHash
             RecompileCacheKey::HashCode
+            RecompileCacheKey::ParseCompute
             RecompileCacheKey::SealFeatureDigest
             RecompileResult
             MetadataBytes
@@ -315,6 +316,7 @@ function(add_shader_recompiler target runtimeTarget)
             GetPreparedArtifact
             MaterializeShader
             MaterializeRecordedSpecialization
+            ParseSpecializedCacheKey
             RecordedBindingsOf
             RegistrationResult
             ResolveSource
@@ -342,6 +344,9 @@ function(add_shader_recompiler target runtimeTarget)
             ShaderDiskCache::Enabled
             ShaderDiskCache::EncodeResult
             ShaderDiskCache::EntryDirectory
+            ShaderDiskCache::ForeignArtifactContent
+            ShaderDiskCache::ParseVariantKey
+            ShaderDiskCache::ReadForeignEntry
             ShaderDiskCache::SourceVersion
             SrgbDecodeBit
             SrgbUnormFormat

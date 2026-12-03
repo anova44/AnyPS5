@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -89,6 +90,27 @@ void ReleaseMapped(const SharedSpirv& spirv) noexcept;
 void Shutdown();
 [[nodiscard]] unsigned Writers();
 [[nodiscard]] Counters Totals();
+
+struct ForeignEntry {
+    std::uint64_t sourceVersion = 0;
+    std::uint64_t payloadBytes = 0;
+    std::vector<std::byte> key;
+    std::vector<std::byte> payload;
+};
+
+[[nodiscard]] std::optional<ForeignEntry> ReadForeignEntry(const std::filesystem::path& file, bool withPayload);
+
+struct VariantKeyFields {
+    std::uint64_t sourceVersion = 0;
+    std::uint8_t gcn = 0;
+    std::vector<std::uint64_t> request;
+    std::vector<std::uint32_t> code;
+    std::uint32_t hostSubgroupSize = 0;
+    BindingLayout layout;
+};
+
+[[nodiscard]] std::optional<VariantKeyFields> ParseVariantKey(std::span<const std::byte> key);
+[[nodiscard]] std::optional<SpirvContentHash> ForeignArtifactContent(std::span<const std::byte> payload);
 
 }
 

@@ -2285,4 +2285,97 @@ Counters Totals() {
     return store().Totals();
 }
 
+std::optional<ForeignEntry> ReadForeignEntry(const std::filesystem::path& file, bool withPayload) {
+    std::vector<std::byte> bytes;
+    if (withPayload) {
+        if (!ReadWholeFile(file, bytes)) return std::nullopt;
+    } else {
+        std::error_code error;
+#ifdef _WIN32
+        const auto native = NativeCachePath_nid_no_patch(file, error);
+        if (error) return std::nullopt;
+#else
+        const auto& native = file;
+#endif
+        std::ifstream input(native, std::ios::binary);
+        if (!input) return std::nullopt;
+        bytes.resize(sizeof(FileHeader));
+        if (!input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()))) return std::nullopt;
+        FileHeader header;
+        std::memcpy(&header, bytes.data(), sizeof(header));
+        if (header.magic != FileMagic || header.format != FormatVersion || header.keyBytes > (std::uint64_t{1} << 30u)) return std::nullopt;
+        bytes.resize(sizeof(FileHeader) + static_cast<std::size_t>(header.keyBytes));
+        if (!input.read(reinterpret_cast<char*>(bytes.data() + sizeof(FileHeader)), static_cast<std::streamsize>(header.keyBytes))) return std::nullopt;
+    }
+    if (bytes.size() < sizeof(FileHeader)) return std::nullopt;
+    FileHeader header;
+    std::memcpy(&header, bytes.data(), sizeof(header));
+    if (header.magic != FileMagic || header.format != FormatVersion || header.keyBytes > bytes.size() - sizeof(FileHeader)) return std::nullopt;
+    const auto key = std::span<const std::byte>(bytes).subspan(sizeof(FileHeader), static_cast<std::size_t>(header.keyBytes));
+    if (HashBytes(key) != header.keyHash) return std::nullopt;
+    ForeignEntry entry;
+    entry.sourceVersion = header.sourceVersion;
+    entry.payloadBytes = header.payloadBytes;
+    entry.key.assign(key.begin(), key.end());
+    if (!withPayload) return entry;
+    const auto payloadOffset = PayloadOffset(static_cast<std::size_t>(header.keyBytes));
+    if (payloadOffset > bytes.size() || header.payloadBytes != bytes.size() - payloadOffset) return std::nullopt;
+    const auto padding = std::span<const std::byte>(bytes).subspan(sizeof(FileHeader) + key.size(), payloadOffset - sizeof(FileHeader) - key.size());
+    if (std::ranges::any_of(padding, [](std::byte value) { return value != std::byte{0}; })) return std::nullopt;
+    const auto payload = std::span<const std::byte>(bytes).subspan(payloadOffset);
+    if (HashBytes(payload) != header.payloadHash) return std::nullopt;
+    entry.payload.assign(payload.begin(), payload.end());
+    return entry;
+}
+
+std::optional<VariantKeyFields> ParseVariantKey(std::span<const std::byte> key) {
+    std::size_t position = 0;
+    bool ok = true;
+    const auto take = [&](void* value, std::size_t bytes) {
+        if (!ok || key.size() - position < bytes) {
+            ok = false;
+            return;
+        }
+        if (bytes != 0u) std::memcpy(value, key.data() + position, bytes);
+        position += bytes;
+    };
+    std::uint32_t magic = 0;
+    std::uint32_t format = 0;
+    VariantKeyFields fields;
+    take(&magic, sizeof(magic));
+    take(&format, sizeof(format));
+    take(&fields.sourceVersion, sizeof(fields.sourceVersion));
+    take(&fields.gcn, sizeof(fields.gcn));
+    if (!ok || magic != FileMagic || format != FormatVersion) return std::nullopt;
+    std::uint32_t kind = 0;
+    if (key.size() - position >= sizeof(kind)) {
+        std::memcpy(&kind, key.data() + position, sizeof(kind));
+        if (kind == PlanEntryKind) return std::nullopt;
+    }
+    std::uint64_t count = 0;
+    take(&count, sizeof(count));
+    if (!ok || count > (key.size() - position) / sizeof(std::uint64_t)) return std::nullopt;
+    fields.request.resize(static_cast<std::size_t>(count));
+    take(fields.request.data(), fields.request.size() * sizeof(std::uint64_t));
+    take(&count, sizeof(count));
+    if (!ok || count > (key.size() - position) / sizeof(std::uint32_t)) return std::nullopt;
+    fields.code.resize(static_cast<std::size_t>(count));
+    take(fields.code.data(), fields.code.size() * sizeof(std::uint32_t));
+    take(&fields.hostSubgroupSize, sizeof(fields.hostSubgroupSize));
+    take(&fields.layout.descriptorSet, sizeof(fields.layout.descriptorSet));
+    take(&fields.layout.firstBinding, sizeof(fields.layout.firstBinding));
+    take(&fields.layout.pushConstantOffsetBytes, sizeof(fields.layout.pushConstantOffsetBytes));
+    take(&fields.layout.pushConstantSizeBytes, sizeof(fields.layout.pushConstantSizeBytes));
+    if (!ok || fields.request.size() < 2u) return std::nullopt;
+    return fields;
+}
+
+std::optional<SpirvContentHash> ForeignArtifactContent(std::span<const std::byte> payload) {
+    Reader reader(payload);
+    CompiledShaderArtifact artifact;
+    decodeArtifact(reader, artifact);
+    if (!reader.Ok() || artifact.runtimeAbiVersion != RuntimeAbi::Version || artifact.spirv.empty()) return std::nullopt;
+    return artifact.spirv.ContentHash();
+}
+
 }

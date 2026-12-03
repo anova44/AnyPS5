@@ -1075,6 +1075,15 @@ struct RecompileResult : CompiledShaderArtifact, ShaderInvocation {
 
 [[nodiscard]] std::uint64_t MetadataBytes(const RecompileResult& result);
 
+struct SpecializedCacheKeyFields {
+    SpirvContentHash base;
+    std::uint32_t hostSubgroupSize = 0;
+    std::vector<std::uint32_t> classes;
+    std::vector<PipelineSpecializationConstant> constants;
+};
+
+[[nodiscard]] std::optional<SpecializedCacheKeyFields> ParseSpecializedCacheKey(std::span<const std::byte> key);
+
 [[nodiscard]] std::optional<MeshBarycentricLayout> MeshBarycentricLayoutOf(const RecompileResult& fragment);
 
 struct MeshOutputUse {

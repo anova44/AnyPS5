@@ -8,10 +8,20 @@
 #include <bit>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <type_traits>
 
 namespace ShaderRecompiler {
+
+struct ParsedComputeRequest {
+    std::vector<std::uint32_t> code;
+    std::vector<std::uint32_t> userData;
+    std::vector<std::uint32_t> fallbacks;
+    std::vector<std::uint32_t> splitState;
+    std::array<MemoryRegion, 1> memory{};
+    RecompileRequest request{};
+};
 
 class RecompileCacheKey {
 public:
@@ -89,6 +99,81 @@ public:
         for (; index + 2 <= code.size(); index += 2) mix(code[index] | (static_cast<std::uint64_t>(code[index + 1]) << 32u));
         if (index < code.size()) mix(code[index]);
         return hash;
+    }
+
+    static std::unique_ptr<ParsedComputeRequest> ParseCompute(std::span<const std::uint64_t> words, std::span<const std::uint32_t> code, const SpirvTarget& target, const BindingLayout& layout) {
+        constexpr std::uint64_t NanMarker = 0x6e616e73757070ull;
+        constexpr std::uint64_t LoopGuardMarker = 0x6c6f6f7067756172ull;
+        std::size_t position = 0;
+        bool ok = true;
+        const auto take = [&]() -> std::uint64_t {
+            if (!ok || position >= words.size()) {
+                ok = false;
+                return 0;
+            }
+            return words[position++];
+        };
+        const auto narrow = [&](std::uint64_t value) -> std::uint32_t {
+            if (value > 0xffffffffull) ok = false;
+            return static_cast<std::uint32_t>(value);
+        };
+        const auto flag = [&](std::uint64_t value) {
+            if (value > 1u) ok = false;
+            return value == 1u;
+        };
+        if (take() != RuntimeAbi::Version || take() != static_cast<std::uint64_t>(ShaderStage::Compute)) return nullptr;
+        if (take() != code.size() || take() != HashCode(code) || !ok) return nullptr;
+        if (position < words.size() && (words[position] == NanMarker || words[position] == LoopGuardMarker)) return nullptr;
+        auto parsed = std::make_unique<ParsedComputeRequest>();
+        parsed->code.assign(code.begin(), code.end());
+        auto& context = parsed->request.context;
+        context.waveSize = narrow(take());
+        context.userDataBaseRegister = narrow(take());
+        const auto userData = take();
+        if (!ok || userData > 0x10000u) return nullptr;
+        parsed->userData.assign(static_cast<std::size_t>(userData), 0u);
+        if (!flag(take())) return nullptr;
+        ShaderComputeStageInfo compute{};
+        for (auto& threads : compute.numThreads) threads = narrow(take());
+        compute.ldsSizeDwords = narrow(take());
+        for (auto& enabled : compute.groupIdEnable) enabled = flag(take());
+        compute.tgSizeEnable = flag(take());
+        compute.threadIdComponentCount = narrow(take());
+        compute.partialThreads = flag(take()) ? std::array<std::uint32_t, 3>{1u, 1u, 1u} : std::array<std::uint32_t, 3>{};
+        compute.scratchDwords = narrow(take());
+        compute.granulatedVgprCount = narrow(take());
+        compute.sharedVgprBlocks = narrow(take());
+        context.compute = compute;
+        if (flag(take()) || flag(take())) return nullptr;
+        if (flag(take())) {
+            ShaderFloatMode mode;
+            mode.floatMode = narrow(take());
+            mode.dx10Clamp = flag(take());
+            mode.ieeeMode = flag(take());
+            mode.fp16Overflow = flag(take());
+            context.floatMode = mode;
+        }
+        context.convertedSamples = flag(take());
+        context.layerRowSamples = flag(take());
+        const auto fallbacks = take();
+        if (!ok || fallbacks > words.size() - position) return nullptr;
+        for (std::uint64_t index = 0; index < fallbacks; ++index) parsed->fallbacks.push_back(narrow(take()));
+        const auto splitState = take();
+        if (!ok || splitState > words.size() - position) return nullptr;
+        for (std::uint64_t index = 0; index < splitState; ++index) parsed->splitState.push_back(narrow(take()));
+        if (!ok) return nullptr;
+        parsed->memory[0] = {0u, std::as_bytes(std::span<const std::uint32_t>(parsed->code))};
+        parsed->request.shader = {ShaderStage::Compute, 0u, parsed->code, 0u, {}};
+        context.userData = parsed->userData;
+        context.memory = std::span<const MemoryRegion>(parsed->memory);
+        context.linkedCallFallbacks = parsed->fallbacks;
+        context.splitState = parsed->splitState;
+        parsed->request.target = target;
+        parsed->request.layout = layout;
+        std::vector<std::uint64_t> rebuilt;
+        Build(parsed->request, rebuilt);
+        if (!std::ranges::equal(rebuilt, words)) return nullptr;
+        return parsed;
     }
 
 private:

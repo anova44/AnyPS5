@@ -3473,6 +3473,53 @@ std::shared_ptr<const RecompileResult> MaterializeShader(const RecompileRequest&
     return result;
 }
 
+std::optional<SpecializedCacheKeyFields> ParseSpecializedCacheKey(std::span<const std::byte> key) {
+    constexpr std::string_view tag = "specialized-spirv";
+    if (key.size() < tag.size() || std::memcmp(key.data(), tag.data(), tag.size()) != 0) return std::nullopt;
+    std::size_t position = tag.size();
+    bool ok = true;
+    const auto take = [&]() -> std::uint64_t {
+        std::uint64_t value = 0;
+        if (!ok || key.size() - position < sizeof(value)) {
+            ok = false;
+            return 0;
+        }
+        std::memcpy(&value, key.data() + position, sizeof(value));
+        position += sizeof(value);
+        return value;
+    };
+    const auto count = [&](std::uint64_t perItem) -> std::size_t {
+        const auto items = take();
+        if (!ok || items > (key.size() - position) / (perItem * sizeof(std::uint64_t))) {
+            ok = false;
+            return 0;
+        }
+        return static_cast<std::size_t>(items);
+    };
+    SpecializedCacheKeyFields fields;
+    fields.base.low = take();
+    fields.base.high = take();
+    const auto patches = count(4u);
+    for (std::size_t index = 0; ok && index < patches * 4u; ++index) static_cast<void>(take());
+    const auto stencil = count(1u);
+    for (std::size_t index = 0; ok && index < stencil; ++index) static_cast<void>(take());
+    static_cast<void>(take());
+    fields.hostSubgroupSize = static_cast<std::uint32_t>(take());
+    static_cast<void>(take());
+    static_cast<void>(take());
+    const auto classes = count(1u);
+    fields.classes.reserve(classes);
+    for (std::size_t index = 0; ok && index < classes; ++index) fields.classes.push_back(static_cast<std::uint32_t>(take()));
+    const auto constants = count(1u);
+    fields.constants.reserve(constants);
+    for (std::size_t index = 0; ok && index < constants; ++index) {
+        const auto word = take();
+        fields.constants.push_back({static_cast<std::uint32_t>(word >> 32u), static_cast<std::uint32_t>(word)});
+    }
+    if (!ok) return std::nullopt;
+    return fields;
+}
+
 std::vector<RecordedBinding> RecordedBindingsOf(const RecompileResult& result) {
     std::vector<RecordedBinding> bindings;
     bindings.reserve(result.bindings.size());
