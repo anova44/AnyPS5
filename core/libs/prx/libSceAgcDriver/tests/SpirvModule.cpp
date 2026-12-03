@@ -1967,6 +1967,213 @@ void testLongChainsMergeIntoOneBlock() {
     check(countOf(specialized, spv::OpLabel) == 1u && countOf(specialized, spv::OpBranch) == 0u, "a long chain of blocks that each have one predecessor was not merged into one block");
 }
 
+struct HoistIds {
+    std::uint32_t merge = 0;
+    std::uint32_t uniformValue = 0;
+};
+
+std::vector<std::uint32_t> uniformSiblingsModule(HoistIds& ids) {
+    NumberingFixture f;
+    const auto zero = f.U32(0u);
+    const auto mask = f.U32(0x7fffffffu);
+    const auto infinity = f.U32(0x7f800000u);
+    const auto element = f.ElementPointer();
+    const auto table = f.StorageBuffer(spv::DecorationNonWritable);
+    const std::array outputs{f.Output(f.typePrivatePtr), f.Output(f.typePrivatePtr)};
+    f.Begin();
+    const auto lane = f.Value(spv::OpLoad, f.typeU32, {f.lane});
+    ids.uniformValue = f.Value(spv::OpLoad, f.typeU32, {f.Value(spv::OpAccessChain, element, {table, zero, f.U32(1u)})});
+    const auto divergent = f.Value(spv::OpINotEqual, f.typeBool, {lane, zero});
+    const std::array arms{f.module.AllocateId(), f.module.AllocateId()};
+    ids.merge = f.module.AllocateId();
+    f.module.AddFunction(spv::OpSelectionMerge, ids.merge, spv::SelectionControlMaskNone);
+    f.module.AddFunction(spv::OpBranchConditional, divergent, arms[0], arms[1]);
+    for (std::size_t arm = 0; arm < arms.size(); ++arm) {
+        f.module.AddFunction(spv::OpLabel, arms[arm]);
+        const auto masked = f.Value(spv::OpBitwiseAnd, f.typeU32, {ids.uniformValue, mask});
+        const auto test = f.Value(spv::OpUGreaterThan, f.typeBool, {masked, infinity});
+        f.Store(outputs[arm], f.Value(spv::OpSelect, f.typeU32, {test, f.U32(2u), f.U32(3u)}));
+        f.module.AddFunction(spv::OpBranch, ids.merge);
+    }
+    f.module.AddFunction(spv::OpLabel, ids.merge);
+    return f.End();
+}
+
+std::size_t positionOf(const std::vector<std::uint32_t>& words, spv::Op op) {
+    for (std::size_t cursor = 5; cursor < words.size() && (words[cursor] >> 16u) != 0u; cursor += words[cursor] >> 16u) {
+        if ((words[cursor] & 0xffffu) == static_cast<std::uint32_t>(op)) return cursor;
+    }
+    return words.size();
+}
+
+void testUniformSiblingValuesAreHoisted() {
+    HoistIds ids;
+    const auto specialized = SpecializeSpirv(uniformSiblingsModule(ids));
+    if (!switchedOn("APS5_SPIRV_UNIFORM_HOISTING")) {
+        check(countOf(specialized, spv::OpBitwiseAnd) == 2u && countOf(specialized, spv::OpUGreaterThan) == 2u && countOf(specialized, spv::OpSelect) == 2u, "without uniform hoisting a uniform value computed in both arms of a branch was hoisted");
+        return;
+    }
+    check(countOf(specialized, spv::OpBitwiseAnd) == 1u && countOf(specialized, spv::OpUGreaterThan) == 1u && countOf(specialized, spv::OpSelect) == 1u, "a uniform value computed in both arms of a branch was not hoisted to the branch");
+    const auto header = positionOf(specialized, spv::OpSelectionMerge);
+    check(positionOf(specialized, spv::OpBitwiseAnd) < header && positionOf(specialized, spv::OpUGreaterThan) < header && positionOf(specialized, spv::OpSelect) < header, "a hoisted uniform value is not computed in the block that dominates both arms");
+    const auto stores = instructionsOf(specialized, spv::OpStore);
+    const auto selects = instructionsOf(specialized, spv::OpSelect);
+    check(stores.size() == 2u && selects.size() == 1u && stores[0][2] == selects[0][2] && stores[1][2] == selects[0][2], "the arms do not store the hoisted value");
+}
+
+std::vector<std::uint32_t> unhoistedSiblingsModule() {
+    NumberingFixture f;
+    const auto zero = f.U32(0u);
+    const auto one = f.U32(1u);
+    const auto element = f.ElementPointer();
+    const auto table = f.StorageBuffer(spv::DecorationNonWritable);
+    const auto writable = f.StorageBuffer(spv::DecorationMax);
+    const auto output = f.Output(f.typePrivatePtr);
+    f.Begin();
+    const auto lane = f.Value(spv::OpLoad, f.typeU32, {f.lane});
+    const auto uniformValue = f.Value(spv::OpLoad, f.typeU32, {f.Value(spv::OpAccessChain, element, {table, zero, one})});
+    const auto divisor = f.Value(spv::OpBitwiseOr, f.typeU32, {uniformValue, f.U32(4u)});
+    const auto divergent = f.Value(spv::OpINotEqual, f.typeBool, {lane, zero});
+    const auto tableSlot = f.Value(spv::OpAccessChain, element, {table, zero, zero});
+    const auto writableSlot = f.Value(spv::OpAccessChain, element, {writable, zero, zero});
+    const std::array arms{f.module.AllocateId(), f.module.AllocateId()};
+    const auto merge = f.module.AllocateId();
+    f.module.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlMaskNone);
+    f.module.AddFunction(spv::OpBranchConditional, divergent, arms[0], arms[1]);
+    for (const auto arm : arms) {
+        f.module.AddFunction(spv::OpLabel, arm);
+        const auto quotient = f.Value(spv::OpUDiv, f.typeU32, {uniformValue, divisor});
+        const auto loaded = f.Value(spv::OpLoad, f.typeU32, {tableSlot});
+        const auto written = f.Value(spv::OpLoad, f.typeU32, {writableSlot});
+        const auto counted = f.Value(spv::OpAtomicIAdd, f.typeU32, {writableSlot, one, zero, one});
+        const auto laneSum = f.Value(spv::OpIAdd, f.typeU32, {lane, one});
+        auto sum = quotient;
+        for (const auto value : {loaded, written, counted, laneSum}) sum = f.Value(spv::OpIAdd, f.typeU32, {sum, value});
+        f.Store(output, sum);
+        f.module.AddFunction(spv::OpBranch, merge);
+    }
+    f.module.AddFunction(spv::OpLabel, merge);
+    return f.End();
+}
+
+void testUnhoistableSiblingValuesStay() {
+    const auto specialized = SpecializeSpirv(unhoistedSiblingsModule());
+    check(countOf(specialized, spv::OpUDiv) == 2u, "a uniform division was hoisted out of the branches that compute it");
+    check(countOf(specialized, spv::OpLoad) == 6u, "a load in two branches was hoisted out of them");
+    check(countOf(specialized, spv::OpAtomicIAdd) == 2u, "an atomic in two branches was hoisted or merged");
+    check(countOf(specialized, spv::OpIAdd) == 10u, "a lane-dependent value or a sum of loaded values was hoisted out of the branches that compute it");
+    const auto specializedSiblings = SpecializeSpirv(siblingValuesModule());
+    check(countOf(specializedSiblings, spv::OpBitwiseAnd) == 2u && countOf(specializedSiblings, spv::OpUGreaterThan) == 2u, "a lane-dependent value was hoisted out of the branches that compute it");
+}
+
+std::vector<std::uint32_t> loopHoistModule(bool afterLoop) {
+    NumberingFixture f;
+    const auto zero = f.U32(0u);
+    const auto mask = f.U32(0xffu);
+    const auto element = f.ElementPointer();
+    const auto table = f.StorageBuffer(spv::DecorationNonWritable);
+    const auto output = f.Output(f.typePrivatePtr);
+    f.Begin();
+    const auto lane = f.Value(spv::OpLoad, f.typeU32, {f.lane});
+    const auto uniformValue = f.Value(spv::OpLoad, f.typeU32, {f.Value(spv::OpAccessChain, element, {table, zero, zero})});
+    const auto divergent = f.Value(spv::OpINotEqual, f.typeBool, {lane, zero});
+    const auto header = f.module.AllocateId();
+    const auto body = f.module.AllocateId();
+    const auto continueTarget = f.module.AllocateId();
+    const auto loopMerge = f.module.AllocateId();
+    f.module.AddFunction(spv::OpBranch, header);
+    f.module.AddFunction(spv::OpLabel, header);
+    f.module.AddFunction(spv::OpLoopMerge, loopMerge, continueTarget, spv::LoopControlMaskNone);
+    f.module.AddFunction(spv::OpBranchConditional, divergent, body, loopMerge);
+    f.module.AddFunction(spv::OpLabel, body);
+    if (afterLoop) {
+        f.Store(output, f.Value(spv::OpBitwiseAnd, f.typeU32, {uniformValue, mask}));
+        f.module.AddFunction(spv::OpBranch, continueTarget);
+    } else {
+        const std::array arms{f.module.AllocateId(), f.module.AllocateId()};
+        const auto join = f.module.AllocateId();
+        f.module.AddFunction(spv::OpSelectionMerge, join, spv::SelectionControlMaskNone);
+        f.module.AddFunction(spv::OpBranchConditional, divergent, arms[0], arms[1]);
+        for (const auto arm : arms) {
+            f.module.AddFunction(spv::OpLabel, arm);
+            f.Store(output, f.Value(spv::OpBitwiseAnd, f.typeU32, {uniformValue, mask}));
+            f.module.AddFunction(spv::OpBranch, join);
+        }
+        f.module.AddFunction(spv::OpLabel, join);
+        f.module.AddFunction(spv::OpBranch, continueTarget);
+    }
+    f.module.AddFunction(spv::OpLabel, continueTarget);
+    f.module.AddFunction(spv::OpBranch, header);
+    f.module.AddFunction(spv::OpLabel, loopMerge);
+    if (afterLoop) f.Store(output, f.Value(spv::OpBitwiseAnd, f.typeU32, {uniformValue, mask}));
+    return f.End();
+}
+
+void testHoistingStaysOutOfLoops() {
+    check(countOf(SpecializeSpirv(loopHoistModule(true)), spv::OpBitwiseAnd) == 2u, "a value computed in a loop and after it was hoisted into the loop header");
+    const auto inside = SpecializeSpirv(loopHoistModule(false));
+    if (!switchedOn("APS5_SPIRV_UNIFORM_HOISTING")) {
+        check(countOf(inside, spv::OpBitwiseAnd) == 2u, "without uniform hoisting a uniform value computed in both arms of a branch inside a loop was hoisted");
+        return;
+    }
+    check(countOf(inside, spv::OpBitwiseAnd) == 1u, "a uniform value computed in both arms of a branch inside a loop was not hoisted to the branch");
+    check(positionOf(inside, spv::OpBitwiseAnd) > positionOf(inside, spv::OpLoopMerge), "a uniform value was hoisted out of the loop that computes it");
+}
+
+void testHoistingIsStable() {
+    HoistIds ids;
+    for (const auto& module : {uniformSiblingsModule(ids), unhoistedSiblingsModule(), loopHoistModule(true), loopHoistModule(false)}) {
+        const auto once = SpecializeSpirv(module);
+        check(SpecializeSpirv(module) == once, "two hoisting runs on one module gave different words");
+        check(SpecializeSpirv(once) == once, "hoisting a hoisted module again changed it");
+    }
+}
+
+std::vector<std::uint32_t> detourSiblingsModule(std::array<std::uint32_t, 2>& outputs) {
+    NumberingFixture f;
+    const auto zero = f.U32(0u);
+    const auto five = f.U32(5u);
+    const auto element = f.ElementPointer();
+    const auto table = f.StorageBuffer(spv::DecorationNonWritable);
+    outputs = {f.Output(f.typePrivatePtr), f.Output(f.typePrivatePtr)};
+    f.Begin();
+    const auto lane = f.Value(spv::OpLoad, f.typeU32, {f.lane});
+    const auto pointer = f.Value(spv::OpAccessChain, element, {table, zero, f.U32(1u)});
+    const auto uniformValue = f.Value(spv::OpLoad, f.typeU32, {pointer});
+    const auto divergent = f.Value(spv::OpIEqual, f.typeBool, {lane, zero});
+    const auto detour = f.module.AllocateId();
+    const auto sibling = f.module.AllocateId();
+    const auto body = f.module.AllocateId();
+    const auto merge = f.module.AllocateId();
+    f.module.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlMaskNone);
+    f.module.AddFunction(spv::OpBranchConditional, divergent, detour, sibling);
+    f.module.AddFunction(spv::OpLabel, detour);
+    f.module.AddFunction(spv::OpBranch, body);
+    f.module.AddFunction(spv::OpLabel, sibling);
+    const auto reloaded = f.Value(spv::OpLoad, f.typeU32, {pointer});
+    f.Store(outputs[1], f.Value(spv::OpIAdd, f.typeU32, {five, reloaded}));
+    f.module.AddFunction(spv::OpBranch, merge);
+    f.module.AddFunction(spv::OpLabel, body);
+    f.Store(outputs[0], f.Value(spv::OpIAdd, f.typeU32, {uniformValue, five}));
+    f.module.AddFunction(spv::OpBranch, merge);
+    f.module.AddFunction(spv::OpLabel, merge);
+    return f.End();
+}
+
+void testHoistingSeesBlocksMovedByMerging() {
+    std::array<std::uint32_t, 2> outputs{};
+    const auto specialized = SpecializeSpirv(detourSiblingsModule(outputs));
+    check(SpecializeSpirv(specialized) == specialized, "specializing a module whose merged blocks moved a uniform value ahead of its sibling again changed it");
+    const bool hoisted = switchedOn("APS5_SPIRV_UNIFORM_HOISTING") && (SpirvValueNumbering() || switchedOn("APS5_SPIRV_CFG_CLEANUP"));
+    if (!hoisted) {
+        check(countOf(specialized, spv::OpIAdd) == 2u, "a uniform sum whose sibling reads a reloaded operand was hoisted without numbering, block merging or hoisting");
+        return;
+    }
+    const auto sums = instructionsOf(specialized, spv::OpIAdd);
+    check(sums.size() == 1u && positionOf(specialized, spv::OpIAdd) < positionOf(specialized, spv::OpSelectionMerge), "a uniform sum computed in both arms of a branch was not hoisted to the branch");
+    check(sums.size() == 1u && storedValue(specialized, outputs[0]) == sums[0][2] && storedValue(specialized, outputs[1]) == sums[0][2], "the arms do not store the hoisted sum");
+}
+
 int main() {
     testNormalizedConstantsIgnoreDeadValuesAndDeclarationOrder();
     testNormalizedIdsStayBelowTheInputBound();
@@ -2022,6 +2229,11 @@ int main() {
     testCleanupIsStable();
     testForwardingCasesAreSpliced();
     testLongChainsMergeIntoOneBlock();
+    testUniformSiblingValuesAreHoisted();
+    testUnhoistableSiblingValuesStay();
+    testHoistingStaysOutOfLoops();
+    testHoistingIsStable();
+    testHoistingSeesBlocksMovedByMerging();
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;

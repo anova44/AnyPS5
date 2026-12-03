@@ -604,6 +604,71 @@ constexpr std::uint64_t CanonicalKey(std::uint32_t type, std::uint32_t value) {
     return (static_cast<std::uint64_t>(type) << 32u) | value;
 }
 
+bool Hoistable(spv::Op op) {
+    switch (op) {
+    case spv::OpIAdd:
+    case spv::OpISub:
+    case spv::OpIMul:
+    case spv::OpSNegate:
+    case spv::OpNot:
+    case spv::OpBitwiseAnd:
+    case spv::OpBitwiseOr:
+    case spv::OpBitwiseXor:
+    case spv::OpShiftRightLogical:
+    case spv::OpShiftRightArithmetic:
+    case spv::OpShiftLeftLogical:
+    case spv::OpBitFieldInsert:
+    case spv::OpBitFieldSExtract:
+    case spv::OpBitFieldUExtract:
+    case spv::OpBitReverse:
+    case spv::OpBitCount:
+    case spv::OpIEqual:
+    case spv::OpINotEqual:
+    case spv::OpUGreaterThan:
+    case spv::OpSGreaterThan:
+    case spv::OpUGreaterThanEqual:
+    case spv::OpSGreaterThanEqual:
+    case spv::OpULessThan:
+    case spv::OpSLessThan:
+    case spv::OpULessThanEqual:
+    case spv::OpSLessThanEqual:
+    case spv::OpLogicalEqual:
+    case spv::OpLogicalNotEqual:
+    case spv::OpLogicalOr:
+    case spv::OpLogicalAnd:
+    case spv::OpLogicalNot:
+    case spv::OpSelect:
+    case spv::OpUConvert:
+    case spv::OpSConvert:
+    case spv::OpBitcast:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool UniformBuiltIn(std::uint32_t builtIn) {
+    switch (builtIn) {
+    case spv::BuiltInWorkgroupId:
+    case spv::BuiltInNumWorkgroups:
+    case spv::BuiltInWorkgroupSize:
+    case spv::BuiltInSubgroupSize:
+    case spv::BuiltInNumSubgroups:
+    case spv::BuiltInSubgroupId:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool UniformHoistingEnabled() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("APS5_SPIRV_UNIFORM_HOISTING");
+        return text == nullptr || std::string_view(text) != "0";
+    }();
+    return enabled;
+}
+
 bool CfgCleanupEnabled() {
     static const bool enabled = [] {
         const char* text = std::getenv("APS5_SPIRV_CFG_CLEANUP");
@@ -754,7 +819,7 @@ private:
 
 class Specialization {
 public:
-    explicit Specialization(std::span<const std::uint32_t> words) : arena(words.size()), numbering(SpirvValueNumbering()), cleanup(CfgCleanupEnabled()) {
+    explicit Specialization(std::span<const std::uint32_t> words) : arena(words.size()), numbering(SpirvValueNumbering()), cleanup(CfgCleanupEnabled()), hoisting(UniformHoistingEnabled()) {
         if (words.size() < 5u || words[0] != spv::MagicNumber) throw std::runtime_error("invalid prepared SPIR-V header");
         header.assign(words.begin(), words.begin() + 5);
         bound = header[3];
@@ -768,6 +833,7 @@ public:
         compositeIndex.Reset(bound);
         privateTables.Reset(bound);
         invariantVariables.Reset(bound);
+        uniformSources.Reset(bound);
         opaqueTypes.Reset(bound);
         undefined.Reset(bound);
         constexpr std::uint32_t ReadOnly = 1u;
@@ -779,6 +845,7 @@ public:
         std::unordered_map<std::uint32_t, std::uint32_t> memberCounts;
         std::unordered_map<std::uint32_t, std::set<std::uint32_t>> readOnlyMembers;
         std::set<std::uint32_t> sharedBlocks;
+        std::unordered_map<std::uint32_t, std::uint32_t> builtIns;
         std::vector<std::array<std::uint32_t, 3>> variables;
         constexpr std::uint32_t GlobalOwner = UINT32_MAX;
         std::vector<std::uint32_t> owners(bound, 0u);
@@ -819,6 +886,7 @@ public:
                 if (decoration == spv::DecorationNonWritable) memoryFlags[instruction[1]] |= ReadOnly;
                 if (decoration == spv::DecorationAliased) memoryFlags[instruction[1]] |= Aliased;
                 if (decoration == spv::DecorationCoherent || decoration == spv::DecorationVolatile) memoryFlags[instruction[1]] |= Shared;
+                if (decoration == spv::DecorationBuiltIn && instruction.size() >= 4u) builtIns[instruction[1]] = instruction[3];
                 if (decoration == spv::DecorationBuiltIn && instruction.size() >= 4u && (instruction[3] == spv::BuiltInHelperInvocation || instruction[3] == spv::BuiltInSMIDNV || instruction[3] == spv::BuiltInWarpIDNV)) memoryFlags[instruction[1]] |= Shared;
             }
             if (op == spv::OpMemberDecorate && instruction.size() >= 4u) {
@@ -862,7 +930,10 @@ public:
                 invariant = (flags & ReadOnly) != 0u ||
                     (members != memberCounts.end() && members->second != 0u && readOnly != readOnlyMembers.end() && readOnly->second.size() == members->second && *readOnly->second.rbegin() < members->second);
             }
-            if (invariant) invariantVariables.insert(variable);
+            if (!invariant) continue;
+            invariantVariables.insert(variable);
+            const auto builtIn = builtIns.find(variable);
+            if (storage != spv::StorageClassInput || (builtIn != builtIns.end() && UniformBuiltIn(builtIn->second))) uniformSources.insert(variable);
         }
         IdTable<std::uint32_t> tablePointers;
         tablePointers.Reset(bound);
@@ -934,6 +1005,8 @@ public:
             spliced = false;
             if (!settled) changed |= propagateCopies();
             if (!changed && numbering && !settled) numbered = changed = numberValues();
+            if (!changed && hoisting && !settled) changed = hoistValues(nullptr);
+            if (!changed && hoisting && settled && !reorderedFunctions.empty()) changed = hoistValues(&reorderedFunctions);
             if (!changed && cleanup) {
                 orderedReuse = settled;
                 changed = mergeBlocks(resumed);
@@ -1347,8 +1420,326 @@ private:
         return bases;
     }
 
+    bool scalarValue(std::uint32_t id) const {
+        const auto* type = resultTypes.find(id);
+        return type != nullptr && types.contains(*type);
+    }
+
+    bool hoistValues(const std::vector<std::size_t>* only) {
+        resetCanonicalMemo();
+        const auto& bases = basesFresh ? basesScratch : pointerBases();
+        if (!basesFresh) numberedAt.clear();
+        basesFresh = false;
+        auto& scratch = hoistScratch;
+        if (scratch.local.size() != bound) {
+            scratch.local.assign(bound, NoBlock);
+            scratch.blockOf.assign(bound, NoBlock);
+            scratch.classOf.assign(bound, 0u);
+            scratch.uniform.assign(bound, 0u);
+            scratch.memberSlot.assign(bound, NoBlock);
+        }
+        bool changed = false;
+        if (only != nullptr) {
+            for (const auto first : *only) {
+                auto last = first;
+                while (last < instructions.size() && Opcode(instructions[last]) != spv::OpFunctionEnd) ++last;
+                if (last == instructions.size()) throw std::logic_error("a reordered prepared function has no end");
+                changed |= hoistFunction(first, last, bases, scratch);
+            }
+            return changed;
+        }
+        std::size_t begin = 0;
+        for (std::size_t index = 0; index < instructions.size(); ++index) {
+            if (instructions[index].empty()) continue;
+            const auto op = Opcode(instructions[index]);
+            if (op == spv::OpFunction) begin = index;
+            if (op == spv::OpFunctionEnd) changed |= hoistFunction(begin, index, bases, scratch);
+        }
+        return changed;
+    }
+
+    struct HoistScratch {
+        std::vector<std::uint32_t> enter;
+        std::vector<std::uint32_t> leave;
+        std::vector<std::uint32_t> preorder;
+        std::vector<std::uint32_t> subtree;
+        std::vector<std::uint32_t> position;
+        std::vector<std::uint32_t> innermost;
+        std::vector<std::pair<std::uint32_t, std::size_t>> stack;
+        std::vector<std::uint32_t> memberSlot;
+        std::vector<std::vector<std::size_t>> memberLists;
+        std::vector<std::uint32_t> local;
+        std::vector<std::uint32_t> blockOf;
+        std::vector<std::uint32_t> classOf;
+        std::vector<std::uint8_t> uniform;
+        std::vector<std::uint32_t> defined;
+    };
+
+    bool hoistFunction(std::size_t begin, std::size_t end, const IdTable<std::uint32_t>& bases, HoistScratch& scratch) {
+        const auto& graph = functionGraph(begin, end, scratch.local);
+        const auto count = graph.starts.size();
+        if (count < 2u) return false;
+        const auto blockEnd = [&](std::size_t block) { return block + 1u < count ? graph.starts[block + 1u] : end; };
+        auto& enter = scratch.enter;
+        auto& leave = scratch.leave;
+        auto& preorder = scratch.preorder;
+        auto& subtree = scratch.subtree;
+        enter.assign(count, 0u);
+        leave.assign(count, 0u);
+        subtree.assign(count, 0u);
+        preorder.clear();
+        {
+            std::uint32_t clock = 0;
+            auto& stack = scratch.stack;
+            stack.assign(1u, {0u, 0u});
+            enter[0] = clock++;
+            subtree[0] = 0u;
+            preorder.push_back(0u);
+            while (!stack.empty()) {
+                const auto block = stack.back().first;
+                const auto next = stack.back().second;
+                if (next < graph.children[block].size()) {
+                    ++stack.back().second;
+                    const auto child = graph.children[block][next];
+                    enter[child] = clock++;
+                    subtree[child] = static_cast<std::uint32_t>(preorder.size());
+                    preorder.push_back(child);
+                    stack.emplace_back(child, 0u);
+                    continue;
+                }
+                leave[block] = clock++;
+                subtree[block] = static_cast<std::uint32_t>(preorder.size()) - subtree[block];
+                stack.pop_back();
+            }
+        }
+        const auto reachable = [&](std::uint32_t block) { return graph.order[block] != NoBlock; };
+        const auto dominates = [&](std::uint32_t over, std::uint32_t under) { return reachable(over) && reachable(under) && enter[over] <= enter[under] && leave[under] <= leave[over]; };
+        auto& blockOfLabel = scratch.local;
+        for (std::size_t block = 0; block < count; ++block) {
+            auto& slot = blockOfLabel[instructions[graph.starts[block]].at(1)];
+            if (slot == NoBlock) slot = static_cast<std::uint32_t>(block);
+        }
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> loops;
+        std::vector<std::size_t> insertAt(count);
+        for (std::size_t block = 0; block < count; ++block) {
+            auto last = blockEnd(block);
+            while (last > graph.starts[block] + 1u && instructions[last - 1u].empty()) --last;
+            insertAt[block] = last - 1u;
+            for (auto index = graph.starts[block] + 1u; index < last; ++index) {
+                const auto& instruction = instructions[index];
+                const auto op = Opcode(instruction);
+                if (op != spv::OpSelectionMerge && op != spv::OpLoopMerge) continue;
+                insertAt[block] = index;
+                if (op == spv::OpLoopMerge) {
+                    const auto label = instruction.at(1);
+                    loops.emplace_back(static_cast<std::uint32_t>(block), label < bound ? blockOfLabel[label] : NoBlock);
+                }
+            }
+        }
+        for (std::size_t block = 0; block < count; ++block) blockOfLabel[instructions[graph.starts[block]].at(1)] = NoBlock;
+        const auto inLoop = [&](std::size_t loop, std::uint32_t block) {
+            const auto [header, merge] = loops[loop];
+            return dominates(header, block) && !(merge != NoBlock && dominates(merge, block));
+        };
+        auto& innermost = scratch.innermost;
+        innermost.assign(count, NoBlock);
+        {
+            auto& position = scratch.position;
+            position.assign(count, 0u);
+            for (std::size_t at = 0; at < preorder.size(); ++at) position[preorder[at]] = static_cast<std::uint32_t>(at);
+            for (std::size_t loop = 0; loop < loops.size(); ++loop) {
+                const auto [header, merge] = loops[loop];
+                if (!reachable(header)) continue;
+                const auto first = position[header];
+                for (auto at = first; at < first + subtree[header]; ++at) {
+                    const auto block = preorder[at];
+                    if (merge != NoBlock && dominates(merge, block)) continue;
+                    if (innermost[block] == NoBlock || enter[header] > enter[loops[innermost[block]].first]) innermost[block] = static_cast<std::uint32_t>(loop);
+                }
+            }
+        }
+        auto& blockOf = scratch.blockOf;
+        auto& classOf = scratch.classOf;
+        auto& uniform = scratch.uniform;
+        auto& defined = scratch.defined;
+        defined.clear();
+        for (auto index = begin; index < graph.starts[0]; ++index) {
+            const auto result = Result(instructions[index]);
+            if (result == 0u || result >= bound) continue;
+            defined.push_back(result);
+            blockOf[result] = 0u;
+        }
+        for (std::size_t block = 0; block < count; ++block) {
+            for (auto index = graph.starts[block]; index < blockEnd(block); ++index) {
+                const auto result = Result(instructions[index]);
+                if (result == 0u || result >= bound) continue;
+                defined.push_back(result);
+                blockOf[result] = static_cast<std::uint32_t>(block);
+            }
+        }
+        const auto uniformOf = [&](std::uint32_t id) { return id < bound && (blockOf[id] == NoBlock ? !undefined.contains(id) : uniform[id] != 0u); };
+        const auto classOfId = [&](std::uint32_t id) { return id < bound && classOf[id] != 0u ? classOf[id] : canonicalValue(id); };
+        auto& pool = valuePool;
+        pool.clear();
+        auto& table = valueTable;
+        table.reset(pool, end - begin + 1u);
+        auto& memberSlot = scratch.memberSlot;
+        auto& memberLists = scratch.memberLists;
+        std::size_t memberCount = 0;
+        std::vector<std::uint32_t> classes;
+        for (std::size_t block = 0; block < count; ++block) {
+            if (!reachable(static_cast<std::uint32_t>(block))) continue;
+            for (auto index = graph.starts[block] + 1u; index < blockEnd(block); ++index) {
+                const auto& instruction = instructions[index];
+                if (instruction.empty()) continue;
+                const auto op = Opcode(instruction);
+                const auto result = Result(instruction);
+                if (result == 0u || result >= bound) continue;
+                if (op == spv::OpCopyObject && instruction.size() == 4u && !decoratedResults.contains(result)) {
+                    classOf[result] = classOfId(instruction[3]);
+                    uniform[result] = uniformOf(instruction[3]) ? 1u : 0u;
+                    continue;
+                }
+                if (numberedAt.empty() ? !numberable(instruction, bases) : numberedAt[index] == 0u) continue;
+                const auto operands = IdOperandEnd(instruction);
+                bool uniformOperands = true;
+                for (std::size_t operand = 3; operand < operands; ++operand) uniformOperands = uniformOperands && uniformOf(instruction[operand]);
+                if (op == spv::OpLoad) {
+                    const auto* base = bases.find(instruction[3]);
+                    uniformOperands = uniformOperands && base != nullptr && uniformSources.contains(*base);
+                }
+                uniform[result] = uniformOperands ? 1u : 0u;
+                const auto offset = pool.size();
+                pool.push_back(static_cast<std::uint32_t>(op));
+                pool.push_back(instruction[1]);
+                for (std::size_t operand = 3; operand < instruction.size(); ++operand) pool.push_back(operand < operands ? classOfId(instruction[operand]) : instruction[operand]);
+                if (Commutative(op) && instruction.size() == 5u && pool[offset + 2u] > pool[offset + 3u]) std::swap(pool[offset + 2u], pool[offset + 3u]);
+                const auto size = pool.size() - offset;
+                const auto hash = HashWords(pool.data() + offset, size);
+                std::uint32_t leader = result;
+                if (const auto* found = table.find(offset, size, hash)) {
+                    leader = *found;
+                    pool.resize(offset);
+                } else {
+                    table.insert(offset, size, hash, result);
+                }
+                classOf[result] = leader;
+                if (!uniformOperands || !Hoistable(op) || !scalarValue(result)) continue;
+                bool scalarOperands = true;
+                for (std::size_t operand = 3; operand < operands; ++operand) scalarOperands = scalarOperands && scalarValue(instruction[operand]);
+                if (!scalarOperands) continue;
+                auto& slot = memberSlot[leader];
+                if (slot == NoBlock) {
+                    slot = static_cast<std::uint32_t>(memberCount++);
+                    if (memberLists.size() < memberCount) memberLists.emplace_back();
+                    memberLists[slot].clear();
+                    classes.push_back(leader);
+                }
+                memberLists[slot].push_back(index);
+            }
+        }
+        struct Hoisted {
+            std::uint32_t id;
+            std::uint32_t block;
+        };
+        std::unordered_map<std::uint32_t, Hoisted> hoisted;
+        std::vector<std::vector<Instruction>> inserts(count);
+        bool changed = false;
+        for (const auto group : classes) {
+            const auto& list = memberLists[memberSlot[group]];
+            if (list.size() < 2u) continue;
+            auto common = blockOf[Result(instructions[list.front()])];
+            bool spread = false;
+            for (const auto index : list) {
+                const auto block = blockOf[Result(instructions[index])];
+                spread = spread || block != common;
+                common = graph.intersect(common, block);
+            }
+            std::size_t anchor = list.size();
+            for (std::size_t member = 0; member < list.size() && anchor == list.size(); ++member) {
+                if (blockOf[Result(instructions[list[member]])] == common) anchor = member;
+            }
+            const auto& first = instructions[list.front()];
+            Instruction moved = first;
+            if (anchor == list.size()) {
+                if (!spread) continue;
+                if (const auto loop = innermost[common]; loop != NoBlock) {
+                    bool inside = true;
+                    for (const auto index : list) inside = inside && inLoop(loop, blockOf[Result(instructions[index])]);
+                    if (!inside) continue;
+                }
+                bool available = true;
+                for (std::size_t operand = 3; operand < IdOperandEnd(first) && available; ++operand) {
+                    const auto id = first[operand];
+                    if (id >= bound) {
+                        available = false;
+                        break;
+                    }
+                    if (blockOf[id] == NoBlock) continue;
+                    const auto hoistedOperand = hoisted.find(classOfId(id));
+                    if (hoistedOperand != hoisted.end() && dominates(hoistedOperand->second.block, common)) {
+                        moved[operand] = hoistedOperand->second.id;
+                        continue;
+                    }
+                    available = false;
+                    for (const auto index : list) {
+                        const auto candidate = instructions[index][operand];
+                        if (candidate < bound && blockOf[candidate] != NoBlock && classOfId(candidate) == classOfId(id) && dominates(blockOf[candidate], common)) {
+                            moved[operand] = candidate;
+                            available = true;
+                            break;
+                        }
+                    }
+                }
+                if (!available) continue;
+            }
+            const auto leader = anchor == list.size() ? Result(first) : Result(instructions[list[anchor]]);
+            for (std::size_t member = 0; member < list.size(); ++member) {
+                auto& instruction = instructions[list[member]];
+                const auto result = Result(instruction);
+                if (result == leader) {
+                    if (anchor == list.size()) instruction.clear();
+                    continue;
+                }
+                instruction = Make(spv::OpCopyObject, {instruction[1], result, leader});
+            }
+            if (anchor == list.size()) {
+                inserts[common].push_back(std::move(moved));
+                blockOf[leader] = common;
+            }
+            hoisted.emplace(group, Hoisted{leader, common});
+            changed = true;
+        }
+        for (const auto group : classes) memberSlot[group] = NoBlock;
+        for (const auto id : defined) {
+            blockOf[id] = NoBlock;
+            classOf[id] = 0u;
+            uniform[id] = 0u;
+        }
+        bool moved = false;
+        for (const auto& list : inserts) moved = moved || !list.empty();
+        if (!moved) return changed;
+        std::vector<std::uint32_t> pointBlock(end - begin + 1u, NoBlock);
+        for (std::size_t block = 0; block < count; ++block) {
+            if (!inserts[block].empty()) pointBlock[insertAt[block] - begin] = static_cast<std::uint32_t>(block);
+        }
+        std::vector<Instruction> rebuilt;
+        rebuilt.reserve(end - begin + 1u);
+        for (auto index = begin; index <= end; ++index) {
+            if (const auto block = pointBlock[index - begin]; block != NoBlock) {
+                for (auto& instruction : inserts[block]) rebuilt.push_back(std::move(instruction));
+            }
+            if (!instructions[index].empty()) rebuilt.push_back(std::move(instructions[index]));
+        }
+        if (rebuilt.size() > end - begin + 1u) throw std::logic_error("hoisting grew a prepared function");
+        for (auto index = begin; index <= end; ++index) instructions[index] = Instruction{};
+        for (std::size_t index = 0; index < rebuilt.size(); ++index) instructions[begin + index] = std::move(rebuilt[index]);
+        return true;
+    }
+
     bool numberValues() {
         resetCanonicalMemo();
+        numberedAt.assign(instructions.size(), 0u);
         const auto& bases = pointerBases();
         auto& leaders = numberLeaders;
         leaders.Reset(bound);
@@ -1361,6 +1752,7 @@ private:
             if (op == spv::OpFunction) begin = index;
             if (op == spv::OpFunctionEnd) changed |= numberFunction(begin, index, bases, leaders, local);
         }
+        basesFresh = !changed;
         return changed;
     }
 
@@ -1511,7 +1903,9 @@ private:
                     leaders[instruction[2]] = resolve(instruction[3]);
                     continue;
                 }
-                if (!numberable(instruction, bases)) continue;
+                const bool candidate = numberable(instruction, bases);
+                numberedAt[index] = candidate ? 1u : 0u;
+                if (!candidate) continue;
                 const auto offset = pool.size();
                 pool.push_back(static_cast<std::uint32_t>(op));
                 pool.push_back(instruction[1]);
@@ -1595,6 +1989,7 @@ private:
         bool changed = false;
         blocksStable = true;
         blocksAbsorbed = false;
+        reorderedFunctions.clear();
         if (!orderedReuse) {
             for (const auto id : orderedFunctions) orderedSeen[id] = 0u;
             orderedFunctions.clear();
@@ -1819,6 +2214,8 @@ private:
         for (auto index = begin; index < graph.starts[0]; ++index) {
             if (!instructions[index].empty()) rebuilt.push_back(std::move(instructions[index]));
         }
+        std::size_t latest = 0;
+        bool reordered = false;
         for (std::size_t block = 0; block < count; ++block) {
             if (absorbedBy[block] != NoBlock) continue;
             for (auto current = static_cast<std::uint32_t>(block); current != NoBlock; current = next[current]) {
@@ -1826,10 +2223,13 @@ private:
                 if (absorbedBy[current] != NoBlock) removed.insert(labelOf(current));
                 for (auto index = first; index < blockEnd(current); ++index) {
                     if (instructions[index].empty() || (next[current] != NoBlock && index == terminals[current])) continue;
+                    reordered = reordered || index < latest;
+                    latest = index;
                     rebuilt.push_back(std::move(instructions[index]));
                 }
             }
         }
+        if (reordered) reorderedFunctions.push_back(begin);
         rebuilt.push_back(std::move(instructions[end]));
         for (auto index = begin; index <= end; ++index) instructions[index] = Instruction{};
         for (std::size_t index = 0; index < rebuilt.size(); ++index) instructions[begin + index] = std::move(rebuilt[index]);
@@ -2520,6 +2920,7 @@ private:
     IdTable<std::uint32_t> foldBitcasts;
     IdTable<IdPair> foldConstPointers;
     IdTable<std::uint32_t> basesScratch;
+    HoistScratch hoistScratch;
     IdTable<std::uint32_t> numberLeaders;
     std::vector<std::uint32_t> localBlocks;
     IdSet mergeStructural;
@@ -2574,6 +2975,7 @@ private:
     IdSet undefined;
     bool numbering = true;
     bool cleanup = true;
+    bool hoisting = true;
     bool duplicatesMerged = false;
     bool distinctTargets = false;
     bool independentFunctions = true;
@@ -2581,11 +2983,15 @@ private:
     std::vector<std::uint32_t> orderedFunctions;
     std::vector<std::uint8_t> orderedSeen;
     std::vector<std::pair<std::size_t, std::size_t>> mergeRanges;
+    std::vector<std::size_t> reorderedFunctions;
     bool blocksAbsorbed = false;
+    std::vector<std::uint8_t> numberedAt;
     bool pruneSettled = false;
     IdSet pruneConditions;
     bool decodedFunctions = true;
+    bool basesFresh = false;
     bool blocksStable = false;
+    IdSet uniformSources;
     IdTable<std::uint32_t> aliases;
     IdTable<std::uint32_t> compositeIndex;
     std::vector<std::vector<std::uint32_t>> compositeElements;

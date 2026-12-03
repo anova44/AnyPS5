@@ -1353,6 +1353,89 @@ OpFunctionEnd
         }
     }
 }
+
+void testUniformHoistingKeepsModulesValid() {
+    const std::string header = numberingModuleHeader(R"(OpDecorate %table DescriptorSet 0
+OpDecorate %table Binding 0
+OpDecorate %table NonWritable
+)") + "%table = OpVariable %blockPointer StorageBuffer\n";
+    struct Case {
+        const char* name;
+        std::string source;
+        std::size_t ands;
+        std::size_t unhoisted;
+    };
+    const bool hoisting = switchedOn("APS5_SPIRV_UNIFORM_HOISTING");
+    const std::vector<Case> cases{
+        {"sibling branches", header + R"(%main = OpFunction %void None %function
+%entry = OpLabel
+%lane = OpLoad %uint %index
+%slot = OpAccessChain %element %table %zero %one
+%value = OpLoad %uint %slot
+%divergent = OpINotEqual %bool %lane %zero
+OpSelectionMerge %merge None
+OpBranchConditional %divergent %left %right
+%left = OpLabel
+%maskedLeft = OpBitwiseAnd %uint %value %mask
+%nanLeft = OpUGreaterThan %bool %maskedLeft %infinity
+%chosenLeft = OpSelect %uint %nanLeft %two %three
+OpStore %first %chosenLeft
+OpBranch %merge
+%right = OpLabel
+%maskedRight = OpBitwiseAnd %uint %value %mask
+%nanRight = OpUGreaterThan %bool %maskedRight %infinity
+%chosenRight = OpSelect %uint %nanRight %two %three
+OpStore %second %chosenRight
+OpBranch %merge
+%merge = OpLabel
+OpReturn
+OpFunctionEnd
+)", 1u, 2u},
+        {"branches inside a loop", header + R"(%main = OpFunction %void None %function
+%entry = OpLabel
+%lane = OpLoad %uint %index
+%slot = OpAccessChain %element %table %zero %zero
+%value = OpLoad %uint %slot
+%divergent = OpINotEqual %bool %lane %zero
+OpBranch %loop
+%loop = OpLabel
+OpLoopMerge %exit %continue None
+OpBranchConditional %divergent %body %exit
+%body = OpLabel
+OpSelectionMerge %join None
+OpBranchConditional %divergent %left %right
+%left = OpLabel
+%maskedLeft = OpBitwiseAnd %uint %value %mask
+OpStore %first %maskedLeft
+OpBranch %join
+%right = OpLabel
+%maskedRight = OpBitwiseAnd %uint %value %mask
+OpStore %second %maskedRight
+OpBranch %join
+%join = OpLabel
+OpBranch %continue
+%continue = OpLabel
+OpBranch %loop
+%exit = OpLabel
+OpReturn
+OpFunctionEnd
+)", 1u, 2u},
+    };
+    for (const auto& item : cases) {
+        const std::string label = std::string("uniform hoisting of ") + item.name;
+        const auto expected = hoisting ? item.ands : item.unhoisted;
+        try {
+            const auto words = assemble(item.source);
+            static_cast<void>(ShaderRecompiler::ValidateAndOptimizeSpirv(words, Vulkan11, Spirv13, false, false));
+            const auto specialized = ShaderRecompiler::SpecializeSpirv(words);
+            static_cast<void>(ShaderRecompiler::ValidateAndOptimizeSpirv(specialized, Vulkan11, Spirv13, false, false));
+            check(opcodeCount(specialized, spv::OpBitwiseAnd) == expected, label + ": kept " + std::to_string(opcodeCount(specialized, spv::OpBitwiseAnd)) + " masks where " + std::to_string(expected) + " were expected");
+            check(ShaderRecompiler::SpecializeSpirv(specialized) == specialized, label + ": specialization is not stable");
+        } catch (const std::exception& error) {
+            check(false, label + ": " + error.what());
+        }
+    }
+}
 }
 
 int main() {
@@ -1377,6 +1460,7 @@ int main() {
     testBallotsMergedIntoOneBlockShareOneBallot(optimizationEnabled);
     testValueNumberingKeepsModulesValid();
     testBlockCleanupKeepsModulesValid();
+    testUniformHoistingKeepsModulesValid();
     if (failures != 0) {
         std::fprintf(stderr, "%d optimizer check(s) failed\n", failures);
         return 1;
