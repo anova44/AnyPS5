@@ -2,6 +2,7 @@
 #include "Recompiler.hpp"
 #include <array>
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <span>
 #include <spirv/unified1/spirv.hpp>
@@ -16,6 +17,15 @@ using namespace ShaderRecompiler;
 
 void Check(bool condition, const std::string& message) {
     if (!condition) throw std::runtime_error(message);
+}
+
+void SetHoistedBufferTerms(bool enabled) {
+#ifdef _WIN32
+    _putenv_s("APS5_SPIRV_HOIST_BUFFER_TERMS", enabled ? "" : "0");
+#else
+    if (enabled) unsetenv("APS5_SPIRV_HOIST_BUFFER_TERMS");
+    else setenv("APS5_SPIRV_HOIST_BUFFER_TERMS", "0", 1);
+#endif
 }
 
 SpirvTarget Target() {
@@ -124,6 +134,7 @@ Counts CompileScalarReads(std::size_t loads) {
 
 int main() {
     try {
+        SetHoistedBufferTerms(true);
         const auto none = Compile(0);
         const auto one = Compile(1);
         const auto three = Compile(3);
@@ -148,7 +159,12 @@ int main() {
 #if ANYPS5_ENABLE_SPIRV_TOOLS
         Check(atomicThenLoad.words > 5u, "a 64-bit buffer atomic followed by a buffer read did not produce a SPIR-V module");
 #else
-        Check(scalarOne.arrayLengths == 1u && scalarThree.arrayLengths == 3u, "scalar buffer reads across generated labels emitted " + std::to_string(scalarThree.arrayLengths) + " OpArrayLength instructions for 3 reads (expected one per label)");
+        Check(scalarOne.arrayLengths == 1u && scalarThree.arrayLengths == 1u, "stores to one V# across generated labels emitted " + std::to_string(scalarThree.arrayLengths) + " OpArrayLength instructions for 3 stores (expected one at the V#)");
+        SetHoistedBufferTerms(false);
+        const auto guardedScalarOne = CompileScalarReads(1);
+        const auto guardedScalarThree = CompileScalarReads(3);
+        SetHoistedBufferTerms(true);
+        Check(guardedScalarOne.arrayLengths == 1u && guardedScalarThree.arrayLengths == 3u, "with APS5_SPIRV_HOIST_BUFFER_TERMS=0, stores across generated labels emitted " + std::to_string(guardedScalarThree.arrayLengths) + " OpArrayLength instructions for 3 stores (expected one per label)");
         Check(atomicThenLoad.arrayLengths > 1u, "a buffer query inside the 64-bit atomic path was reused after its merge (expected at least 2 OpArrayLength instructions, got " + std::to_string(atomicThenLoad.arrayLengths) + ")");
 #endif
         const auto gpuThree = Compile(3, false, true);

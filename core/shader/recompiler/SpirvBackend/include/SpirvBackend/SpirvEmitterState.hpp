@@ -73,6 +73,7 @@ struct MemoryResourceAccess {
     bool addIndexOffset = false;
     std::uint32_t memoryAccess = 0;
     std::uint32_t misalignment = 0;
+    std::uint32_t wordOffset = 0;
 };
 
 struct SpirvTableImageVariable {
@@ -205,12 +206,18 @@ struct SpirvEmitterState {
     std::map<std::vector<std::uint32_t>, std::vector<FaultCheckEntry>> faultChecks;
     std::unordered_map<const IrBlock*, const IrBlock*> faultDominators;
     bool faultCheckDedup = false;
+    bool hoistBufferTerms = false;
+    bool blockTermsActive = false;
+    std::map<std::array<std::uint32_t, 5>, std::uint32_t> blockTerms;
     struct BufferLengthCacheEntry {
         std::array<const IrValue*, 4> descriptor{};
         std::uint32_t variable = 0;
         std::uint32_t element = 0;
         std::uint32_t label = 0;
         std::uint32_t length = 0;
+        std::uint32_t pointer = 0;
+        std::uint32_t wordOffset = 0;
+        bool blockLevel = false;
     };
     std::vector<BufferLengthCacheEntry> bufferLengths;
     std::uint32_t bufferMisalignmentOverride = 0;
@@ -436,6 +443,14 @@ struct RuntimeBufferFields {
     std::uint32_t modeBelowTwo = 0;
     std::uint32_t modeTwo = 0;
     std::uint32_t formatPresent = 0;
+    std::uint32_t laneTid = 0;
+    std::uint32_t unaligned = 0;
+    std::uint32_t shift = 0;
+    std::uint32_t highShift = 0;
+    std::uint32_t scalarSize = 0;
+    std::uint32_t scalarLimit = 0;
+    std::vector<std::array<std::uint32_t, 5>> elements;
+    std::vector<std::array<std::uint32_t, 5>> fits;
 };
 
 struct SpirvValueEmitContext {

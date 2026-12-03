@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <SpirvBackend/SpirvEmitterInstructions.hpp>
 
 namespace ShaderRecompiler {
@@ -22,6 +23,10 @@ namespace ShaderRecompiler {
 namespace {
 
 constexpr std::uint32_t SplitLoopGuardLimit = 1u << 12u;
+
+bool SwitchedOn(const char* value) {
+    return value == nullptr || std::string_view(value) != "0";
+}
 
 std::string FailureText(const IrProgram& program) {
     char hash[24];
@@ -292,6 +297,7 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     state.float16WidenNans = target.float16WidenNans;
     state.float16NarrowNans = target.float16NarrowNans;
     state.hostSubgroupSize = target.subgroupSize;
+    state.hoistBufferTerms = SwitchedOn(std::getenv("APS5_SPIRV_HOIST_BUFFER_TERMS"));
     if (target.largePixelFunctionLdsBuffer && program.Resources().stage == IrShaderStage::Pixel && state.requirements.functionLds && state.requirements.functionLdsDwords > target.pixelFunctionStorageDwords) {
         state.pixelFunctionLdsBuffer = true;
         state.requirements.subgroupLocalInvocationId = true;

@@ -1767,6 +1767,7 @@ std::uint32_t MeshPrimitivePointer(SpirvEmitterState& state) {
 }
 
 std::uint32_t EmitAndConstant(SpirvEmitterState& state, std::uint32_t value, std::uint32_t mask) {
+    if (state.blockTermsActive) return Binary(state, spv::OpBitwiseAnd, TypeU32(state), value, ConstantU32(state, mask));
     const auto result = state.module.AllocateId();
     state.module.AddFunction(spv::OpBitwiseAnd, TypeU32(state), result, value, ConstantU32(state, mask));
     return result;
@@ -2211,22 +2212,83 @@ void EmitLabel(SpirvEmitterState& state, std::uint32_t label) {
     state.module.AddFunction(spv::OpLabel, label);
 }
 
-std::uint32_t Unary(SpirvEmitterState& state, std::uint32_t opcode, std::uint32_t type, std::uint32_t value) {
-    const auto result = state.module.AllocateId();
-    state.module.AddFunction(opcode, type, result, value);
+namespace {
+
+bool BlockTermOpcode(std::uint32_t opcode) {
+    switch (opcode) {
+    case spv::OpIAdd:
+    case spv::OpISub:
+    case spv::OpIMul:
+    case spv::OpShiftLeftLogical:
+    case spv::OpShiftRightLogical:
+    case spv::OpShiftRightArithmetic:
+    case spv::OpBitwiseAnd:
+    case spv::OpBitwiseOr:
+    case spv::OpBitwiseXor:
+    case spv::OpNot:
+    case spv::OpBitFieldUExtract:
+    case spv::OpBitFieldSExtract:
+    case spv::OpUConvert:
+    case spv::OpSConvert:
+    case spv::OpLogicalAnd:
+    case spv::OpLogicalOr:
+    case spv::OpLogicalNot:
+    case spv::OpLogicalEqual:
+    case spv::OpLogicalNotEqual:
+    case spv::OpIEqual:
+    case spv::OpINotEqual:
+    case spv::OpULessThan:
+    case spv::OpULessThanEqual:
+    case spv::OpUGreaterThan:
+    case spv::OpUGreaterThanEqual:
+    case spv::OpSLessThan:
+    case spv::OpSLessThanEqual:
+    case spv::OpSGreaterThan:
+    case spv::OpSGreaterThanEqual:
+    case spv::OpSelect:
+        return true;
+    default:
+        return false;
+    }
+}
+
+template<typename TEmit>
+std::uint32_t BlockTerm(SpirvEmitterState& state, const std::array<std::uint32_t, 5>& key, TEmit&& emit) {
+    if (!state.blockTermsActive || state.module.InHelperFunction() || !BlockTermOpcode(key[0])) return emit();
+    if (const auto found = state.blockTerms.find(key); found != state.blockTerms.end()) return found->second;
+    const auto result = emit();
+    state.blockTerms.emplace(key, result);
     return result;
+}
+
+}
+
+std::uint32_t Unary(SpirvEmitterState& state, std::uint32_t opcode, std::uint32_t type, std::uint32_t value) {
+    return BlockTerm(state, {opcode, type, value, 0u, 0u}, [&] {
+        const auto result = state.module.AllocateId();
+        state.module.AddFunction(opcode, type, result, value);
+        return result;
+    });
 }
 
 std::uint32_t Binary(SpirvEmitterState& state, std::uint32_t opcode, std::uint32_t type, std::uint32_t lhs, std::uint32_t rhs) {
-    const auto result = state.module.AllocateId();
-    state.module.AddFunction(opcode, type, result, lhs, rhs);
-    return result;
+    return BlockTerm(state, {opcode, type, lhs, rhs, 0u}, [&] {
+        const auto result = state.module.AllocateId();
+        state.module.AddFunction(opcode, type, result, lhs, rhs);
+        return result;
+    });
+}
+
+std::uint32_t Ternary(SpirvEmitterState& state, std::uint32_t opcode, std::uint32_t type, std::uint32_t first, std::uint32_t second, std::uint32_t third) {
+    return BlockTerm(state, {opcode, type, first, second, third}, [&] {
+        const auto result = state.module.AllocateId();
+        state.module.AddFunction(opcode, type, result, first, second, third);
+        return result;
+    });
 }
 
 std::uint32_t Select(SpirvEmitterState& state, std::uint32_t type, std::uint32_t condition, std::uint32_t trueValue, std::uint32_t falseValue) {
-    const auto result = state.module.AllocateId();
-    state.module.AddFunction(spv::OpSelect, type, result, condition, trueValue, falseValue);
-    return result;
+    return Ternary(state, spv::OpSelect, type, condition, trueValue, falseValue);
 }
 
 std::uint32_t EmitMeshDrawParameter(SpirvValueEmitContext& ctx, const IrValue& inst) {

@@ -796,7 +796,9 @@ void EmitUnlessInvocationFaulted(SpirvValueEmitContext& ctx, StructuredFunctionS
     state.module.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlMaskNone);
     state.module.AddFunction(spv::OpBranchConditional, faulted, skip, body);
     EmitLabel(state, body);
+    ++state.nestedRegionDepth;
     EmitStructuredInstruction(ctx, functionState, inst);
+    --state.nestedRegionDepth;
     const auto value = returnsValue ? ctx.Def(&inst) : 0u;
     const auto exit = state.currentLabel;
     state.module.AddFunction(spv::OpBranch, merge);
@@ -1437,6 +1439,7 @@ void EmitControlFlow(SpirvValueEmitContext& context, StructuredFunctionState& fu
             context.Fail("structured control flow contains a null block");
         }
         state.bufferLengths.clear();
+        state.blockTerms.clear();
         const BlockInfo* info = BlockInfoFor(program, block);
         if (info == nullptr) {
             context.Fail("structured control flow block has no terminator metadata");
