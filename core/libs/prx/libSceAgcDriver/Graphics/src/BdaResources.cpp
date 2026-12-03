@@ -479,6 +479,7 @@ void BdaResources::attachStorePages() const {
     words[Abi::StorePageBaseWord + 1] = static_cast<std::uint32_t>(pageBase >> 32u);
     words[Abi::StorePageSlotsWord] = pageSlots;
     words[Abi::StorePageOverflowWord] = 0;
+    words[Abi::StorePagesAttachedWord] = 1;
 }
 
 void BdaResources::RecordStorePageGather(Recorder& recorder) const {
@@ -513,6 +514,7 @@ void BdaResources::collectStorePages() const {
         storePages.push_back(std::move(page));
     }
     if (auto* recorder = Recorder::Active(); recorder != nullptr && recorder->Device() == poolDevice) recorder->KeepStorePagePool(std::move(pages));
+    if (pages == nullptr) faultWords[Abi::StorePagesAttachedWord] = 0;
 }
 
 std::span<const std::byte> BdaResources::TableBytes() const {

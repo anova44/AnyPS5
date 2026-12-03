@@ -80,7 +80,8 @@ inline constexpr std::uint32_t StorePagesWord = SrtGuardWord + 1;
 inline constexpr std::uint32_t StorePageBaseWord = StorePagesWord + 2;
 inline constexpr std::uint32_t StorePageSlotsWord = StorePageBaseWord + 2;
 inline constexpr std::uint32_t StorePageOverflowWord = StorePageSlotsWord + 1;
-inline constexpr std::size_t FaultBufferBytes = (StorePageOverflowWord + 1) * sizeof(std::uint32_t);
+inline constexpr std::uint32_t StorePagesAttachedWord = StorePageOverflowWord + 1;
+inline constexpr std::size_t FaultBufferBytes = (StorePagesAttachedWord + 1) * sizeof(std::uint32_t);
 static_assert((WrittenPageSlots & (WrittenPageSlots - 1)) == 0);
 static_assert(WrittenChunkPages == 32);
 

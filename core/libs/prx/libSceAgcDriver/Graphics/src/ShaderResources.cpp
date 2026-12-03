@@ -8352,10 +8352,6 @@ void ShaderResources::WriteBack() {
     if (unaligned) std::rethrow_exception(unaligned);
 }
 
-bool ShaderResources::StorePages() const {
-    return bda != nullptr && bda->StorePages();
-}
-
 WriteWatch::Origin ShaderResources::watchOrigin(std::uint64_t batch) const {
     const auto program = watchedProgram != 0 ? watchedProgram : builtProgram != 0 ? builtProgram : stagePrograms.empty() ? 0 : stagePrograms.front();
     return {watchedKind != nullptr ? watchedKind : drawBuild ? "draw" : "dispatch", program, batch};

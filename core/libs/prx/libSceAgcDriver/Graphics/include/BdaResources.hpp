@@ -33,7 +33,6 @@ public:
     void CheckFault() const;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> TakeWrittenPages() const;
     std::vector<GuestBufferMemory::StorePage> TakeStorePages() const;
-    bool StorePages() const { return pages != nullptr; }
     void RecordStorePageGather(Recorder& recorder) const;
     static std::uint32_t StorePageSlots();
     void CheckUse(const BdaResources* record) const;
