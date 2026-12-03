@@ -588,7 +588,6 @@ private:
     void work() {
         const auto boost = mode == Mode::Game ? boostForThisThread() : std::function<void()>{};
         for (;;) {
-            if (CheckBusy()) return;
             Job job;
             std::uint64_t estimate = 0;
             {
@@ -617,6 +616,17 @@ private:
                     }
                     service.changed.wait_for(lock, std::chrono::seconds(1));
                 }
+            }
+            if (CheckBusy()) {
+                {
+                    std::lock_guard lock(service.mutex);
+                    service.ready.push_back(std::move(job));
+                    std::ranges::stable_sort(service.ready, {}, [](const Job& queued) { return queued.record->sequence; });
+                    service.reserved -= estimate;
+                    --service.running;
+                }
+                service.changed.notify_all();
+                return;
             }
             const bool kept = execute(job, boost);
             {
