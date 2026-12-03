@@ -209,6 +209,8 @@ struct SpirvEmitterState {
     bool hoistBufferTerms = false;
     bool blockTermsActive = false;
     std::map<std::array<std::uint32_t, 5>, std::uint32_t> blockTerms;
+    bool emitPeepholes = false;
+    std::unordered_map<std::uint32_t, std::uint32_t> negations;
     struct BufferLengthCacheEntry {
         std::array<const IrValue*, 4> descriptor{};
         std::uint32_t variable = 0;

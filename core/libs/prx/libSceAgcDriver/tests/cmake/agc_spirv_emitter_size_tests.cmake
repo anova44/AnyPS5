@@ -22,4 +22,7 @@ if(BUILD_TESTING)
     agc_add_emitter_switch_tests(buffer_terms_in_guard "APS5_SPIRV_HOIST_BUFFER_TERMS=0"
             buffer_load_store buffer_descriptor_runtime scalar_buffer_runtime_word3 buffer_atomics buffer_integer_atomics
             buffer_unaligned_base buffer_raw_record_tail buffer_half_straddle)
+    agc_add_emitter_switch_tests(without_peepholes "APS5_SPIRV_EMIT_PEEPHOLES=0"
+            buffer_load_store buffer_descriptor_runtime scalar_buffer_runtime_word3 buffer_atomics buffer_unaligned_base
+            image_table runtime_images fault_check_dedup wave32_exec_lane_bits)
 endif()

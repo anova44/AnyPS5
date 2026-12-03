@@ -298,6 +298,7 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     state.float16NarrowNans = target.float16NarrowNans;
     state.hostSubgroupSize = target.subgroupSize;
     state.hoistBufferTerms = SwitchedOn(std::getenv("APS5_SPIRV_HOIST_BUFFER_TERMS"));
+    state.emitPeepholes = SwitchedOn(std::getenv("APS5_SPIRV_EMIT_PEEPHOLES"));
     if (target.largePixelFunctionLdsBuffer && program.Resources().stage == IrShaderStage::Pixel && state.requirements.functionLds && state.requirements.functionLdsDwords > target.pixelFunctionStorageDwords) {
         state.pixelFunctionLdsBuffer = true;
         state.requirements.subgroupLocalInvocationId = true;

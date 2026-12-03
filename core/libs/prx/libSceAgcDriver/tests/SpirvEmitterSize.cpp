@@ -121,11 +121,26 @@ void HoistedBufferTerms() {
     std::printf("hoisted buffer terms: %s\n", Words(on, off).c_str());
 }
 
+void EmitPeepholes() {
+    std::vector<std::uint32_t> code;
+    for (std::uint32_t load = 0; load < 3u; ++load) Mubuf(code, 12u, false, load * 4u, 0u, 10u + load, 4u);
+    code.push_back(0xbf8c3f70u);
+    for (std::uint32_t store = 0; store < 3u; ++store) Mubuf(code, 28u, false, store * 4u, 0u, 10u + store, 8u);
+    code.push_back(0xbf810000u);
+    const auto [on, off] = Both("APS5_SPIRV_EMIT_PEEPHOLES", code);
+    Check(on.Of(spv::OpULessThanEqual) < off.Of(spv::OpULessThanEqual), "emit peepholes: accesses with a zero soffset still compared 0 <= records (" + std::to_string(on.Of(spv::OpULessThanEqual)) + " unsigned compares, " + std::to_string(off.Of(spv::OpULessThanEqual)) + " with the switch at 0)");
+    Check(on.Of(spv::OpBitwiseAnd) < off.Of(spv::OpBitwiseAnd), "emit peepholes: dword loads still masked their value with 0xffffffff (" + std::to_string(on.Of(spv::OpBitwiseAnd)) + " ands, " + std::to_string(off.Of(spv::OpBitwiseAnd)) + " with the switch at 0)");
+    Check(on.words < off.words, "emit peepholes: the module did not shrink (" + Words(on, off) + ")");
+    Check(on.Of(spv::OpStore) == off.Of(spv::OpStore) && on.Of(spv::OpAtomicCompareExchange) == off.Of(spv::OpAtomicCompareExchange), "emit peepholes: the stores changed");
+    std::printf("emit peepholes: %s\n", Words(on, off).c_str());
+}
+
 }
 
 int main() {
     try {
         HoistedBufferTerms();
+        EmitPeepholes();
         std::puts("spirv emitter size tests passed");
         return 0;
     } catch (const std::exception& error) {

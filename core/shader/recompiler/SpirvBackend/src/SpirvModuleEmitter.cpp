@@ -1767,6 +1767,7 @@ std::uint32_t MeshPrimitivePointer(SpirvEmitterState& state) {
 }
 
 std::uint32_t EmitAndConstant(SpirvEmitterState& state, std::uint32_t value, std::uint32_t mask) {
+    if (state.emitPeepholes && mask == 0xffffffffu) return value;
     if (state.blockTermsActive) return Binary(state, spv::OpBitwiseAnd, TypeU32(state), value, ConstantU32(state, mask));
     const auto result = state.module.AllocateId();
     state.module.AddFunction(spv::OpBitwiseAnd, TypeU32(state), result, value, ConstantU32(state, mask));
@@ -2252,6 +2253,93 @@ bool BlockTermOpcode(std::uint32_t opcode) {
     }
 }
 
+std::uint32_t SimplifiedBinary(SpirvEmitterState& state, std::uint32_t opcode, std::uint32_t type, std::uint32_t lhs, std::uint32_t rhs) {
+    if (type == TypeBool(state)) {
+        const auto yes = ConstantBool(state, true);
+        const auto no = ConstantBool(state, false);
+        switch (opcode) {
+        case spv::OpLogicalAnd:
+            if (lhs == yes || lhs == rhs) return rhs;
+            if (rhs == yes) return lhs;
+            if (lhs == no || rhs == no) return no;
+            return 0u;
+        case spv::OpLogicalOr:
+            if (lhs == no || lhs == rhs) return rhs;
+            if (rhs == no) return lhs;
+            if (lhs == yes || rhs == yes) return yes;
+            return 0u;
+        case spv::OpLogicalEqual:
+        case spv::OpIEqual:
+        case spv::OpSGreaterThanEqual:
+        case spv::OpSLessThanEqual:
+            return lhs == rhs ? yes : 0u;
+        case spv::OpUGreaterThanEqual:
+            return lhs == rhs || rhs == ConstantU32(state, 0u) ? yes : 0u;
+        case spv::OpULessThanEqual:
+            return lhs == rhs || lhs == ConstantU32(state, 0u) ? yes : 0u;
+        case spv::OpLogicalNotEqual:
+        case spv::OpINotEqual:
+        case spv::OpSGreaterThan:
+        case spv::OpSLessThan:
+            return lhs == rhs ? no : 0u;
+        case spv::OpUGreaterThan:
+            return lhs == rhs || lhs == ConstantU32(state, 0u) ? no : 0u;
+        case spv::OpULessThan:
+            return lhs == rhs || rhs == ConstantU32(state, 0u) ? no : 0u;
+        default:
+            return 0u;
+        }
+    }
+    if (type != TypeU32(state)) return 0u;
+    const auto zero = ConstantU32(state, 0u);
+    switch (opcode) {
+    case spv::OpIAdd:
+    case spv::OpBitwiseOr:
+        if (rhs == zero) return lhs;
+        if (lhs == zero) return rhs;
+        return opcode == spv::OpBitwiseOr && lhs == rhs ? lhs : 0u;
+    case spv::OpBitwiseXor:
+        if (rhs == zero) return lhs;
+        if (lhs == zero) return rhs;
+        return lhs == rhs ? zero : 0u;
+    case spv::OpISub:
+        if (rhs == zero) return lhs;
+        return lhs == rhs ? zero : 0u;
+    case spv::OpBitwiseAnd: {
+        if (lhs == rhs) return lhs;
+        if (lhs == zero || rhs == zero) return zero;
+        const auto ones = ConstantU32(state, 0xffffffffu);
+        if (rhs == ones) return lhs;
+        return lhs == ones ? rhs : 0u;
+    }
+    case spv::OpShiftLeftLogical:
+    case spv::OpShiftRightLogical:
+    case spv::OpShiftRightArithmetic:
+        return rhs == zero ? lhs : 0u;
+    default:
+        return 0u;
+    }
+}
+
+std::uint32_t SimplifiedUnary(SpirvEmitterState& state, std::uint32_t opcode, std::uint32_t type, std::uint32_t value) {
+    if (opcode == spv::OpLogicalNot && type == TypeBool(state)) {
+        if (value == ConstantBool(state, true)) return ConstantBool(state, false);
+        if (value == ConstantBool(state, false)) return ConstantBool(state, true);
+        const auto negated = state.negations.find(value);
+        return negated != state.negations.end() ? negated->second : 0u;
+    }
+    if (opcode == spv::OpConvertFToS && (type == TypeU32(state) || type == TypeI32(state)) && value == ConstantF32(state, 0u)) return state.module.Constant(spv::OpConstant, type, 0u);
+    return 0u;
+}
+
+std::uint32_t SimplifiedSelect(SpirvEmitterState& state, std::uint32_t type, std::uint32_t condition, std::uint32_t trueValue, std::uint32_t falseValue) {
+    if (type != TypeU32(state) && type != TypeBool(state)) return 0u;
+    if (trueValue == falseValue || condition == ConstantBool(state, true)) return trueValue;
+    if (condition == ConstantBool(state, false)) return falseValue;
+    if (type == TypeBool(state) && trueValue == ConstantBool(state, true) && falseValue == ConstantBool(state, false)) return condition;
+    return 0u;
+}
+
 template<typename TEmit>
 std::uint32_t BlockTerm(SpirvEmitterState& state, const std::array<std::uint32_t, 5>& key, TEmit&& emit) {
     if (!state.blockTermsActive || state.module.InHelperFunction() || !BlockTermOpcode(key[0])) return emit();
@@ -2264,14 +2352,22 @@ std::uint32_t BlockTerm(SpirvEmitterState& state, const std::array<std::uint32_t
 }
 
 std::uint32_t Unary(SpirvEmitterState& state, std::uint32_t opcode, std::uint32_t type, std::uint32_t value) {
-    return BlockTerm(state, {opcode, type, value, 0u, 0u}, [&] {
+    if (state.emitPeepholes) {
+        if (const auto simplified = SimplifiedUnary(state, opcode, type, value)) return simplified;
+    }
+    const auto result = BlockTerm(state, {opcode, type, value, 0u, 0u}, [&] {
         const auto result = state.module.AllocateId();
         state.module.AddFunction(opcode, type, result, value);
         return result;
     });
+    if (state.emitPeepholes && opcode == spv::OpLogicalNot && type == TypeBool(state)) state.negations.emplace(result, value);
+    return result;
 }
 
 std::uint32_t Binary(SpirvEmitterState& state, std::uint32_t opcode, std::uint32_t type, std::uint32_t lhs, std::uint32_t rhs) {
+    if (state.emitPeepholes) {
+        if (const auto simplified = SimplifiedBinary(state, opcode, type, lhs, rhs)) return simplified;
+    }
     return BlockTerm(state, {opcode, type, lhs, rhs, 0u}, [&] {
         const auto result = state.module.AllocateId();
         state.module.AddFunction(opcode, type, result, lhs, rhs);
@@ -2288,6 +2384,9 @@ std::uint32_t Ternary(SpirvEmitterState& state, std::uint32_t opcode, std::uint3
 }
 
 std::uint32_t Select(SpirvEmitterState& state, std::uint32_t type, std::uint32_t condition, std::uint32_t trueValue, std::uint32_t falseValue) {
+    if (state.emitPeepholes) {
+        if (const auto simplified = SimplifiedSelect(state, type, condition, trueValue, falseValue)) return simplified;
+    }
     return Ternary(state, spv::OpSelect, type, condition, trueValue, falseValue);
 }
 

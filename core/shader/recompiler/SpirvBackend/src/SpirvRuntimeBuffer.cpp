@@ -403,7 +403,12 @@ void PrepareFields(SpirvValueEmitContext& context, const IrValue& handle) {
             state.module.EmitCapability(spv::CapabilityInt64);
             const auto u64 = TypeScalarU64(state);
             const auto records = context.Arg(handle, 2u);
-            fields.scalarSize = Select(state, u64, equal(state, fields.stride, ConstantU32(state, 0u)), Unary(state, spv::OpUConvert, u64, records), Binary(state, spv::OpIMul, u64, Unary(state, spv::OpUConvert, u64, fields.stride), Unary(state, spv::OpUConvert, u64, records)));
+            if (state.emitPeepholes) {
+                const auto wideRecords = Unary(state, spv::OpUConvert, u64, records);
+                fields.scalarSize = Select(state, u64, equal(state, fields.stride, ConstantU32(state, 0u)), wideRecords, Binary(state, spv::OpIMul, u64, Unary(state, spv::OpUConvert, u64, fields.stride), wideRecords));
+            } else {
+                fields.scalarSize = Select(state, u64, equal(state, fields.stride, ConstantU32(state, 0u)), Unary(state, spv::OpUConvert, u64, records), Binary(state, spv::OpIMul, u64, Unary(state, spv::OpUConvert, u64, fields.stride), Unary(state, spv::OpUConvert, u64, records)));
+            }
             const auto large = Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), fields.scalarSize, BdaConstant(state, std::uint64_t{1u} << 32u));
             const auto boundedSize = Select(state, u64, large, BdaConstant(state, std::uint64_t{1u} << 32u), fields.scalarSize);
             fields.scalarLimit = Unary(state, spv::OpUConvert, u32, Binary(state, spv::OpShiftRightLogical, u64, boundedSize, BdaConstant(state, 2u)));
@@ -1534,8 +1539,16 @@ std::uint32_t EmitRuntimeScalarBufferLoad(SpirvValueEmitContext& context, const 
     const auto resource = descriptor(context, instruction, 0u);
     const auto u64 = TypeScalarU64(state);
     const auto* known = resource.cached != nullptr && resource.cached->scalarLimit != 0u && resource.cached->stride == resource.stride ? resource.cached : nullptr;
-    const auto size = known != nullptr ? known->scalarSize : Select(state, u64, equal(state, resource.stride, ConstantU32(state, 0u)), Unary(state, spv::OpUConvert, u64, resource.records), Binary(state, spv::OpIMul, u64, Unary(state, spv::OpUConvert, u64, resource.stride), Unary(state, spv::OpUConvert, u64, resource.records)));
-    const auto address = EmitAddU32(state, context.Arg(instruction, 1u), ConstantU32(state, context.Memory(instruction).offset));
+    std::uint32_t size = 0u;
+    if (known != nullptr) {
+        size = known->scalarSize;
+    } else if (state.emitPeepholes) {
+        const auto wideRecords = Unary(state, spv::OpUConvert, u64, resource.records);
+        size = Select(state, u64, equal(state, resource.stride, ConstantU32(state, 0u)), wideRecords, Binary(state, spv::OpIMul, u64, Unary(state, spv::OpUConvert, u64, resource.stride), wideRecords));
+    } else {
+        size = Select(state, u64, equal(state, resource.stride, ConstantU32(state, 0u)), Unary(state, spv::OpUConvert, u64, resource.records), Binary(state, spv::OpIMul, u64, Unary(state, spv::OpUConvert, u64, resource.stride), Unary(state, spv::OpUConvert, u64, resource.records)));
+    }
+    const auto address = state.emitPeepholes && context.Memory(instruction).offset == 0u ? context.Arg(instruction, 1u) : EmitAddU32(state, context.Arg(instruction, 1u), ConstantU32(state, context.Memory(instruction).offset));
     const auto noCarry = Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), address, context.Arg(instruction, 1u));
     const auto byte = EmitAndConstant(state, address, ~3u);
     const auto offset = Unary(state, spv::OpUConvert, u64, byte);
