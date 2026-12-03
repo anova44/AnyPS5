@@ -58,7 +58,7 @@ constexpr std::uint32_t FileMagic = 0x4c4a5041u;
 // Bumped when the recipe codec, CanonicalPipelineState or the store key change in a way the
 // layout guards above do not catch (a field renumbered or reinterpreted at the same size).
 constexpr std::uint32_t FileFormat = 20u;
-constexpr std::uint32_t UnrecordedResultFormat = 101u;
+constexpr std::array<std::uint32_t, 2> UnrecordedResultFormats{101u, 102u};
 constexpr std::uint32_t ModuleRecord = 1u;
 constexpr std::uint32_t GraphicsRecord = 2u;
 constexpr std::uint32_t ComputeRecord = 3u;
@@ -1641,8 +1641,11 @@ std::optional<JournaledComputeSummary> ReadJournalComputeModules(const std::file
     if (!file.Open() || file.Size() < sizeof(FileHeader)) return std::nullopt;
     FileHeader header;
     if (!file.ReadValue(0, header) || header.magic != FileMagic || header.format != FileFormat || header.runtimeAbi != ShaderRecompiler::RuntimeAbi::Version) return std::nullopt;
-    const auto resultFormat = header.resultFormat != 0u ? header.resultFormat : UnrecordedResultFormat;
-    if (!ShaderRecompiler::ShaderDiskCache::ReadableForeignFormat(resultFormat)) return std::nullopt;
+    std::vector<std::uint32_t> resultFormats;
+    if (header.resultFormat != 0u) resultFormats.push_back(header.resultFormat);
+    else resultFormats.assign(UnrecordedResultFormats.begin(), UnrecordedResultFormats.end());
+    std::erase_if(resultFormats, [](std::uint32_t format) { return !ShaderRecompiler::ShaderDiskCache::ReadableForeignFormat(format); });
+    if (resultFormats.empty()) return std::nullopt;
     JournaledComputeSummary summary;
     summary.sourceVersion = header.sourceVersion;
     std::map<ShaderRecompiler::PipelineIdentity, LoadedModule> modules;
@@ -1689,11 +1692,21 @@ std::optional<JournaledComputeSummary> ReadJournalComputeModules(const std::file
         }
         std::vector<std::byte> payload(static_cast<std::size_t>(found->second.payloadBytes));
         std::vector<std::byte> module;
-        auto result = std::make_shared<ShaderRecompiler::RecompileResult>();
-        if (!file.Read(found->second.payloadOffset, payload) || ShaderRecompiler::HashBytes(payload) != found->second.payloadHash || !expandModule(payload, module) || !ShaderRecompiler::ShaderDiskCache::DecodeResult(module, *result, nullptr, resultFormat) || !(DescribedPipelineIdentity(*result) == identity)) {
+        std::shared_ptr<ShaderRecompiler::RecompileResult> result;
+        const auto decoded = [&](std::uint32_t format) {
+            result = std::make_shared<ShaderRecompiler::RecompileResult>();
+            return ShaderRecompiler::ShaderDiskCache::DecodeResult(module, *result, nullptr, format) && DescribedPipelineIdentity(*result) == identity;
+        };
+        if (!file.Read(found->second.payloadOffset, payload) || ShaderRecompiler::HashBytes(payload) != found->second.payloadHash || !expandModule(payload, module)) {
             ++summary.modulesMissing;
             continue;
         }
+        const auto format = std::ranges::find_if(resultFormats, decoded);
+        if (format == resultFormats.end()) {
+            ++summary.modulesMissing;
+            continue;
+        }
+        std::rotate(resultFormats.begin(), format, format + 1);
         ++summary.computeRecords;
         visit({order, identity, pushConstants, std::move(result)});
     }

@@ -615,8 +615,8 @@ void ImportEarlierFormatTest(const std::filesystem::path& directory) {
     const auto unrecordedFolder = directory / "journal-unrecorded-current-layout";
     WriteFormatFolder(source, unrecordedFolder, DiskCache::FormatVersion, DiskCache::FormatVersion);
     RewriteJournal(unrecordedFolder, 0u, false);
-    const auto unrecorded = AgcDriver::ComputePrewarm::ImportVersionFolder(unrecordedFolder, refusedManifest, &target32, &target64);
-    Require(unrecorded.has_value() && unrecorded->journalPipelines == 0u && unrecorded->pipelineRecords == 0u, "modules in the current result layout were read from a journal that records no result format, whose modules are in the layout of the formats before " + std::to_string(ForeignCacheEntryFixture::TablesSlimFormat) + ": " + ImportDescription(unrecorded));
+    const auto unrecorded = AgcDriver::ComputePrewarm::ImportVersionFolder(unrecordedFolder, directory / "journal-unrecorded-current-layout.manifest", &target32, &target64);
+    Require(unrecorded.has_value() && unrecorded->journalPipelines == 1u && unrecorded->linkedPipelines == 1u && unrecorded->pipelineRecords != 0u, "modules in the layout of format " + std::to_string(ForeignCacheEntryFixture::TablesSlimFormat) + " were not read from a journal that records no result format, as builds of that format wrote before the header recorded it: " + ImportDescription(unrecorded));
     for (auto format = DiskCache::OldestForeignFormatVersion; format <= DiskCache::FormatVersion; ++format) {
         const auto folder = directory / ("journal-of-format-" + std::to_string(format));
         WriteFormatFolder(source, folder, format, format);
@@ -650,7 +650,7 @@ void ImportEarlierFormatTest(const std::filesystem::path& directory) {
     const auto again = AgcDriver::ComputePrewarm::ImportVersionFolder(folder, manifest, &target32, &target64);
     Require(again.has_value() && again->pipelineRecords == 0u && Manifest::Read(manifest).validBytes == imported.validBytes, "a version whose pipeline records the manifest holds was imported again");
     Require(again->inManifest, "a version whose pipeline records the manifest holds was not reported as held by it, so it reads like an empty import: " + ImportDescription(again));
-    std::puts("compute prewarm import of an earlier format: entries of the oldest readable format whose artifact tails do not decode give the recorded pipeline and its program's request, a version recorded as imported without pipelines is imported again, and other formats and empty imports write nothing");
+    std::puts("compute prewarm import of an earlier format: entries of the oldest readable format whose artifact tails do not decode give the recorded pipeline and its program's request, journals that record no result format are read in the layout of the formats before and of the first format with imageTablesSlim, a version recorded as imported without pipelines is imported again, and other formats and empty imports write nothing");
 }
 
 void ImportWithoutComputeTest(const std::filesystem::path& directory) {
