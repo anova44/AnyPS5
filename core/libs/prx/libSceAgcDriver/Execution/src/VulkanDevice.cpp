@@ -390,8 +390,10 @@ void CreateComputePipeline(VkDevice device, PFN_vkCreateComputePipelines create,
     subgroup.requiredSubgroupSize = subgroupSize;
     if (subgroupSize != 0) info.stage.pNext = &subgroup;
     info.layout = layout;
-    if (binaries != nullptr && identity.has_value()) {
-        *pipeline = binaries->CreateCompute(info, *identity);
+    std::optional<VkPipeline> stored;
+    if (binaries != nullptr && identity.has_value()) stored = binaries->CreateCompute(info, *identity);
+    if (stored.has_value()) {
+        *pipeline = *stored;
     } else {
         auto cacheLock = synchronization != nullptr ? synchronization->LockForPipelineUse() : Graphics::PipelineCacheSynchronization::PipelineUseLock{};
         check(create(device, cache, 1, &info, nullptr, pipeline), "vkCreateComputePipelines");

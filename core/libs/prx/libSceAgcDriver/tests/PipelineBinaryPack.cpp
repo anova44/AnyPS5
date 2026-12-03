@@ -247,11 +247,16 @@ void ForeignFilesAndCap(const std::filesystem::path& directory) {
     const auto capped = directory / "capped.pack";
     const auto record = Sample(4, global);
     const auto room = Binaries::FileHeaderBytes + Binaries::FrameRecord(record).size();
-    Binaries::Pack pack(capped, global, room);
+    Binaries::Pack pack(capped, global, room + Binaries::FrameRecord(Sample(5, global)).size() - 8u);
     static_cast<void>(pack.Open());
-    Require(pack.Append(record, false) == Binaries::AppendOutcome::Written, "a record that fits under the cap was refused");
+    Require(!pack.Full(), "an empty pack under its cap says it is full");
+    Require(pack.Append(record, false) == Binaries::AppendOutcome::Written && !pack.Full(), "a record that fits under the cap was refused, or filled a pack that still has room");
     Require(pack.Append(Sample(5, global), false) == Binaries::AppendOutcome::Full && FileSize(capped) == room && pack.Records() == 1u, "a record past the cap was written");
-    std::puts("pipeline binary pack files: a file of another format starts over and the size cap stops appends");
+    Require(pack.Full(), "a pack that refused a record for its cap does not say it is full");
+    Binaries::Pack none(directory / "none.pack", global, 0u);
+    static_cast<void>(none.Open());
+    Require(none.Full(), "a pack capped at nothing does not say it is full before its first append");
+    std::puts("pipeline binary pack files: a file of another format starts over, and the size cap stops appends and marks the pack full");
 }
 
 }

@@ -25,6 +25,7 @@ struct Totals {
     std::uint64_t appendedBytes = 0;
     std::uint64_t fallbacks = 0;
     std::uint64_t unstored = 0;
+    std::uint64_t cached = 0;
     std::uint64_t writeFailures = 0;
     std::uint64_t records = 0;
     std::uint64_t packBytes = 0;
@@ -43,7 +44,7 @@ public:
     Store(const Store&) = delete;
     Store& operator=(const Store&) = delete;
 
-    [[nodiscard]] VkPipeline CreateCompute(const VkComputePipelineCreateInfo& info, const Identity& identity);
+    [[nodiscard]] std::optional<VkPipeline> CreateCompute(const VkComputePipelineCreateInfo& info, const Identity& identity);
     [[nodiscard]] Totals Snapshot() const;
     [[nodiscard]] const std::filesystem::path& Path() const { return pack->Path(); }
 
@@ -65,11 +66,13 @@ private:
         std::atomic<std::uint64_t> appendedBytes{0};
         std::atomic<std::uint64_t> fallbacks{0};
         std::atomic<std::uint64_t> unstored{0};
+        std::atomic<std::uint64_t> cached{0};
         std::atomic<std::uint64_t> writeFailures{0};
     };
 
     [[nodiscard]] VkPipeline fromBinaries(const VkComputePipelineCreateInfo& info, const Record& record);
-    [[nodiscard]] VkPipeline buildAndStore(const VkComputePipelineCreateInfo& info, const Identity& identity, const Key& pipelineKey, bool replace);
+    [[nodiscard]] std::optional<VkPipeline> buildAndStore(const VkComputePipelineCreateInfo& info, const Identity& identity, const Key& pipelineKey, bool replace);
+    [[nodiscard]] bool storing();
     [[nodiscard]] std::optional<Record> capture(VkPipeline pipeline, const Identity& identity, const Key& pipelineKey, VkResult& failure);
     void report();
 

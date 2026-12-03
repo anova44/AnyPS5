@@ -342,7 +342,10 @@ AppendOutcome Pack::Append(const Record& record, bool replace, std::uint64_t* wr
         if (!fresh && current != validBytes) return AppendOutcome::Failed;
         start = fresh ? FileHeaderBytes : validBytes;
     }
-    if (start + framed.size() > maxBytes) return AppendOutcome::Full;
+    if (start + framed.size() > maxBytes) {
+        full.store(true, std::memory_order_relaxed);
+        return AppendOutcome::Full;
+    }
     bool written = false;
     if (fresh) {
         auto bytes = NewFileHeader();
@@ -377,6 +380,10 @@ std::uint64_t Pack::Bytes() const {
 
 std::uint64_t Pack::Damaged() const {
     return damaged.load(std::memory_order_relaxed);
+}
+
+bool Pack::Full() const {
+    return full.load(std::memory_order_relaxed) || maxBytes <= std::max<std::uint64_t>(Bytes(), FileHeaderBytes);
 }
 
 }

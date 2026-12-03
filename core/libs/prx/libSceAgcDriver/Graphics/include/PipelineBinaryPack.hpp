@@ -90,6 +90,7 @@ public:
     [[nodiscard]] std::uint64_t Records() const;
     [[nodiscard]] std::uint64_t Bytes() const;
     [[nodiscard]] std::uint64_t Damaged() const;
+    [[nodiscard]] bool Full() const;
     [[nodiscard]] const std::filesystem::path& Path() const { return path; }
     [[nodiscard]] const Key& GlobalKey() const { return globalKey; }
 
@@ -114,6 +115,7 @@ private:
     std::uint64_t validBytes = 0;
     bool headerValid = false;
     std::atomic<std::uint64_t> damaged{0};
+    std::atomic<bool> full{false};
 };
 
 }

@@ -263,6 +263,17 @@ void OffTest() {
     std::puts("pipeline binary store off: without the switch no pack is written");
 }
 
+void FullTest() {
+    Block block(BlockBytes);
+    const auto device = OpenVulkanTestDevice();
+    Require(device != nullptr, "the device could not be opened");
+    static_cast<void>(Dispatch(*device, block, "the dispatch beside a pack with no room"));
+    const auto totals = Running(*device, "the device whose pack has no room");
+    Require(totals.misses >= 1u && totals.cached == totals.misses && totals.appended == 0u && totals.unstored == 0u && totals.records == 0u, "a compute pipeline the pack has no room for was not built through the pipeline cache: " + Summary(totals));
+    Require(device->ComputePipelinesCreated() == totals.misses, "the store built another number of pipelines than the device: " + std::to_string(device->ComputePipelinesCreated()));
+    std::puts("pipeline binary store full: a compute pipeline the pack has no room for is built through the pipeline cache, not without one");
+}
+
 void SetEnvironment(const char* name, const std::string& value) {
 #ifdef _WIN32
     _putenv_s(name, value.c_str());
@@ -292,6 +303,7 @@ int main(int argc, char** argv) {
         SetEnvironment("APS5_NO_PIPELINE_JOURNAL", mode == "--journal-replay" ? "0" : "1");
         SetEnvironment("APS5_PIPELINE_JOURNAL_THREADS", "1");
         SetEnvironment("APS5_PIPELINE_BINARY_STORE", mode == "--off" ? "0" : "1");
+        if (mode == "--full") SetEnvironment("APS5_PIPELINE_BINARY_STORE_MAX_MIB", "0");
         {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
@@ -303,6 +315,7 @@ int main(int argc, char** argv) {
         if (mode == "--same-process") SameProcessTest(directory);
         else if (mode == "--journal-replay") JournalReplayTest(directory);
         else if (mode == "--off") OffTest();
+        else if (mode == "--full") FullTest();
         else ReopenTest(std::filesystem::absolute(ArgumentPath(argv, 0)), directory);
         return 0;
     } catch (const std::exception& error) {

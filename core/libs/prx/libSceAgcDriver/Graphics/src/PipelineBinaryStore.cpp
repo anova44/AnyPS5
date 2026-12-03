@@ -108,9 +108,9 @@ std::filesystem::path DefaultPath() {
 }
 
 std::string Describe(const Totals& totals) {
-    char line[512];
-    std::snprintf(line, sizeof(line), "[pipeline-binaries] %llu made from stored binaries, %llu misses (%llu stored for another pipeline key), %llu fallbacks to a build; appended %llu (%.1f MiB), %llu not stored, %llu write failures; pack %llu pipelines, %.1f MiB",
-                  static_cast<unsigned long long>(totals.hits), static_cast<unsigned long long>(totals.misses), static_cast<unsigned long long>(totals.otherKeys), static_cast<unsigned long long>(totals.fallbacks), static_cast<unsigned long long>(totals.appended), mebibytes(totals.appendedBytes), static_cast<unsigned long long>(totals.unstored), static_cast<unsigned long long>(totals.writeFailures), static_cast<unsigned long long>(totals.records), mebibytes(totals.packBytes));
+    char line[640];
+    std::snprintf(line, sizeof(line), "[pipeline-binaries] %llu made from stored binaries, %llu misses (%llu stored for another pipeline key), %llu fallbacks to a build; appended %llu (%.1f MiB), %llu not stored, %llu left to the pipeline cache, %llu write failures; pack %llu pipelines, %.1f MiB",
+                  static_cast<unsigned long long>(totals.hits), static_cast<unsigned long long>(totals.misses), static_cast<unsigned long long>(totals.otherKeys), static_cast<unsigned long long>(totals.fallbacks), static_cast<unsigned long long>(totals.appended), mebibytes(totals.appendedBytes), static_cast<unsigned long long>(totals.unstored), static_cast<unsigned long long>(totals.cached), static_cast<unsigned long long>(totals.writeFailures), static_cast<unsigned long long>(totals.records), mebibytes(totals.packBytes));
     return line;
 }
 
@@ -151,16 +151,14 @@ Store::~Store() {
     if (reporter.joinable()) reporter.join();
 }
 
-VkPipeline Store::CreateCompute(const VkComputePipelineCreateInfo& info, const Identity& identity) {
+std::optional<VkPipeline> Store::CreateCompute(const VkComputePipelineCreateInfo& info, const Identity& identity) {
     VkPipelineCreateInfoKHR keyInfo{VK_STRUCTURE_TYPE_PIPELINE_CREATE_INFO_KHR};
     keyInfo.pNext = const_cast<VkComputePipelineCreateInfo*>(&info);
     VkPipelineBinaryKeyKHR vulkanKey{VK_STRUCTURE_TYPE_PIPELINE_BINARY_KEY_KHR};
     const auto keyed = functions.getPipelineKey(device, &keyInfo, &vulkanKey);
     if (keyed != VK_SUCCESS || vulkanKey.keySize == 0u || vulkanKey.keySize > VK_MAX_PIPELINE_BINARY_KEY_SIZE_KHR) {
-        if (firstFailures(counters.unstored)) std::fprintf(stderr, "[pipeline-binaries] the driver gave no pipeline key for a compute pipeline (Vulkan result %d); it is built without being stored\n", static_cast<int>(keyed));
-        VkPipeline pipeline = VK_NULL_HANDLE;
-        Check(functions.createComputePipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline), "vkCreateComputePipelines");
-        return pipeline;
+        if (firstFailures(counters.cached)) std::fprintf(stderr, "[pipeline-binaries] the driver gave no pipeline key for a compute pipeline (Vulkan result %d); it goes to the pipeline cache\n", static_cast<int>(keyed));
+        return std::nullopt;
     }
     const auto pipelineKey = Key::Of(vulkanKey);
     bool replace = false;
@@ -177,7 +175,22 @@ VkPipeline Store::CreateCompute(const VkComputePipelineCreateInfo& info, const I
         counters.misses.fetch_add(1, std::memory_order_relaxed);
         if (pack->Holds(identity)) counters.otherKeys.fetch_add(1, std::memory_order_relaxed);
     }
+    if (!storing()) {
+        counters.cached.fetch_add(1, std::memory_order_relaxed);
+        return std::nullopt;
+    }
     return buildAndStore(info, identity, pipelineKey, replace);
+}
+
+bool Store::storing() {
+    const bool full = pack->Full();
+    const auto failures = counters.writeFailures.load(std::memory_order_relaxed);
+    if (!full && failures < ReportedFailures) return true;
+    if (!fullReported.exchange(true, std::memory_order_relaxed)) {
+        if (full) std::fprintf(stderr, "[pipeline-binaries] %s has no room left under APS5_PIPELINE_BINARY_STORE_MAX_MIB (%.0f MiB); later compute pipelines go to the pipeline cache\n", pack->Path().string().c_str(), mebibytes(MaxBytes()));
+        else std::fprintf(stderr, "[pipeline-binaries] %llu appends to %s failed; later compute pipelines go to the pipeline cache\n", static_cast<unsigned long long>(failures), pack->Path().string().c_str());
+    }
+    return false;
 }
 
 VkPipeline Store::fromBinaries(const VkComputePipelineCreateInfo& info, const Record& record) {
@@ -216,7 +229,7 @@ VkPipeline Store::fromBinaries(const VkComputePipelineCreateInfo& info, const Re
     return VK_NULL_HANDLE;
 }
 
-VkPipeline Store::buildAndStore(const VkComputePipelineCreateInfo& info, const Identity& identity, const Key& pipelineKey, bool replace) {
+std::optional<VkPipeline> Store::buildAndStore(const VkComputePipelineCreateInfo& info, const Identity& identity, const Key& pipelineKey, bool replace) {
     VkPipelineCreateFlags2CreateInfoKHR flags{VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR};
     flags.pNext = info.pNext;
     flags.flags = static_cast<VkPipelineCreateFlags2KHR>(info.flags) | VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR;
@@ -226,10 +239,8 @@ VkPipeline Store::buildAndStore(const VkComputePipelineCreateInfo& info, const I
     const auto created = functions.createComputePipelines(device, VK_NULL_HANDLE, 1, &capturing, nullptr, &pipeline);
     if (created != VK_SUCCESS) {
         if (pipeline != VK_NULL_HANDLE) functions.destroyPipeline(device, pipeline, nullptr);
-        pipeline = VK_NULL_HANDLE;
-        if (firstFailures(counters.unstored)) std::fprintf(stderr, "[pipeline-binaries] a compute pipeline could not be built with its data captured (Vulkan result %d); it is built without being stored\n", static_cast<int>(created));
-        Check(functions.createComputePipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline), "vkCreateComputePipelines");
-        return pipeline;
+        if (firstFailures(counters.cached)) std::fprintf(stderr, "[pipeline-binaries] a compute pipeline could not be built with its data captured (Vulkan result %d); it goes to the pipeline cache\n", static_cast<int>(created));
+        return std::nullopt;
     }
     VkResult failure = VK_SUCCESS;
     std::optional<Record> record;
@@ -254,7 +265,7 @@ VkPipeline Store::buildAndStore(const VkComputePipelineCreateInfo& info, const I
         counters.appendedBytes.fetch_add(written, std::memory_order_relaxed);
     } else if (outcome == AppendOutcome::Full) {
         counters.unstored.fetch_add(1, std::memory_order_relaxed);
-        if (!fullReported.exchange(true, std::memory_order_relaxed)) std::fprintf(stderr, "[pipeline-binaries] %s reached APS5_PIPELINE_BINARY_STORE_MAX_MIB (%.0f MiB); later compute pipelines are not stored\n", pack->Path().string().c_str(), mebibytes(MaxBytes()));
+        static_cast<void>(storing());
     } else if (outcome == AppendOutcome::Failed && firstFailures(counters.writeFailures)) {
         std::fprintf(stderr, "[pipeline-binaries] cannot append to %s\n", pack->Path().string().c_str());
     }
@@ -316,6 +327,7 @@ Totals Store::Snapshot() const {
     totals.appendedBytes = counters.appendedBytes.load(std::memory_order_relaxed);
     totals.fallbacks = counters.fallbacks.load(std::memory_order_relaxed);
     totals.unstored = counters.unstored.load(std::memory_order_relaxed);
+    totals.cached = counters.cached.load(std::memory_order_relaxed);
     totals.writeFailures = counters.writeFailures.load(std::memory_order_relaxed);
     totals.records = pack->Records();
     totals.packBytes = pack->Bytes();
