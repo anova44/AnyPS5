@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <set>
@@ -32,6 +33,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <tlhelp32.h>
 #endif
 #ifdef __APPLE__
 #include <pthread.h>
@@ -269,6 +271,35 @@ public:
         writer().Enqueue([record] { return std::optional<Manifest::Record>(Manifest::Encode(*record)); });
     }
 
+    void NotePresent() {
+        const auto present = presents.fetch_add(1, std::memory_order_relaxed) + 1u;
+        if (!Manifest::PresentMilestone(present)) return;
+        EnsureLoaded();
+        Manifest::MilestoneRecord record;
+        {
+            std::lock_guard lock(mutex);
+            if (precompiling || !milestonesRecorded.insert(present).second) return;
+            record = {version, present, nextSequence - 1u};
+        }
+        writer().Enqueue([record] { return std::optional<Manifest::Record>(Manifest::Encode(record)); });
+    }
+
+    std::optional<Manifest::PresentStop> KeepUsedByPresent(std::uint64_t present, std::uint64_t& leftOut) {
+        std::lock_guard lock(mutex);
+        if (predictedVersions.empty()) return std::nullopt;
+        const auto stop = Manifest::StopAtPresent(milestones, predictedVersions.front(), present);
+        for (auto entry = predictions.begin(); entry != predictions.end();) {
+            auto& records = entry->second;
+            const auto before = records.size();
+            std::erase_if(records, [&](const std::shared_ptr<const Manifest::PipelineRecord>& record) { return !stop.Keeps(*record); });
+            leftOut += before - records.size();
+            predictedPipelines -= before - records.size();
+            entry = records.empty() ? predictions.erase(entry) : std::next(entry);
+        }
+        predictedPrograms = predictions.size();
+        return stop;
+    }
+
     void Flush() {
         if (auto* existing = writerInstance.load(std::memory_order_acquire); existing != nullptr) existing->Flush();
     }
@@ -367,6 +398,10 @@ private:
             sequence = std::max(sequence, record.sequence);
         }
         nextSequence = sequence + 1u;
+        milestones = contents.milestones;
+        for (const auto& record : milestones) {
+            if (record.sourceVersion == version) milestonesRecorded.insert(record.present);
+        }
         for (const auto& record : contents.programs) {
             if (record.sourceVersion == version) currentPrograms.insert(record.key);
         }
@@ -415,6 +450,9 @@ private:
     std::set<std::uint64_t> recordHashes;
     std::map<ProgramKey, std::vector<std::shared_ptr<const Manifest::PipelineRecord>>> predictions;
     std::uint64_t nextSequence = 1;
+    std::atomic<std::uint64_t> presents{0};
+    std::set<std::uint64_t> milestonesRecorded;
+    std::vector<Manifest::MilestoneRecord> milestones;
 };
 
 std::string describe(const Counters& counters) {
@@ -630,6 +668,57 @@ void NoteRefusedAtUse() {
     Service::Instance().counters.refusedAtUse.fetch_add(1, std::memory_order_relaxed);
 }
 
+void NotePresent() {
+    try {
+        auto& service = Service::Instance();
+        if (!service.Enabled()) return;
+        service.NotePresent();
+    } catch (const std::exception& error) {
+        if (Service::Instance().counters.offerFailures.fetch_add(1, std::memory_order_relaxed) < 4) std::fprintf(stderr, "[prewarm] a present could not be recorded: %s\n", error.what());
+    } catch (...) {
+        Service::Instance().counters.offerFailures.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+bool ProcessRunningFrom(const std::filesystem::path& image) {
+    std::error_code error;
+    if (!std::filesystem::exists(image, error)) return false;
+#ifdef _WIN32
+    const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot list the running processes (error " + std::to_string(GetLastError()) + ")");
+    const std::shared_ptr<void> closeSnapshot(snapshot, [](void* handle) { CloseHandle(static_cast<HANDLE>(handle)); });
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    for (BOOL more = Process32FirstW(snapshot, &entry); more; more = Process32NextW(snapshot, &entry)) {
+        const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ProcessID);
+        if (process == nullptr) continue;
+        std::wstring name(32768, L'\0');
+        DWORD size = static_cast<DWORD>(name.size());
+        const bool named = QueryFullProcessImageNameW(process, 0, name.data(), &size) != 0;
+        CloseHandle(process);
+        if (!named) continue;
+        name.resize(size);
+        std::error_code compared;
+        if (std::filesystem::equivalent(std::filesystem::path(name), image, compared)) return true;
+    }
+    return false;
+#elif defined(__linux__)
+    for (std::filesystem::directory_iterator entry("/proc", error), end; !error && entry != end; entry.increment(error)) {
+        const auto name = entry->path().filename().string();
+        if (name.empty() || name.find_first_not_of("0123456789") != std::string::npos) continue;
+        std::error_code linkError;
+        const auto executable = std::filesystem::read_symlink(entry->path() / "exe", linkError);
+        if (linkError) continue;
+        std::error_code compared;
+        if (std::filesystem::equivalent(executable, image, compared)) return true;
+    }
+    if (error) throw std::runtime_error("cannot list the running processes: " + error.message());
+    return false;
+#else
+    throw std::runtime_error("cannot list the running processes on this system");
+#endif
+}
+
 void NoteUnused(std::uint64_t pipelines, std::uint64_t giants) {
     Service::Instance().counters.unused.fetch_add(pipelines, std::memory_order_relaxed);
     std::fprintf(stderr, "[prewarm] %llu prewarmed pipelines were never used (%llu of them over %llu words)\n", static_cast<unsigned long long>(pipelines), static_cast<unsigned long long>(giants), static_cast<unsigned long long>(GiantWords));
@@ -695,8 +784,12 @@ PrecompileSummary Precompile(VulkanDevice& device, const PrecompileOptions& opti
     if (!service.Enabled()) throw std::runtime_error("AGC prewarm: the shader cache is off, so there is no manifest to precompile from");
     service.SetPrecompile();
     service.EnsureLoaded();
-    auto requests = service.PredictedRequests();
     PrecompileSummary summary;
+    if (options.untilPresent.has_value()) {
+        if (!Manifest::PresentMilestone(*options.untilPresent)) throw std::runtime_error("AGC prewarm: presents are recorded at 1, 10, 100 and further powers of ten only");
+        summary.stop = service.KeepUsedByPresent(*options.untilPresent, summary.leftOut);
+    }
+    auto requests = service.PredictedRequests();
     summary.programs = requests.size();
     for (const auto& [record, predictions] : requests) summary.predictions += predictions;
     if (options.listOnly) {
@@ -705,7 +798,7 @@ PrecompileSummary Precompile(VulkanDevice& device, const PrecompileOptions& opti
     }
     auto gate = gateFor(Mode::Precompile);
     if (options.reserveBytes.has_value()) gate.reserveBytes = *options.reserveBytes;
-    const auto threads = std::max<std::uint32_t>(options.threads, 1u);
+    const auto threads = std::max<std::uint32_t>(options.workers, 1u);
     auto run = startRun(device, Mode::Precompile, threads, gate);
     if (run == nullptr) throw std::runtime_error("AGC prewarm: another prewarm is running in this process");
     std::atomic<std::size_t> next{0};

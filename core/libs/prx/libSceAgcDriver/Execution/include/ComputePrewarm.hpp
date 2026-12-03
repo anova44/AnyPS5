@@ -28,6 +28,8 @@ void RecordUse(const ShaderRecompiler::RecompileResult& shader);
 void NoteUsed();
 void NoteRefusedAtUse();
 void NoteUnused(std::uint64_t pipelines, std::uint64_t giants);
+void NotePresent();
+[[nodiscard]] bool ProcessRunningFrom(const std::filesystem::path& image);
 
 class Run {
 public:
@@ -66,10 +68,13 @@ struct Counters {
 
 [[nodiscard]] Counters Totals();
 
+inline constexpr std::uint32_t DefaultPrecompileWorkers = 4u;
+
 struct PrecompileOptions {
-    std::uint32_t threads = 6;
+    std::uint32_t workers = DefaultPrecompileWorkers;
     std::optional<std::uint64_t> reserveBytes;
     bool listOnly = false;
+    std::optional<std::uint64_t> untilPresent;
 };
 
 struct PrecompileSummary {
@@ -78,6 +83,8 @@ struct PrecompileSummary {
     std::uint64_t programsFailed = 0;
     std::uint64_t programsOtherTarget = 0;
     std::uint64_t predictions = 0;
+    std::optional<Graphics::PrewarmManifest::PresentStop> stop;
+    std::uint64_t leftOut = 0;
     Counters counters;
 };
 

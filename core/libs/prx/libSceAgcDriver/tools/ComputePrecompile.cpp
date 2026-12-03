@@ -26,9 +26,11 @@ struct Options {
     std::optional<std::filesystem::path> cacheDirectory;
     std::vector<std::filesystem::path> environmentFiles;
     std::vector<std::filesystem::path> busyFiles;
+    std::vector<std::filesystem::path> busyProcesses;
     std::optional<std::uint64_t> expectVersion;
-    std::uint32_t threads = 6;
+    std::uint32_t workers = Prewarm::DefaultPrecompileWorkers;
     std::optional<std::uint64_t> reserveMebibytes;
+    std::optional<std::uint64_t> untilPresent;
     std::uint32_t importVersions = 2;
     bool import = true;
     bool importOnly = false;
@@ -37,7 +39,7 @@ struct Options {
 };
 
 [[noreturn]] void Usage(const std::string& problem) {
-    std::fprintf(stderr, "agc_compute_precompile: %s\nusage: agc_compute_precompile [--cache-dir DIR] [--env-file FILE]... [--busy-file FILE]... [--expect-version HEX] [--threads N] [--reserve-mb M] [--import-versions K] [--no-import] [--import-only] [--list [--json]]\n", problem.c_str());
+    std::fprintf(stderr, "agc_compute_precompile: %s\nusage: agc_compute_precompile [--cache-dir DIR] [--env-file FILE]... [--busy-file FILE]... [--busy-process EXE]... [--expect-version HEX] [--workers N] [--reserve-mb M] [--until-present N] [--import-versions K] [--no-import] [--import-only] [--list [--json]]\n", problem.c_str());
     std::exit(2);
 }
 
@@ -92,9 +94,11 @@ Options Parse(int argc, char** argv) {
         if (argument == "--cache-dir") options.cacheDirectory = std::filesystem::path(value());
         else if (argument == "--env-file") options.environmentFiles.emplace_back(value());
         else if (argument == "--busy-file") options.busyFiles.emplace_back(value());
+        else if (argument == "--busy-process") options.busyProcesses.emplace_back(value());
         else if (argument == "--expect-version") options.expectVersion = Number(value(), 16, "--expect-version");
-        else if (argument == "--threads") options.threads = static_cast<std::uint32_t>(std::clamp<std::uint64_t>(Number(value(), 10, "--threads"), 1u, 64u));
+        else if (argument == "--workers") options.workers = static_cast<std::uint32_t>(std::clamp<std::uint64_t>(Number(value(), 10, "--workers"), 1u, 64u));
         else if (argument == "--reserve-mb") options.reserveMebibytes = Number(value(), 10, "--reserve-mb");
+        else if (argument == "--until-present") options.untilPresent = Number(value(), 10, "--until-present");
         else if (argument == "--import-versions") options.importVersions = static_cast<std::uint32_t>(std::min<std::uint64_t>(Number(value(), 10, "--import-versions"), 64u));
         else if (argument == "--no-import") options.import = false;
         else if (argument == "--import-only") options.importOnly = true;
@@ -104,6 +108,8 @@ Options Parse(int argc, char** argv) {
     }
     if (options.json && !options.list) Usage("--json needs --list");
     if (options.importOnly && !options.import) Usage("--import-only and --no-import exclude each other");
+    if (options.untilPresent.has_value() && !Manifest::PresentMilestone(*options.untilPresent)) Usage("--until-present must be 1, 10, 100 or a further power of ten, the presents the manifest records");
+    if (options.untilPresent.has_value() && options.importOnly) Usage("--until-present needs a precompile, not --import-only");
     return options;
 }
 
@@ -147,6 +153,12 @@ int Run(const Options& options) {
             return 3;
         }
     }
+    for (const auto& busy : options.busyProcesses) {
+        if (Prewarm::ProcessRunningFrom(busy)) {
+            std::fprintf(stderr, "agc_compute_precompile: %s is running, so the GPU is in use; not starting\n", busy.string().c_str());
+            return 3;
+        }
+    }
     for (const auto& file : options.environmentFiles) ApplyEnvironmentFile(file);
     SetVariable("ANYPS5_NO_SHADER_CACHE", "0");
     if (options.cacheDirectory.has_value()) SetPathVariable("ANYPS5_SHADER_CACHE_DIR", *options.cacheDirectory);
@@ -177,13 +189,19 @@ int Run(const Options& options) {
         }
         if (!options.importOnly) {
             Prewarm::PrecompileOptions precompile;
-            precompile.threads = options.threads;
+            precompile.workers = options.workers;
             precompile.listOnly = options.list;
+            precompile.untilPresent = options.untilPresent;
             if (options.reserveMebibytes.has_value()) precompile.reserveBytes = *options.reserveMebibytes << 20u;
             const auto started = std::chrono::steady_clock::now();
             const auto summary = Prewarm::Precompile(device, precompile);
+            if (!options.json && options.untilPresent.has_value()) {
+                if (!summary.stop.has_value()) std::printf("until present %llu: the manifest holds no earlier source version\n", static_cast<unsigned long long>(*options.untilPresent));
+                else if (summary.stop->sequence.has_value()) std::printf("until present %llu: source version %s had first used its pipelines up to sequence %llu by then; %llu predicted pipelines left out\n", static_cast<unsigned long long>(*options.untilPresent), Hex(summary.stop->sourceVersion).c_str(), static_cast<unsigned long long>(*summary.stop->sequence), static_cast<unsigned long long>(summary.leftOut));
+                else std::printf("until present %llu: source version %s recorded no such present, so all of its pipelines are kept; %llu predicted pipelines of other versions left out\n", static_cast<unsigned long long>(*options.untilPresent), Hex(summary.stop->sourceVersion).c_str(), static_cast<unsigned long long>(summary.leftOut));
+            }
             if (options.json) {
-                std::printf("{\"sourceVersion\":\"%s\",\"programs\":%llu,\"predictions\":%llu}\n", Hex(version).c_str(), static_cast<unsigned long long>(summary.programs), static_cast<unsigned long long>(summary.predictions));
+                std::printf("{\"sourceVersion\":\"%s\",\"programs\":%llu,\"predictions\":%llu,\"leftOut\":%llu}\n", Hex(version).c_str(), static_cast<unsigned long long>(summary.programs), static_cast<unsigned long long>(summary.predictions), static_cast<unsigned long long>(summary.leftOut));
             } else if (options.list) {
                 std::printf("%llu programs with a request predict %llu compute pipelines\n", static_cast<unsigned long long>(summary.programs), static_cast<unsigned long long>(summary.predictions));
             } else {

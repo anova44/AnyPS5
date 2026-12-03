@@ -152,6 +152,50 @@ void Retention(const std::filesystem::path& directory) {
     std::puts("manifest retention: compaction keeps the current version and the newest others");
 }
 
+void Milestones(const std::filesystem::path& directory) {
+    for (const std::uint64_t present : {1ull, 10ull, 100ull, 1000ull, 10000000000000000000ull}) Require(PresentMilestone(present), "present " + std::to_string(present) + " is not a milestone");
+    for (const std::uint64_t present : {0ull, 2ull, 11ull, 99ull, 999ull, 1001ull, 18446744073709551615ull}) Require(!PresentMilestone(present), "present " + std::to_string(present) + " is a milestone");
+    const MilestoneRecord milestone{0x5aba23b8bbfd1a7cull, 100u, 42u};
+    const auto encoded = Encode(milestone);
+    Require(encoded.kind == MilestoneKind && DecodeMilestone(encoded.payload) == std::optional<MilestoneRecord>(milestone), "a milestone record did not round trip");
+    auto truncated = encoded.payload;
+    truncated.pop_back();
+    Require(!DecodeMilestone(truncated).has_value() && !DecodeMilestone(Encode(MilestoneRecord{1u, 15u, 3u}).payload).has_value(), "a truncated milestone record or one at another present decoded");
+    const auto path = directory / "milestones.manifest";
+    std::vector<Record> records{Encode(VersionRecord{41u, OriginRecorded, 0})};
+    for (std::uint64_t sequence = 1u; sequence <= 6u; ++sequence) records.push_back(Encode(SamplePipeline(41u, sequence)));
+    records.push_back(Encode(MilestoneRecord{41u, 1u, 2u}));
+    records.push_back(Encode(MilestoneRecord{41u, 10u, 4u}));
+    records.push_back(Encode(VersionRecord{42u, OriginRecorded, 0}));
+    for (std::uint64_t sequence = 1u; sequence <= 3u; ++sequence) records.push_back(Encode(SamplePipeline(42u, sequence)));
+    records.push_back(Encode(MilestoneRecord{42u, 1u, 1u}));
+    records.push_back(Encode(MilestoneRecord{41u, 10u, 6u}));
+    WriteBytes(path, Framed(records));
+    const auto contents = Read(path);
+    Require(contents.milestones.size() == 4u && contents.milestones.front() == MilestoneRecord{41u, 1u, 2u} && contents.pipelines.size() == 9u && contents.validBytes == contents.fileBytes, "the milestone records were not read beside the pipeline records");
+    Require(contents.versionOrder == std::vector<std::uint64_t>{41u, 42u}, "a milestone record did not count as its version's newest record");
+    const auto keptBy = [&](const PresentStop& stop) {
+        std::vector<std::uint64_t> sequences;
+        for (const auto& record : contents.pipelines) {
+            if (stop.Keeps(record)) sequences.push_back(record.sequence);
+        }
+        return sequences;
+    };
+    const auto first = StopAtPresent(contents.milestones, 41u, 1u);
+    Require(first.sourceVersion == 41u && first.present == 1u && first.sequence == std::optional<std::uint64_t>(2u) && keptBy(first) == std::vector<std::uint64_t>{1u, 2u}, "the stop at the first present did not keep the pipelines first used before it");
+    const auto tenth = StopAtPresent(contents.milestones, 41u, 10u);
+    Require(tenth.sequence == std::optional<std::uint64_t>(4u) && keptBy(tenth) == std::vector<std::uint64_t>{1u, 2u, 3u, 4u}, "the stop at present 10 did not take the version's first record of it, or kept another version's pipelines");
+    const auto unreached = StopAtPresent(contents.milestones, 41u, 100u);
+    Require(!unreached.sequence.has_value() && keptBy(unreached).size() == 6u, "a present the version never recorded did not keep all of its pipelines");
+    const auto other = StopAtPresent(contents.milestones, 42u, 1u);
+    Require(other.sequence == std::optional<std::uint64_t>(1u) && keptBy(other) == std::vector<std::uint64_t>{1u}, "the stop of another version used the first version's milestones");
+    Require(Compact(path, 42u, 0u), "the milestone manifest could not be compacted");
+    const auto compacted = Read(path);
+    Require(compacted.milestones == std::vector<MilestoneRecord>{MilestoneRecord{42u, 1u, 1u}} && compacted.pipelines.size() == 3u, "compaction did not keep exactly the current version's milestones");
+    Require(Append(path, std::vector<Record>{Encode(MilestoneRecord{42u, 10u, 3u})}) && Read(path).milestones.size() == 2u, "a milestone record appended after compaction was lost");
+    std::puts("manifest milestones: presents at powers of ten round trip, and a stop keeps the pipelines a version first used before its first record of that present");
+}
+
 void WriterThread(const std::filesystem::path& directory) {
     const auto path = directory / "writer.manifest";
     {
@@ -212,6 +256,7 @@ int main(int argc, char** argv) {
         RoundTrips();
         TornTailAndBadHash(directory);
         Retention(directory);
+        Milestones(directory);
         WriterThread(directory);
         TwoProcesses(ArgumentPath(argv, 0), directory);
         std::puts("compute prewarm manifest tests passed");

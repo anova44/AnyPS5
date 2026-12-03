@@ -31,8 +31,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <iostream>
+#include <memory>
+#include <optional>
 #include <random>
 #include <span>
 #include <string>
@@ -389,6 +392,115 @@ void PrecompileTest() {
     std::puts("compute prewarm precompile: a recorded program and pipeline are built into the pipeline cache without a dispatch");
 }
 
+ShaderRecompiler::RecompileResult WithExtraConstant(const ShaderRecompiler::RecompileResult& atUse, std::uint32_t value) {
+    auto changed = atUse;
+    auto specialization = *atUse.moduleSpecialization;
+    specialization.constants.push_back({0x7ffffff0u, value});
+    changed.moduleSpecialization = std::make_shared<const ShaderRecompiler::ModuleSpecialization>(std::move(specialization));
+    return changed;
+}
+
+void MilestoneTest() {
+    Block compute(BlockBytes);
+    const auto device = OpenVulkanTestDevice();
+    Require(device != nullptr, "the device could not be opened");
+    ComputeProgram program(*device, compute);
+    const auto handle = ShaderRecompiler::PrepareShader(program.request);
+    AgcDriver::ComputePrewarm::Offer(program.request, handle);
+    const auto atUse = ShaderRecompiler::Recompile(program.request);
+    Require(atUse.moduleSpecialization != nullptr, "the dispatch's result does not name the constants its module was specialized with");
+    const auto present = [](std::uint64_t count) {
+        for (std::uint64_t index = 0; index < count; ++index) AgcDriver::ComputePrewarm::NotePresent();
+    };
+    AgcDriver::ComputePrewarm::RecordUse(atUse);
+    present(1u);
+    AgcDriver::ComputePrewarm::RecordUse(WithExtraConstant(atUse, 1u));
+    AgcDriver::ComputePrewarm::RecordUse(WithExtraConstant(atUse, 2u));
+    present(8u);
+    AgcDriver::ComputePrewarm::RecordUse(WithExtraConstant(atUse, 3u));
+    present(1u);
+    AgcDriver::ComputePrewarm::RecordUse(atUse);
+    present(90u);
+    AgcDriver::ComputePrewarm::Flush();
+    const auto version = ShaderRecompiler::ShaderDiskCache::SourceVersion();
+    const auto contents = Manifest::Read(Manifest::DefaultPath());
+    std::vector<Manifest::MilestoneRecord> milestones;
+    for (const auto& record : contents.milestones) {
+        if (record.sourceVersion == version) milestones.push_back(record);
+    }
+    const std::vector<Manifest::MilestoneRecord> expected{{version, 1u, 1u}, {version, 10u, 4u}, {version, 100u, 4u}};
+    Require(milestones == expected, "the manifest does not hold the first-use sequence at presents 1, 10 and 100: " + std::to_string(milestones.size()) + " milestone records");
+    std::vector<std::uint64_t> sequences;
+    for (const auto& record : contents.pipelines) {
+        if (record.sourceVersion == version) sequences.push_back(record.sequence);
+    }
+    Require(sequences == std::vector<std::uint64_t>{1u, 2u, 3u, 4u}, "the pipelines were not recorded once each in the order of their first use");
+    const auto first = Manifest::StopAtPresent(contents.milestones, version, 1u);
+    const auto kept = std::ranges::count_if(contents.pipelines, [&](const Manifest::PipelineRecord& record) { return first.Keeps(record); });
+    Require(kept == 1, "the stop at the first present does not keep exactly the pipeline used before it");
+    std::puts("compute prewarm milestones: the first-use sequence is recorded once at each power-of-ten present");
+}
+
+void PrecompileUntilPresentTest() {
+    Block compute(BlockBytes);
+    AgcDriver::VulkanDevice device(AgcDriver::VulkanDevice::Precompile{});
+    ComputeProgram program(device, compute);
+    const auto atUse = ShaderRecompiler::Recompile(program.request);
+    Require(atUse.moduleSpecialization != nullptr, "the dispatch's result does not name the constants its module was specialized with");
+    const auto version = ShaderRecompiler::ShaderDiskCache::SourceVersion();
+    const auto newest = version ^ 0x5a5a5a5a5a5a5a5aull;
+    const auto older = version ^ 0x3c3c3c3c3c3c3c3cull;
+    Manifest::ProgramRecord request;
+    request.sourceVersion = newest;
+    request.key = AgcDriver::ComputePrewarm::KeyOf(program.request);
+    request.waveSize = program.request.context.waveSize;
+    request.flags = Manifest::ProgramHasRequest;
+    request.request = ShaderRecompiler::RequestSerializer{}.Serialize(program.request);
+    auto early = PipelineRecordOf(program, atUse, newest);
+    early.sequence = 3u;
+    auto late = PipelineRecordOf(program, WithExtraConstant(atUse, 1u), newest);
+    late.sequence = 8u;
+    auto previous = PipelineRecordOf(program, WithExtraConstant(atUse, 2u), older);
+    previous.sequence = 1u;
+    const std::vector<Manifest::Record> records{
+        Manifest::Encode(Manifest::VersionRecord{older, Manifest::OriginRecorded, 0}), Manifest::Encode(previous),
+        Manifest::Encode(Manifest::VersionRecord{newest, Manifest::OriginRecorded, 0}), Manifest::Encode(request), Manifest::Encode(early), Manifest::Encode(late),
+        Manifest::Encode(Manifest::MilestoneRecord{newest, 1u, 5u}), Manifest::Encode(Manifest::MilestoneRecord{newest, 10u, 9u}),
+    };
+    Require(Manifest::Append(Manifest::DefaultPath(), records), "the manifest could not be written");
+    AgcDriver::ComputePrewarm::PrecompileOptions options;
+    options.workers = 2u;
+    options.listOnly = true;
+    options.untilPresent = 1u;
+    const auto summary = AgcDriver::ComputePrewarm::Precompile(device, options);
+    Require(summary.stop.has_value() && summary.stop->sourceVersion == newest && summary.stop->sequence == std::optional<std::uint64_t>(5u), "the stop did not take the newest earlier version's sequence at the first present");
+    Require(summary.programs == 1u && summary.predictions == 1u && summary.leftOut == 2u, "the stop at the first present did not keep only the pipeline the newest earlier version used before it: " + std::to_string(summary.predictions) + " kept, " + std::to_string(summary.leftOut) + " left out");
+    std::puts("compute prewarm until present: the precompile keeps the pipelines the newest earlier version first used before the chosen present");
+}
+
+void BusyProcessTest(const std::filesystem::path& directory) {
+#if defined(_WIN32) || defined(__linux__)
+#ifdef _WIN32
+    std::wstring own(32768, L'\0');
+    own.resize(GetModuleFileNameW(nullptr, own.data(), static_cast<DWORD>(own.size())));
+    const std::filesystem::path self(own);
+#else
+    const auto self = std::filesystem::read_symlink("/proc/self/exe");
+#endif
+    const auto idle = directory / "idle.exe";
+    {
+        std::ofstream file(idle, std::ios::binary);
+        file << "idle";
+    }
+    Require(AgcDriver::ComputePrewarm::ProcessRunningFrom(self), "the test's own executable was not found running");
+    Require(!AgcDriver::ComputePrewarm::ProcessRunningFrom(idle) && !AgcDriver::ComputePrewarm::ProcessRunningFrom(directory / "absent.exe"), "a file no process runs from was found running");
+    std::puts("compute prewarm busy process: a running executable is found, and a file no process runs from is not");
+#else
+    static_cast<void>(directory);
+    std::puts("compute prewarm busy process: processes are not listed on this system");
+#endif
+}
+
 void SetEnvironment(const char* name, const std::string& value) {
 #ifdef _WIN32
     _putenv_s(name, value.c_str());
@@ -430,6 +542,9 @@ int main(int argc, char** argv) {
         else if (mode == "--predict-current") PredictTest(true);
         else if (mode == "--import") ImportTest(directory);
         else if (mode == "--precompile") PrecompileTest();
+        else if (mode == "--milestones") MilestoneTest();
+        else if (mode == "--precompile-until-present") PrecompileUntilPresentTest();
+        else if (mode == "--busy-process") BusyProcessTest(directory);
         else AdoptionTest();
         return 0;
     } catch (const std::exception& error) {

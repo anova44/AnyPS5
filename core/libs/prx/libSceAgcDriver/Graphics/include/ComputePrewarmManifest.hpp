@@ -22,6 +22,7 @@ inline constexpr std::size_t FileHeaderBytes = 32u;
 inline constexpr std::uint32_t VersionKind = 1u;
 inline constexpr std::uint32_t ProgramKind = 2u;
 inline constexpr std::uint32_t PipelineKind = 3u;
+inline constexpr std::uint32_t MilestoneKind = 4u;
 
 inline constexpr std::uint32_t OriginRecorded = 0u;
 inline constexpr std::uint32_t OriginImported = 1u;
@@ -79,6 +80,20 @@ struct PipelineRecord {
     [[nodiscard]] bool Specialized() const { return (flags & PipelineSpecialized) != 0u; }
 };
 
+struct MilestoneRecord {
+    std::uint64_t sourceVersion = 0;
+    std::uint64_t present = 0;
+    std::uint64_t sequence = 0;
+    bool operator==(const MilestoneRecord&) const = default;
+};
+
+struct PresentStop {
+    std::uint64_t sourceVersion = 0;
+    std::uint64_t present = 0;
+    std::optional<std::uint64_t> sequence;
+    [[nodiscard]] bool Keeps(const PipelineRecord& record) const;
+};
+
 struct Record {
     std::uint32_t kind = 0;
     std::vector<std::byte> payload;
@@ -91,6 +106,7 @@ struct Contents {
     std::vector<VersionRecord> versions;
     std::vector<ProgramRecord> programs;
     std::vector<PipelineRecord> pipelines;
+    std::vector<MilestoneRecord> milestones;
     std::vector<std::uint64_t> versionOrder;
 };
 
@@ -101,9 +117,14 @@ struct Contents {
 [[nodiscard]] Record Encode(const VersionRecord& record);
 [[nodiscard]] Record Encode(const ProgramRecord& record);
 [[nodiscard]] Record Encode(const PipelineRecord& record);
+[[nodiscard]] Record Encode(const MilestoneRecord& record);
 [[nodiscard]] std::optional<VersionRecord> DecodeVersion(std::span<const std::byte> payload);
 [[nodiscard]] std::optional<ProgramRecord> DecodeProgram(std::span<const std::byte> payload, bool withRequest = true);
 [[nodiscard]] std::optional<PipelineRecord> DecodePipeline(std::span<const std::byte> payload);
+[[nodiscard]] std::optional<MilestoneRecord> DecodeMilestone(std::span<const std::byte> payload);
+
+[[nodiscard]] bool PresentMilestone(std::uint64_t present);
+[[nodiscard]] PresentStop StopAtPresent(std::span<const MilestoneRecord> milestones, std::uint64_t sourceVersion, std::uint64_t present);
 
 [[nodiscard]] std::vector<std::byte> NewFileHeader();
 [[nodiscard]] Contents Parse(std::span<const std::byte> file, bool withRequests = true);

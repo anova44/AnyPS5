@@ -189,7 +189,7 @@ bool appendLocked(const std::filesystem::path& path, std::span<const std::byte> 
             }
         }
         if (!fresh && size > valid) {
-            const auto tail = ValidJournalTail(path, valid, size, PipelineKind);
+            const auto tail = ValidJournalTail(path, valid, size, MilestoneKind);
             if (tail < size) {
                 std::filesystem::resize_file(path, tail, error);
                 if (error) return false;
@@ -300,6 +300,15 @@ Record Encode(const PipelineRecord& record) {
     return encoded;
 }
 
+Record Encode(const MilestoneRecord& record) {
+    Record encoded{MilestoneKind, {}};
+    Writer8 writer(encoded.payload);
+    writer.U64(record.sourceVersion);
+    writer.U64(record.present);
+    writer.U64(record.sequence);
+    return encoded;
+}
+
 std::optional<VersionRecord> DecodeVersion(std::span<const std::byte> payload) {
     Reader8 reader(payload);
     VersionRecord record;
@@ -367,6 +376,34 @@ std::optional<PipelineRecord> DecodePipeline(std::span<const std::byte> payload)
     return record;
 }
 
+std::optional<MilestoneRecord> DecodeMilestone(std::span<const std::byte> payload) {
+    Reader8 reader(payload);
+    MilestoneRecord record;
+    record.sourceVersion = reader.U64();
+    record.present = reader.U64();
+    record.sequence = reader.U64();
+    if (!reader.Done() || !PresentMilestone(record.present)) return std::nullopt;
+    return record;
+}
+
+bool PresentMilestone(std::uint64_t present) {
+    for (std::uint64_t milestone = 1u;; milestone *= 10u) {
+        if (milestone == present) return true;
+        if (milestone > present / 10u) return false;
+    }
+}
+
+PresentStop StopAtPresent(std::span<const MilestoneRecord> milestones, std::uint64_t sourceVersion, std::uint64_t present) {
+    PresentStop stop{sourceVersion, present, std::nullopt};
+    const auto first = std::ranges::find_if(milestones, [&](const MilestoneRecord& record) { return record.sourceVersion == sourceVersion && record.present == present; });
+    if (first != milestones.end()) stop.sequence = first->sequence;
+    return stop;
+}
+
+bool PresentStop::Keeps(const PipelineRecord& record) const {
+    return record.sourceVersion == sourceVersion && (!sequence.has_value() || record.sequence <= *sequence);
+}
+
 std::vector<std::byte> NewFileHeader() {
     std::vector<std::byte> header(FileHeaderBytes, std::byte{0});
     std::memcpy(header.data(), &FileMagic, sizeof(FileMagic));
@@ -387,7 +424,7 @@ Contents Parse(std::span<const std::byte> file, bool withRequests) {
         JournalRecordHeader header;
         std::memcpy(&header, file.data() + cursor, sizeof(header));
         const auto payloadOffset = cursor + sizeof(JournalRecordHeader);
-        if (header.kind == 0u || header.kind > PipelineKind || header.payloadBytes > file.size() - payloadOffset) break;
+        if (header.kind == 0u || header.kind > MilestoneKind || header.payloadBytes > file.size() - payloadOffset) break;
         const auto end = PaddedJournalBytes(payloadOffset + header.payloadBytes);
         if (end > file.size()) break;
         const auto payload = file.subspan(static_cast<std::size_t>(payloadOffset), static_cast<std::size_t>(header.payloadBytes));
@@ -403,11 +440,16 @@ Contents Parse(std::span<const std::byte> file, bool withRequests) {
             if (!record) break;
             version = record->sourceVersion;
             contents.programs.push_back(std::move(*record));
-        } else {
+        } else if (header.kind == PipelineKind) {
             auto record = DecodePipeline(payload);
             if (!record) break;
             version = record->sourceVersion;
             contents.pipelines.push_back(std::move(*record));
+        } else {
+            auto record = DecodeMilestone(payload);
+            if (!record) break;
+            version = record->sourceVersion;
+            contents.milestones.push_back(*record);
         }
         lastPosition[version] = position++;
         cursor = end;
