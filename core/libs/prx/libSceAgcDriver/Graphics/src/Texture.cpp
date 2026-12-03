@@ -1734,6 +1734,18 @@ VkFormat StorageFormatOrUndefined(const Context& context, VkFormat format) {
 
 VkFormat UintStorageViewFormat(VkFormat format) {
     switch (format) {
+        case VK_FORMAT_R8_UNORM:
+        case VK_FORMAT_R8_SNORM: return VK_FORMAT_R8_UINT;
+        case VK_FORMAT_R8G8_UNORM:
+        case VK_FORMAT_R8G8_SNORM: return VK_FORMAT_R8G8_UINT;
+        case VK_FORMAT_R8G8B8A8_UNORM:
+        case VK_FORMAT_R8G8B8A8_SNORM: return VK_FORMAT_R8G8B8A8_UINT;
+        case VK_FORMAT_R16_UNORM:
+        case VK_FORMAT_R16_SNORM: return VK_FORMAT_R16_UINT;
+        case VK_FORMAT_R16G16_UNORM:
+        case VK_FORMAT_R16G16_SNORM: return VK_FORMAT_R16G16_UINT;
+        case VK_FORMAT_R16G16B16A16_UNORM:
+        case VK_FORMAT_R16G16B16A16_SNORM: return VK_FORMAT_R16G16B16A16_UINT;
         case VK_FORMAT_R8_SINT: return VK_FORMAT_R8_UINT;
         case VK_FORMAT_R8G8_SINT: return VK_FORMAT_R8G8_UINT;
         case VK_FORMAT_R8G8B8A8_SINT: return VK_FORMAT_R8G8B8A8_UINT;
@@ -2133,7 +2145,7 @@ StorageTexture::StorageTexture(const Context& context, TextureDetiler& detiler, 
         const auto elementBytes = BytesPerElement(descriptor.format);
         guestBytes = geometry.guestBytes;
         // Storage images in heaps the guest commits on demand only read and store committed pages.
-        Require(!GuestMemory::CommittedRanges(descriptor.baseAddress, static_cast<std::size_t>(guestBytes), true).empty(), "storage texture has no committed guest pages");
+        Require(!GuestMemory::CommittedRanges(descriptor.baseAddress, static_cast<std::size_t>(guestBytes), true).empty() || GuestMemory::CommittedRanges(descriptor.baseAddress, static_cast<std::size_t>(guestBytes), false).empty(), "storage texture has no writable guest pages");
         // Write stamps are per 64 KiB block, so only 64 KiB-aligned layer slices can be told apart.
         const bool layered = geometry.layers >= 2 && !geometry.thick && !geometry.levelMajor && geometry.imageDepth == 1 && geometry.layers == geometry.imageLayers && geometry.layerBytes * geometry.layers == guestBytes && geometry.layerBytes % 65536 == 0 && descriptor.baseAddress % 65536 == 0;
         // Tile blocks divide the stamp blocks, so at an aligned base every unit is whole tile blocks
@@ -2145,6 +2157,7 @@ StorageTexture::StorageTexture(const Context& context, TextureDetiler& detiler, 
         layerPendingSince.assign(trackedLayers, 0);
         unwatchHash.assign(trackedLayers, {});
         pendingMiss.assign(trackedLayers, BaselineMiss::None);
+        layerRecorded.assign(trackedLayers, 0);
         layerPending.assign(trackedLayers, false);
         layerOriginal.assign(trackedLayers, true);
         layerUnmapped.assign(trackedLayers, false);
@@ -2861,7 +2874,7 @@ VkImageView StorageTexture::Atomic64View(std::uint32_t mip, bool firstLayer, boo
 }
 
 const char* LookupOutcomes::Name(Kind kind) {
-    static constexpr const char* names[Count] = {"sampled fast hit", "sampled fast miss", "sampled hit view", "sampled hit cleared view", "sampled hit snapshot", "sampled made view", "sampled made snapshot", "storage hit", "storage made", "refresh unchanged", "refresh compared", "refresh proved", "upload direct", "upload cpu", "upload clear", "dcc scan", "pending flush"};
+    static constexpr const char* names[Count] = {"sampled fast hit", "sampled fast miss", "sampled hit view", "sampled hit cleared view", "sampled hit snapshot", "sampled made view", "sampled made snapshot", "storage hit", "storage made", "refresh unchanged", "refresh compared", "refresh proved", "upload direct", "upload cpu", "upload clear", "dcc scan", "pending flush", "release"};
     return kind < Count ? names[kind] : "?";
 }
 
@@ -5354,6 +5367,8 @@ void StorageTexture::markLayersPending(std::uint32_t first, std::uint32_t count)
     TextureService::NoteDeviceWrite(descriptor.baseAddress, descriptor.baseAddress + guestBytes, this);
     CaptureTrace::Log("image-write image=%llx first=%u count=%u generation=%llu", static_cast<unsigned long long>(descriptor.baseAddress), first, count, static_cast<unsigned long long>(generation));
     ++writes;
+    const auto recorded = NextRecordOrder();
+    for (std::uint32_t layer = first; layer < first + count && layer < layerRecorded.size(); ++layer) layerRecorded[layer] = recorded;
     static const bool eager = std::getenv("APS5_EAGER_WRITEBACK") != nullptr || std::getenv("APS5_NO_TEXTURE_CACHE") != nullptr;
     if (const auto flip = flipSerial.load(std::memory_order_relaxed); writes == 1u || flip != writtenFlip) {
         writtenOccasionally = writes == 1u || flip - writtenFlip > OccasionalWriteFlips;
@@ -5780,13 +5795,31 @@ bool LabelTrapResolveWaits(std::uint64_t address, std::size_t bytes) {
 
 namespace {
 
-#if defined(__APPLE__) || defined(__linux__)
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
 std::atomic<bool> labelTrapsSet{false};
 
 std::uint64_t TrapPage() {
+#ifdef _WIN32
+    return 4096;
+#else
     static const auto page = static_cast<std::uint64_t>(::getpagesize());
     return page;
+#endif
 }
+
+#ifdef _WIN32
+constexpr std::uint64_t TrapShareBytes = 65536;
+
+bool SharesTrapBlocks(const StorageTexture*) {
+    return true;
+}
+#else
+const std::uint64_t TrapShareBytes = TrapPage();
+
+bool SharesTrapBlocks(const StorageTexture* other) {
+    return other->Descriptor().tileMode == TextureTileMode::kLinear || other->GuestBytes() <= StorageTexture::SmallStoreBytes;
+}
+#endif
 
 void ResolveLabelTrap(std::uintptr_t begin, std::uintptr_t end) {
     const auto bytes = static_cast<std::size_t>(end - begin);
@@ -5896,7 +5929,7 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
                 ++it;
             }
         }
-#if defined(__APPLE__) || defined(__linux__)
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
         if (!flush.empty() && labelTrapsSet.load(std::memory_order_relaxed)) {
             const auto selected = flush.size();
             for (auto it = pending.textures.begin(); it != pending.textures.end();) {
@@ -6495,14 +6528,14 @@ std::size_t StorageTexture::StoreSmallPending(const char* reason) {
     return stored;
 }
 
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(_WIN32)
 bool StorageTexture::trapReadsAtLabel(const StorageTexture* texture) {
     auto& pending = Pending();
-    const auto page = TrapPage();
+    const auto page = TrapShareBytes;
     const auto first = texture->descriptor.baseAddress & ~(page - 1);
     const auto span = static_cast<std::size_t>(((texture->descriptor.baseAddress + texture->guestBytes + page - 1) & ~(page - 1)) - first);
     const auto shares = [&](const StorageTexture* other) { return other != texture && other->overlaps(first, span); };
-    const auto sharesStored = [&](const StorageTexture* other) { return shares(other) && (other->descriptor.tileMode == TextureTileMode::kLinear || other->guestBytes <= SmallStoreBytes); };
+    const auto sharesStored = [&](const StorageTexture* other) { return shares(other) && SharesTrapBlocks(other); };
     if (std::any_of(pending.textures.begin(), pending.textures.end(), sharesStored) || std::any_of(pending.flushing.begin(), pending.flushing.end(), shares)) return false;
     const auto address = static_cast<std::uintptr_t>(texture->descriptor.baseAddress);
     const auto bytes = static_cast<std::size_t>(texture->guestBytes);
@@ -6524,7 +6557,7 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
     } ordered{gpuOrdered};
     std::vector<std::pair<std::uint64_t, std::size_t>> ranges;
     std::vector<std::pair<std::uint64_t, std::size_t>> occasional;
-#if defined(__linux__)
+#if defined(__linux__) || defined(_WIN32)
     std::vector<std::shared_ptr<StorageTexture>> imported;
     if (LabelTrapsEnabled()) {
         {
@@ -6548,10 +6581,9 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
     {
         auto& pending = Pending();
         std::lock_guard lock(pending.mutex);
-#if defined(__APPLE__) || defined(__linux__)
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
         const bool trap = LabelTrapsEnabled();
         if (trap) labelTrapsSet.store(true, std::memory_order_relaxed);
-        const auto page = TrapPage();
         const auto generation = trap ? GuestWriteWatch::GuestWriteWatchReadTrapGeneration_nid_postfix() : 0;
         auto& spans = pending.labelSpans;
         auto& reach = pending.labelReach;
@@ -6566,7 +6598,7 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
                     if (other->guestBytes != 0) spans.emplace_back(other->descriptor.baseAddress, other->descriptor.baseAddress + other->guestBytes);
                 };
                 for (const auto* other : pending.textures) {
-                    if (other->descriptor.tileMode == TextureTileMode::kLinear || other->guestBytes <= SmallStoreBytes) add(other);
+                    if (SharesTrapBlocks(other)) add(other);
                 }
                 for (const auto* other : pending.flushing) add(other);
                 std::sort(spans.begin(), spans.end());
@@ -6575,8 +6607,8 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
                 pending.labelFlushing = pending.flushingChanges;
                 spansCurrent = true;
             }
-            const auto first = texture->descriptor.baseAddress & ~(page - 1);
-            const auto last = (texture->descriptor.baseAddress + texture->guestBytes + page - 1) & ~(page - 1);
+            const auto first = texture->descriptor.baseAddress & ~(TrapShareBytes - 1);
+            const auto last = (texture->descriptor.baseAddress + texture->guestBytes + TrapShareBytes - 1) & ~(TrapShareBytes - 1);
             if (last == first) return false;
             const auto from = [](const std::pair<std::uint64_t, std::uint64_t>& span, std::uint64_t address) { return span.first < address; };
             const auto inside = std::lower_bound(spans.begin(), spans.end(), first, from);
@@ -6587,7 +6619,7 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
 #endif
         for (const auto* texture : pending.textures) {
             if (texture->descriptor.tileMode != TextureTileMode::kLinear && texture->guestBytes > SmallStoreBytes) continue;
-#if defined(__APPLE__) || defined(__linux__)
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
             if (trap) {
                 const bool trapped = texture->readTrapped.load(std::memory_order_acquire);
                 if (trapped && pending.labelSettled && texture->readTrapGeneration == generation) continue;
@@ -6601,13 +6633,13 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
 #endif
             ranges.emplace_back(texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes));
         }
-#if defined(__APPLE__) || defined(__linux__)
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
         if (trap) pending.labelSettled = settled;
 #endif
         for (auto* texture : pending.textures) {
             if (texture->descriptor.tileMode == TextureTileMode::kLinear || texture->guestBytes <= SmallStoreBytes || texture->guestBytes > OccasionalStoreBytes) continue;
             if (device != VK_NULL_HANDLE && texture->context.device != device) continue;
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(_WIN32)
             const auto coversTrapped = [&](const StorageTexture* other) { return other != texture && other->readTrapped.load(std::memory_order_acquire) && other->overlaps(texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes)); };
             if (trap && std::any_of(pending.textures.begin(), pending.textures.end(), coversTrapped)) continue;
 #endif
@@ -6626,7 +6658,7 @@ std::size_t StorageTexture::StoreDrawnLinear(const char* reason) {
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Flush);
     std::lock_guard gpu(GuestMemory::GpuMutex());
     std::vector<std::pair<std::uint64_t, std::size_t>> ranges;
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(_WIN32)
     const bool trap = (std::strcmp(reason, "label") == 0 || std::strcmp(reason, "interrupt") == 0) && LabelTrapsEnabled();
     if (trap) labelTrapsSet.store(true, std::memory_order_relaxed);
     std::vector<std::shared_ptr<StorageTexture>> linear;
@@ -6636,7 +6668,7 @@ std::size_t StorageTexture::StoreDrawnLinear(const char* reason) {
         for (const auto& entry : pending.drawn) {
             auto* texture = entry.texture;
             if (!texture->dirty) continue;
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(_WIN32)
             if (trap && texture->descriptor.tileMode == TextureTileMode::kLinear) {
                 if (auto alive = texture->weak_from_this().lock()) {
                     linear.push_back(std::move(alive));
@@ -6647,9 +6679,13 @@ std::size_t StorageTexture::StoreDrawnLinear(const char* reason) {
             ranges.emplace_back(texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes));
         }
     }
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(_WIN32)
     std::erase_if(linear, [&](const std::shared_ptr<StorageTexture>& texture) {
+#if defined(__APPLE__)
         if (HostImportCovers(texture->context, texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes))) return false;
+#else
+        if (ReadTrappableHostImportCovers(texture->context, texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes), TrapPage())) return false;
+#endif
         ranges.emplace_back(texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes));
         return true;
     });
@@ -6865,6 +6901,14 @@ std::uint64_t StorageTexture::StampKeepingNewerResults(std::uint64_t address, st
         for (auto at = entry.from / block; at <= (entry.to - 1) / block; ++at) texture.completionKept[static_cast<std::size_t>(at - spanBegin)] = generation;
     }
     return generation;
+}
+
+bool StorageTexture::AnyPendingInside(std::uint64_t address, std::size_t bytes, const StorageTexture* except) {
+    auto& pending = Pending();
+    if (pending.flushingCount.load(std::memory_order_acquire) == 0 && pending.textures.SurelyClear(address, bytes)) return false;
+    std::lock_guard lock(pending.mutex);
+    if (pending.textures.MayOverlap(address, bytes) && std::any_of(pending.textures.begin(), pending.textures.end(), [&](const StorageTexture* texture) { return texture != except && texture->overlaps(address, bytes) && texture->pendingUnitInside(address, bytes); })) return true;
+    return std::any_of(pending.flushing.begin(), pending.flushing.end(), [&](const StorageTexture* texture) { return texture != except && texture->overlaps(address, bytes); });
 }
 
 bool StorageTexture::AnyPendingOverlaps(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
@@ -8555,7 +8599,7 @@ std::uint64_t StorageTexture::borrowUnits(StorageTexture& source, const std::vec
 }
 
 void StorageTexture::releaseReadTraps(bool sharingPages) {
-#if defined(__APPLE__) || defined(__linux__)
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
     if (!labelTrapsSet.load(std::memory_order_relaxed)) return;
     const auto release = [](const StorageTexture* texture) {
         if (texture->readTrapped.exchange(false, std::memory_order_acq_rel)) GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(static_cast<std::uintptr_t>(texture->descriptor.baseAddress), static_cast<std::size_t>(texture->guestBytes));
@@ -8579,7 +8623,7 @@ void StorageTexture::releaseReadTraps(bool sharingPages) {
 }
 
 void StorageTexture::storeTrappedOverlaps(const char* reason) {
-#if defined(__APPLE__) || defined(__linux__)
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
     if (!labelTrapsSet.load(std::memory_order_relaxed)) return;
     std::vector<std::pair<std::uint64_t, std::size_t>> ranges;
     {
@@ -8691,6 +8735,28 @@ void StorageTexture::writeBackLayers(const std::vector<bool>& layers) {
         writeBackLayers(*kept);
         return;
     }
+    std::uint64_t recorded = 0;
+    bool ordered = true;
+    std::uint64_t first = descriptor.baseAddress + guestBytes;
+    std::uint64_t last = descriptor.baseAddress;
+    for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
+        if (!layers[layer]) continue;
+        ordered = ordered && layer < layerRecorded.size() && layerRecorded[layer] != 0;
+        if (layer < layerRecorded.size()) recorded = std::max(recorded, layerRecorded[layer]);
+        first = std::min(first, layerBegin(layer));
+        last = std::max(last, layerBegin(layer) + layerBytes(layer));
+    }
+    if (!ordered || last <= first) {
+        storeLayers(layers);
+        return;
+    }
+    static_cast<void>(KeepNewerDepthUnits(first, static_cast<std::size_t>(last - first), recorded, [&] {
+        storeLayers(layers);
+        return GuestMemory::TrackerGeneration();
+    }));
+}
+
+void StorageTexture::storeLayers(const std::vector<bool>& layers) {
     const TextureService::StoreBack storing(this);
     CaptureTrace::Log("writeback image=%llx generation=%llu reason=%s units=%zu", static_cast<unsigned long long>(descriptor.baseAddress), static_cast<unsigned long long>(generation), flushReason, static_cast<std::size_t>(std::count(layers.begin(), layers.end(), true)));
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;

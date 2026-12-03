@@ -1408,7 +1408,7 @@ void driverTests(const Device& device) {
         const auto opaqueBlack = rejection(floatDescriptor, opaqueBlackHalfBorderSampler, "an opaque-black half-border table S#");
         Require(opaqueBlack.find("a sampler table entry with an opaque black border needs dynamic texture BC-swizzle pairing, which is not implemented") != std::string::npos, "an opaque-black half-border table S# was not refused with the per-draw table's first reason: " + opaqueBlack);
         const auto colorTable = rejection(floatDescriptor, colorTableHalfBorderSampler, "a border-color-table half-border table S#");
-        Require(colorTable.find("guest sampler descriptor uses a border color table which is not implemented") != std::string::npos, "a border-color-table half-border table S# was not refused with the per-draw table's first reason: " + colorTable);
+        Require(colorTable.find("guest sampler descriptor reads border color table entry 0, which was not read from the table") != std::string::npos, "a border-color-table half-border table S# was not refused with the per-draw table's first reason: " + colorTable);
         const auto borderTotals = borderService.Totals();
         Require(borderTotals.refusals[static_cast<std::size_t>(AgcDriver::Graphics::BindlessRefusalKind::Sampler)] == 22u, "table S# border refusals were not counted as 22 sampler refusals: " + std::to_string(borderTotals.refusals[static_cast<std::size_t>(AgcDriver::Graphics::BindlessRefusalKind::Sampler)]));
         recorder.Sync();

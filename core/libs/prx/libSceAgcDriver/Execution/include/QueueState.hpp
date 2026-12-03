@@ -338,6 +338,8 @@ struct QueueState {
     Predication predication;
     std::uint32_t sampleDumpBlocks = AllSampleDumpBlocks;
     UserDataTrace userDataTrace;
+    std::optional<std::array<std::uint32_t, 2>> splitRenderExtent;
+    bool splitPrepare = false;
 
     void ClearContext() {
         context = ClearStateContextRegisters();
