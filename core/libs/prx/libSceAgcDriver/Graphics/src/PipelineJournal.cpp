@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
+#include "prx/libSceAgcDriver/Graphics/src/JournalFile.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
@@ -72,13 +73,8 @@ struct FileHeader {
 };
 static_assert(sizeof(FileHeader) == 32 && std::is_trivially_copyable_v<FileHeader>);
 
-struct RecordHeader {
-    std::uint32_t kind;
-    std::uint32_t reserved;
-    std::uint64_t payloadBytes;
-    std::uint64_t payloadHash;
-};
-static_assert(sizeof(RecordHeader) == 24 && std::is_trivially_copyable_v<RecordHeader>);
+using RecordHeader = JournalRecordHeader;
+using FileLock = JournalFileLock;
 
 class Writer {
 public:
@@ -402,70 +398,6 @@ std::uint64_t configured(const char* name, std::uint64_t fallback, std::uint64_t
     }
     return value;
 }
-
-// Held while the journal is read, cut or appended: another process sharing the directory (a
-// second run of the same install) takes the same lock file, so its appends and this run's never
-// interleave and neither cuts a record the other is writing. Taken before the journal's mutex,
-// never while holding it.
-bool replaceFile(const std::filesystem::path& temporary, const std::filesystem::path& target) {
-#ifdef _WIN32
-    return ::MoveFileExW(temporary.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
-#else
-    std::error_code error;
-    std::filesystem::rename(temporary, target, error);
-    return !error;
-#endif
-}
-
-class FileLock {
-public:
-    explicit FileLock(const std::filesystem::path& path) {
-#ifdef _WIN32
-        handle = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (handle == INVALID_HANDLE_VALUE) return;
-        OVERLAPPED overlapped{};
-        if (!LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &overlapped)) {
-            CloseHandle(handle);
-            handle = INVALID_HANDLE_VALUE;
-        }
-#else
-        descriptor = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-        if (descriptor >= 0 && ::flock(descriptor, LOCK_EX) != 0) {
-            ::close(descriptor);
-            descriptor = -1;
-        }
-#endif
-    }
-
-    ~FileLock() {
-#ifdef _WIN32
-        if (handle == INVALID_HANDLE_VALUE) return;
-        OVERLAPPED overlapped{};
-        UnlockFileEx(handle, 0, 1, 0, &overlapped);
-        CloseHandle(handle);
-#else
-        if (descriptor < 0) return;
-        ::flock(descriptor, LOCK_UN);
-        ::close(descriptor);
-#endif
-    }
-
-    FileLock(const FileLock&) = delete;
-    FileLock& operator=(const FileLock&) = delete;
-
-#ifdef _WIN32
-    bool Held() const { return handle != INVALID_HANDLE_VALUE; }
-#else
-    bool Held() const { return descriptor >= 0; }
-#endif
-
-private:
-#ifdef _WIN32
-    HANDLE handle = INVALID_HANDLE_VALUE;
-#else
-    int descriptor = -1;
-#endif
-};
 
 class JournalFile {
 public:
@@ -1156,7 +1088,7 @@ private:
             std::filesystem::remove(temporary, error);
             return false;
         }
-        if (!replaceFile(temporary, path)) {
+        if (!ReplaceJournalFile(temporary, path)) {
             std::error_code error;
             std::filesystem::remove(temporary, error);
             return false;
@@ -1338,28 +1270,7 @@ private:
 };
 
 std::uint64_t validTail(const std::filesystem::path& path, std::uint64_t from, std::uint64_t size) {
-    if (size <= from) return from;
-    std::ifstream file(path, std::ios::binary);
-    if (!file) return from;
-    file.seekg(static_cast<std::streamoff>(from));
-    std::vector<std::byte> bytes(static_cast<std::size_t>(size - from));
-    file.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-    if (static_cast<std::uint64_t>(file.gcount()) != bytes.size()) return from;
-    const auto span = std::span<const std::byte>(bytes);
-    std::uint64_t cursor = 0;
-    std::uint64_t valid = 0;
-    while (cursor + sizeof(RecordHeader) <= span.size()) {
-        RecordHeader record;
-        std::memcpy(&record, span.data() + cursor, sizeof(record));
-        const auto payloadOffset = cursor + sizeof(RecordHeader);
-        if (record.kind == 0 || record.kind > ComputeRecord || record.payloadBytes > span.size() - payloadOffset) break;
-        const auto end = padded(payloadOffset + record.payloadBytes);
-        if (end > span.size()) break;
-        if (ShaderRecompiler::HashBytes(span.subspan(static_cast<std::size_t>(payloadOffset), static_cast<std::size_t>(record.payloadBytes))) != record.payloadHash) break;
-        valid = end;
-        cursor = end;
-    }
-    return from + valid;
+    return ValidJournalTail(path, from, size, ComputeRecord);
 }
 
 struct ReplayCounters {
