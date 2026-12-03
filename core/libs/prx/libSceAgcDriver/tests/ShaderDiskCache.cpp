@@ -1795,6 +1795,290 @@ int runRecordedSpecialization() {
     return 0;
 }
 
+struct SampledImageDispatch {
+    std::vector<std::uint32_t> code{0x7e3c02ffu, 0x3fa00000u, 0x7e3e02ffu, 0x3f000000u, 0xf0800808u, 0x00610a1eu, 0x34060082u, 0xe0701000u, 0x80000a03u, 0xbf810000u};
+    std::array<std::uint32_t, 16> userData{0x100000u, 0u, 256u, 0x31016facu, 0x2000u, (56u << 20u) | (3u << 30u), 7u, 0x90000000u | 0x1acu | (7u << 9u), 0u, 0u, 0u, 0u, 0x92u};
+    std::array<std::uint32_t, 22> capabilities{1u, 11u, 43u, 44u, 45u, 46u, 49u, 50u, 55u, 56u, 61u, 62u, 63u, 64u, 65u, 66u, 67u, 68u, 5302u, 5307u, 4448u, 5347u};
+    std::array<std::string_view, 3> extensions{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage", "SPV_EXT_descriptor_indexing"};
+    RecompileRequest request{};
+
+    explicit SampledImageDispatch(std::uint32_t trailingWords) {
+        code.insert(code.end(), trailingWords, 0xbf810000u);
+        request.shader = {ShaderStage::Compute, 0x8000u, code, 0, {}};
+        request.context.waveSize = 32;
+        request.context.userDataBaseRegister = 0;
+        request.context.userData = userData;
+        request.context.compute = ShaderComputeStageInfo{{32u, 1u, 1u}, 0u, {false, false, false}, false, 1u};
+        request.target = SpirvTarget{0x00402000u, 0x00010400u, 32u, 1u, capabilities, extensions, false, {1024, 1024, 64}, 1024, 65536};
+        request.layout.pushConstantSizeBytes = 128;
+    }
+
+    std::shared_ptr<const RecompileResult> Use(const std::shared_ptr<const SourceHandle>& handle) const {
+        const auto invocation = PreparedShaderInvocation::TryCreate(request, handle);
+        require(invocation.has_value(), "the sampled image dispatch lost its prepared handle");
+        SrtRuntime runtime;
+        runtime.userData = userData;
+        runtime.shaderBase = request.shader.codeAddress;
+        return invocation->Materialize(*invocation->Capture(runtime));
+    }
+};
+
+bool normalizedImageConstant(const PipelineSpecializationConstant& constant) {
+    return constant.id - PipelineSpecialization::NormalizedImageBase < ShaderInfo::MaxImages;
+}
+
+std::vector<PipelineSpecializationConstant> withNormalizedImage(std::vector<PipelineSpecializationConstant> constants, std::uint32_t value) {
+    using namespace PipelineSpecialization;
+    const auto later = std::ranges::find_if(constants, [](const PipelineSpecializationConstant& constant) {
+        return constant.id == MeshLayerBase || (constant.id >= HeapCountBase && constant.id < StoreQuantizeBase) || (constant.id >= DescriptorIndexBase && constant.id < FoldOffsetBase);
+    });
+    constants.insert(later, {NormalizedImageBase, value});
+    return constants;
+}
+
+int runRecordedNormalizedImage() {
+    setEnvironment("ANYPS5_NO_SHADER_CACHE", "1");
+    std::vector<PipelineSpecializationConstant> current;
+    std::vector<std::uint32_t> classes;
+    std::vector<RecordedBinding> bindings;
+    std::uint32_t pushBytes = 0;
+    for (const bool recordedFirst : {false, true}) {
+        const std::string order = recordedFirst ? "recorded before the dispatch" : "recorded after the dispatch";
+        const SampledImageDispatch dispatch(recordedFirst ? 1u : 0u);
+        const auto handle = PrepareShader(dispatch.request);
+        require(handle != nullptr && handle->artifact != nullptr && handle->artifact->bindings.layout.sampledImageStateCount != 0u, order + ": the sampled image program has no sampled image state");
+        std::shared_ptr<const RecompileResult> atUse;
+        if (!recordedFirst) {
+            atUse = dispatch.Use(handle);
+            require(atUse->moduleSpecialization != nullptr && std::ranges::none_of(atUse->moduleSpecialization->constants, normalizedImageConstant), order + ": the dispatch's module was specialized with a normalized-image constant although its sampled image state carries the flag");
+            current = atUse->moduleSpecialization->constants;
+            classes = atUse->moduleSpecialization->classes;
+            bindings = RecordedBindingsOf(*atUse);
+            pushBytes = static_cast<std::uint32_t>(atUse->pushConstants.size());
+        }
+        std::vector<std::shared_ptr<const RecompileResult>> recorded;
+        const auto first = SpecializedWordsTotals().specializations;
+        for (const auto value : {1u, 0u}) {
+            const auto earlier = std::make_shared<const ModuleSpecialization>(ModuleSpecialization{classes, withNormalizedImage(current, value)});
+            const auto materialized = MaterializeRecordedSpecialization(dispatch.request, *handle, {earlier, bindings, pushBytes});
+            require(materialized.refusal == RecordedRefusal::None && materialized.result != nullptr, order + ": a record of an earlier build with normalized-image " + std::to_string(value) + " was refused");
+            recorded.push_back(materialized.result);
+        }
+        if (recordedFirst) {
+            require(SpecializedWordsTotals().specializations == first + 1u, order + ": the records of an earlier build with normalized-image 1 and 0 did not share one module");
+            atUse = dispatch.Use(handle);
+        }
+        require(SpecializedWordsTotals().specializations == first + (recordedFirst ? 1u : 0u), order + ": the dispatch and the records of an earlier build with a normalized-image constant specialized more than one module");
+        for (const auto& result : recorded) requireRecordedMatches(*atUse, *result, order);
+    }
+    std::cout << "a record of an earlier build that specialized a normalized-image constant materializes the module the dispatch uses\n";
+    return 0;
+}
+
+constexpr std::uint32_t NullSlotSize = 8;
+constexpr std::uint32_t NullSlotFormat32SInt = 21;
+constexpr std::uint32_t NullSlotFormat2101010UInt = 48;
+constexpr std::uint32_t NullSlotSwizzleX111 = 0x24cu;
+constexpr std::uint32_t NullSlotIdentitySwizzle = 0xfacu;
+constexpr std::uint32_t NullSlotSwizzleOnes = 0x249u;
+constexpr std::uint32_t NullSlotOneX = 0x31014fa9u;
+
+enum class NullSlotUse : std::uint32_t { Present, AbsentBuffer, AbsentImage };
+constexpr std::array NullSlotUses{NullSlotUse::Present, NullSlotUse::AbsentBuffer, NullSlotUse::AbsentImage};
+
+const char* nullSlotUseName(NullSlotUse use) {
+    switch (use) {
+        case NullSlotUse::Present: return "both present";
+        case NullSlotUse::AbsentBuffer: return "absent buffer";
+        case NullSlotUse::AbsentImage: return "absent image";
+    }
+    return "unknown";
+}
+
+constexpr std::array<std::uint32_t, 22> nullSlotProgram(std::uint32_t loaded, std::uint32_t formatted) {
+    return {
+        0x34060086u, 0x7e2802ffu, 0x3ef00000u, 0x7e2a02ffu, 0x3f300000u, 0xf09c0f08u, 0x00610a14u, 0x362c0087u,
+        0x7e2e0280u, 0xf0000f08u, 0x00040016u | (loaded << 8u), 0xe0002000u, 0x80060000u | (formatted << 8u), 0xbf8c3f70u,
+        0xe0781000u, 0x80000a03u, 0xe0781010u, 0x80000003u | (loaded << 8u), 0xe0701020u, 0x80000003u | (formatted << 8u), 0xbf810000u, 0xbf810000u,
+    };
+}
+
+alignas(256) constexpr auto NullSlotPresentProgram = nullSlotProgram(24u, 28u);
+alignas(256) constexpr auto NullSlotAbsentBufferProgram = nullSlotProgram(14u, 18u);
+alignas(256) constexpr auto NullSlotAbsentImageProgram = nullSlotProgram(30u, 34u);
+
+std::span<const std::uint32_t> nullSlotProgramOf(NullSlotUse use) {
+    switch (use) {
+        case NullSlotUse::Present: return NullSlotPresentProgram;
+        case NullSlotUse::AbsentBuffer: return NullSlotAbsentBufferProgram;
+        case NullSlotUse::AbsentImage: return NullSlotAbsentImageProgram;
+    }
+    return {};
+}
+
+struct NullSlotDispatch {
+    std::vector<std::uint32_t> userData = std::vector<std::uint32_t>(28, 0u);
+    std::vector<std::uint32_t> capabilities;
+    std::array<std::string_view, 6> extensions{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage", "SPV_KHR_16bit_storage", "SPV_KHR_storage_buffer_storage_class", "SPV_EXT_descriptor_indexing", "SPV_KHR_shader_clock"};
+    std::array<MemoryRegion, 1> memory{};
+    RecompileRequest request{};
+
+    explicit NullSlotDispatch(NullSlotUse use) {
+        const auto buffer = [](std::uint64_t address, std::uint32_t bytes) { return std::array<std::uint32_t, 4>{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), bytes, 0x31016facu}; };
+        const auto texture = [](std::uint64_t address, std::uint32_t format, std::uint32_t swizzle) {
+            return std::array<std::uint32_t, 8>{static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (format << 20u) | (((NullSlotSize - 1u) & 3u) << 30u), ((NullSlotSize - 1u) >> 2u) | ((NullSlotSize - 1u) << 14u), swizzle | (9u << 28u), 0u, 0u, 0u, 0u};
+        };
+        const auto output = buffer(0x10000000u, 2048u);
+        const auto integers = texture(0x10010000u, NullSlotFormat32SInt, NullSlotSwizzleX111);
+        auto packed = texture(0x10020000u, NullSlotFormat2101010UInt, NullSlotIdentitySwizzle);
+        auto input = buffer(0x10030000u, 32u);
+        input[1] |= 4u << 16u;
+        input[3] = NullSlotOneX;
+        if (use == NullSlotUse::AbsentImage) packed = {0u, 0u, 0u, NullSlotSwizzleOnes, 0u, 0u, 0u, 0u};
+        if (use == NullSlotUse::AbsentBuffer) input = {0u, 4u << 16u, 0u, NullSlotOneX};
+        const std::array<std::uint32_t, 4> sampler{0x00000092u, 0x00fff000u, 0x00500000u, 0u};
+        std::ranges::copy(output, userData.begin());
+        std::ranges::copy(integers, userData.begin() + 4);
+        std::ranges::copy(sampler, userData.begin() + 12);
+        std::ranges::copy(packed, userData.begin() + 16);
+        std::ranges::copy(input, userData.begin() + 24);
+        for (std::uint32_t value = 0; value < 80u; ++value) capabilities.push_back(value);
+        for (std::uint32_t value = 4400u; value < 6500u; ++value) capabilities.push_back(value);
+        const auto code = nullSlotProgramOf(use);
+        memory[0] = {reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)};
+        request.shader = {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}};
+        request.context.waveSize = 32;
+        request.context.userDataBaseRegister = 0;
+        request.context.userData = userData;
+        request.context.compute = ShaderComputeStageInfo{{32u, 1u, 1u}, 0u, {true, false, false}, false, 1u};
+        request.context.memory = memory;
+        request.target.vulkanVersion = 0x00403000u;
+        request.target.spirvVersion = 0x00010600u;
+        request.target.subgroupSize = 32;
+        request.target.supportedCapabilities = capabilities;
+        request.target.supportedExtensions = extensions;
+        request.target.bdaAbiVersion = 1u;
+        request.target.maxWorkgroupSize = {1024u, 1024u, 64u};
+        request.target.maxWorkgroupInvocations = 1024u;
+        request.target.maxWorkgroupSharedMemoryBytes = 49152u;
+        request.layout = {0, 0, 0, 128};
+        request.useCache = true;
+    }
+};
+
+void writeNullSlotRecords(const std::filesystem::path& path) {
+    std::ofstream out(path, std::ios::trunc);
+    for (const auto use : NullSlotUses) {
+        const NullSlotDispatch dispatch(use);
+        const auto result = Recompile(dispatch.request);
+        require(result.moduleSpecialization != nullptr, std::string(nullSlotUseName(use)) + ": the dispatch's result does not name the constants its module was specialized with");
+        const auto& module = *result.moduleSpecialization;
+        out << module.classes.size();
+        for (const auto value : module.classes) out << ' ' << value;
+        out << '\n' << module.constants.size();
+        for (const auto& constant : module.constants) out << ' ' << constant.id << ' ' << constant.value;
+        const auto bindings = RecordedBindingsOf(result);
+        out << '\n' << bindings.size();
+        for (const auto& binding : bindings) out << ' ' << binding.descriptorSet << ' ' << binding.binding << ' ' << static_cast<std::uint32_t>(binding.kind) << ' ' << static_cast<std::uint32_t>(binding.role) << ' ' << binding.count;
+        out << '\n' << result.pushConstants.size() << '\n';
+    }
+    require(static_cast<bool>(out), "cannot write the null slot records");
+}
+
+std::vector<RecordedSpecialization> readNullSlotRecords(const std::filesystem::path& path) {
+    std::ifstream in(path);
+    std::vector<RecordedSpecialization> records;
+    for (std::size_t index = 0; index < NullSlotUses.size(); ++index) {
+        ModuleSpecialization module;
+        std::size_t count = 0;
+        in >> count;
+        module.classes.resize(count);
+        for (auto& value : module.classes) in >> value;
+        in >> count;
+        module.constants.resize(count);
+        for (auto& constant : module.constants) in >> constant.id >> constant.value;
+        RecordedSpecialization record;
+        in >> count;
+        record.bindings.resize(count);
+        for (auto& binding : record.bindings) {
+            std::uint32_t kind = 0;
+            std::uint32_t role = 0;
+            in >> binding.descriptorSet >> binding.binding >> kind >> role >> binding.count;
+            binding.kind = static_cast<DescriptorKind>(kind);
+            binding.role = static_cast<DescriptorRole>(role);
+        }
+        in >> record.pushConstantBytes;
+        record.module = std::make_shared<const ModuleSpecialization>(std::move(module));
+        records.push_back(std::move(record));
+    }
+    require(static_cast<bool>(in), "cannot read the null slot records");
+    return records;
+}
+
+int recordNullSlotUses(const std::filesystem::path& path) {
+    setEnvironment("ANYPS5_NO_SHADER_CACHE", "1");
+    writeNullSlotRecords(path);
+    return 0;
+}
+
+int materializeNullSlotUses(const std::filesystem::path& path) {
+    using namespace PipelineSpecialization;
+    setEnvironment("ANYPS5_NO_SHADER_CACHE", "1");
+    const bool sharing = SharedNullSlots(true);
+    const std::string process = sharing ? "with APS5_SHARED_NULL_SLOTS" : "without APS5_SHARED_NULL_SLOTS";
+    const auto records = readNullSlotRecords(path);
+    std::vector<std::shared_ptr<const RecompileResult>> materialized;
+    for (const auto use : NullSlotUses) {
+        const std::string what = process + ", " + nullSlotUseName(use);
+        const auto& record = records.at(static_cast<std::size_t>(use));
+        require(std::ranges::any_of(record.module->constants, [](const PipelineSpecializationConstant& constant) { return IsNullImageGuard(constant.id); }) != sharing, what + ": the record was not made by a process with the other setting of the switch");
+        const NullSlotDispatch dispatch(use);
+        const auto handle = PrepareShader(dispatch.request);
+        require(handle != nullptr && handle->artifact != nullptr && handle->artifact->bindings.layout.sampledImageStateCount != 0u, what + ": the program has no sampled image state");
+        const auto result = MaterializeRecordedSpecialization(dispatch.request, *handle, record);
+        require(result.refusal == RecordedRefusal::None && result.result != nullptr, what + ": the record of the process with the other setting of the switch was refused");
+        materialized.push_back(result.result);
+    }
+    for (const auto use : NullSlotUses) {
+        const std::string what = process + ", " + nullSlotUseName(use);
+        const NullSlotDispatch dispatch(use);
+        const auto before = SpecializedWordsTotals().specializations;
+        const auto atUse = Recompile(dispatch.request);
+        require(SpecializedWordsTotals().specializations == before, what + ": the dispatch specialized a module although its record of the other setting of the switch had built one");
+        requireRecordedMatches(atUse, *materialized.at(static_cast<std::size_t>(use)), what);
+    }
+    std::cout << process << ": the records of a process with the other setting of the switch materialize the modules and pipelines the dispatches use\n";
+    return 0;
+}
+
+int runSelfWithFile(const std::filesystem::path& self, const char* mode, const std::filesystem::path& file) {
+#ifdef _WIN32
+    return _wsystem((L"\"\"" + self.native() + L"\" " + std::filesystem::path(mode).native() + L" \"" + file.native() + L"\"\"").c_str());
+#else
+    return std::system(("\"" + self.string() + "\" " + mode + " \"" + file.string() + "\"").c_str());
+#endif
+}
+
+int runRecordedNullSlots(const std::filesystem::path& self) {
+    setEnvironment("ANYPS5_NO_SHADER_CACHE", "1");
+    const auto path = std::filesystem::temp_directory_path() / ("aps5-null-slot-records-" + std::to_string(std::random_device{}()) + ".txt");
+    const auto run = [&](const char* mode, bool sharing) {
+        if (sharing) setEnvironment("APS5_SHARED_NULL_SLOTS", "1");
+        else clearEnvironment("APS5_SHARED_NULL_SLOTS");
+        const auto status = runSelfWithFile(self, mode, path);
+        clearEnvironment("APS5_SHARED_NULL_SLOTS");
+        return status;
+    };
+    for (const bool recordedSharing : {false, true}) {
+        const std::string direction = recordedSharing ? "records made with APS5_SHARED_NULL_SLOTS, used without it" : "records made without APS5_SHARED_NULL_SLOTS, used with it";
+        require(run("--record-null-slot-uses", recordedSharing) == 0, direction + ": the recording process failed");
+        require(run("--materialize-null-slot-uses", !recordedSharing) == 0, direction + ": the materializing process failed");
+    }
+    std::filesystem::remove(path);
+    std::cout << "a record made with either setting of APS5_SHARED_NULL_SLOTS materializes the module and pipeline the dispatch of the other setting uses\n";
+    return 0;
+}
+
 struct ClockRequest {
     std::vector<std::uint32_t> code{0xf4900100u, 0x00000000u, 0xbf8cc07fu, 0x7e020204u, 0xe0700000u, 0x80000100u, 0xf800180fu, 0x01010101u, 0xbf810000u};
     std::array<std::uint32_t, 4> userData{0x10000000u, 0x00000000u, 0x40u, 0x00027facu};
@@ -4057,6 +4341,10 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--specialized-switch") return runSwitchedSpecialized();
         if (argc == 2 && std::string_view(argv[1]) == "--specialized-reload") return runSpecializedReload();
         if (argc == 2 && std::string_view(argv[1]) == "--recorded-specialization") return runRecordedSpecialization();
+        if (argc == 2 && std::string_view(argv[1]) == "--recorded-normalized-image") return runRecordedNormalizedImage();
+        if (argc == 2 && std::string_view(argv[1]) == "--recorded-null-slots") return runRecordedNullSlots(ArgumentPath(argv, 0));
+        if (argc == 3 && std::string_view(argv[1]) == "--record-null-slot-uses") return recordNullSlotUses(ArgumentPath(argv, 2));
+        if (argc == 3 && std::string_view(argv[1]) == "--materialize-null-slot-uses") return materializeNullSlotUses(ArgumentPath(argv, 2));
         if (argc == 2 && std::string_view(argv[1]) == "--key-parsers") return runKeyParsers();
         if (argc == 2 && std::string_view(argv[1]) == "--foreign-formats") return runForeignFormats();
         if (argc == 2 && std::string_view(argv[1]).starts_with("--load-plan")) return runPlanLoadingProcess(argv[1]);

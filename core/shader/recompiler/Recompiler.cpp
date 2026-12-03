@@ -2112,6 +2112,24 @@ bool declaresRecordedIds(std::span<const std::uint32_t> words, std::span<const P
     return true;
 }
 
+std::vector<PipelineSpecializationConstant> currentRecordedConstants(const CompiledVariant& variant, std::span<const PipelineSpecializationConstant> constants) {
+    using namespace PipelineSpecialization;
+    const bool sampledImageState = variant.bindings.layout.sampledImageStateCount != 0u;
+    const bool nullBuffers = SharedNullSlots(true) && !GcnGuestShaders();
+    const bool nullImages = SharedNullSlots(true) && sampledImageState && !variant.artifact.registrationModule;
+    const bool guarded = std::ranges::any_of(constants, [](const PipelineSpecializationConstant& constant) { return IsNullImageGuard(constant.id); });
+    std::vector<PipelineSpecializationConstant> current;
+    current.reserve(constants.size());
+    for (const auto& constant : constants) {
+        if (sampledImageState && constant.id - NormalizedImageBase < ShaderInfo::MaxImages) continue;
+        if (!nullBuffers && IsNullBuffer(constant.id)) continue;
+        if (!nullImages && (IsNullImage(constant.id) || IsNullImageGuard(constant.id))) continue;
+        current.push_back(constant);
+        if (const auto image = imageModeOf(constant.id); nullImages && !guarded && image.has_value()) current.push_back({NullImageGuardBase + *image, 0u});
+    }
+    return current;
+}
+
 std::uint64_t lapNanoseconds(std::chrono::steady_clock::time_point& mark) {
     const auto now = std::chrono::steady_clock::now();
     const auto elapsed = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - mark).count());
@@ -3783,8 +3801,9 @@ RecordedMaterialization MaterializeRecordedSpecialization(const RecompileRequest
     } else {
         const auto& classes = recorded.module->classes;
         if (classes.size() != ShaderVertexStageInfo::MaxResources || std::ranges::any_of(classes, [](std::uint32_t value) { return value != 0u; })) return refuse(RecordedRefusal::Classes);
-        if (!declaresRecordedIds(artifact.spirv.Words(), recorded.module->constants)) return refuse(RecordedRefusal::SpecializationIds);
-        auto specialized = specializeModule(artifact, recorded.module->classes, recorded.module->constants, request.target, &planCountersFor(ShaderStage::Compute, artifact.spirv.size()));
+        const auto constants = currentRecordedConstants(variant, recorded.module->constants);
+        if (!declaresRecordedIds(artifact.spirv.Words(), constants)) return refuse(RecordedRefusal::SpecializationIds);
+        auto specialized = specializeModule(artifact, recorded.module->classes, constants, request.target, &planCountersFor(ShaderStage::Compute, artifact.spirv.size()));
         const auto& module = specialized.module;
         if (pushData && !module->pushData) return refuse(RecordedRefusal::PushConstants);
         const std::set<std::uint32_t> kept(module->bindings.begin(), module->bindings.end());
