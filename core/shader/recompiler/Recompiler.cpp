@@ -1110,6 +1110,7 @@ CompiledVariant compileVariant(const RecompileRequest& request, IrProgram progra
 
 struct SpecializedModule {
     std::uint64_t specializationId = 0;
+    std::shared_ptr<const ModuleSpecialization> key;
     std::vector<PipelineSpecializationConstant> specialization;
     std::vector<std::uint32_t> bindings;
     bool pushData = false;
@@ -1472,6 +1473,7 @@ SpecializedSpirv buildSpecializedModule(const CompiledShaderArtifact& artifact, 
     auto spirv = InternSpirv(std::move(materialized));
     module->hash = spirv.ContentHash();
     module->spirv = spirv.Weaken();
+    if (compute) module->key = std::make_shared<const ModuleSpecialization>(ModuleSpecialization{{classes.begin(), classes.end()}, {constants.begin(), constants.end()}});
     module->specializationId = constants.empty() ? 0u : nextVariantId();
     keepSpecializedWords(spirv);
     return {std::move(module), std::move(spirv)};
@@ -1887,20 +1889,8 @@ bool declaresAtomicLockTable(std::span<const std::uint32_t> words) {
     return false;
 }
 
-std::uint64_t lapNanoseconds(std::chrono::steady_clock::time_point& mark) {
-    const auto now = std::chrono::steady_clock::now();
-    const auto elapsed = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - mark).count());
-    mark = now;
-    return elapsed;
-}
-
-RecompileResult materializeResult(const CompiledVariant& variant, const RecompileRequest& request, const ResourceSnapshot& captured, bool registrationDefaults = false, MemoPatch* patch = nullptr, MaterializeTimes* times = nullptr) {
-    auto mark = times != nullptr ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    ResourceSnapshot merged;
-    const auto& snapshot = mergeTargetImage(variant, request, captured, registrationDefaults, merged);
-    RecompileResult result;
-    const auto& artifact = variant.artifact;
-    static_cast<CompiledShaderArtifact&>(result) = {
+CompiledShaderArtifact artifactFields(const CompiledShaderArtifact& artifact) {
+    return {
         .memoryOffsetDword = artifact.memoryOffsetDword,
         .shaderDataDwords = artifact.shaderDataDwords,
         .imageMetadataDword = artifact.imageMetadataDword,
@@ -1938,6 +1928,48 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
         .loopGuarded = artifact.loopGuarded,
         .variantId = artifact.variantId
     };
+}
+
+void appendDispatchSpecialization(RecompileResult& result, const CompiledShaderArtifact& artifact, ShaderStage stage) {
+    if (stage == ShaderStage::Compute) {
+        for (std::uint32_t component = 0; component < PipelineSpecialization::WorkgroupOffsetWords; ++component) result.specialization.push_back({PipelineSpecialization::WorkgroupOffsetBase + component, 0u});
+        result.specialization.push_back({PipelineSpecialization::StorePages, 0u});
+    }
+    if (declaresAtomicLockTable(artifact.spirv.Words())) {
+        for (std::uint32_t word = 0; word < PipelineSpecialization::AtomicLockTableWords; ++word) result.specialization.push_back({PipelineSpecialization::AtomicLockTableBase + word, 0u});
+    }
+}
+
+bool declaresRecordedIds(std::span<const std::uint32_t> words, std::span<const PipelineSpecializationConstant> constants) {
+    std::set<std::uint32_t> recorded;
+    for (const auto& constant : constants) recorded.insert(constant.id);
+    for (std::size_t cursor = 5; cursor < words.size();) {
+        const auto count = words[cursor] >> 16u;
+        const auto op = static_cast<spv::Op>(words[cursor] & 0xffffu);
+        if (count == 0u || count > words.size() - cursor) return false;
+        if (op == spv::OpDecorate && count == 4u && words[cursor + 2u] == spv::DecorationSpecId) {
+            const auto id = words[cursor + 3u];
+            if (!PipelineSpecialization::IsDispatchSupplied(id) && !PipelineSpecialization::IsAtomicLockTable(id) && !recorded.contains(id)) return false;
+        }
+        cursor += count;
+    }
+    return true;
+}
+
+std::uint64_t lapNanoseconds(std::chrono::steady_clock::time_point& mark) {
+    const auto now = std::chrono::steady_clock::now();
+    const auto elapsed = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - mark).count());
+    mark = now;
+    return elapsed;
+}
+
+RecompileResult materializeResult(const CompiledVariant& variant, const RecompileRequest& request, const ResourceSnapshot& captured, bool registrationDefaults = false, MemoPatch* patch = nullptr, MaterializeTimes* times = nullptr) {
+    auto mark = times != nullptr ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    ResourceSnapshot merged;
+    const auto& snapshot = mergeTargetImage(variant, request, captured, registrationDefaults, merged);
+    RecompileResult result;
+    const auto& artifact = variant.artifact;
+    static_cast<CompiledShaderArtifact&>(result) = artifactFields(artifact);
     for (const auto reg : variant.bindings.layout.userDataRegisters) {
         const auto index = reg - request.context.userDataBaseRegister;
         result.userDataRegisterReads |= reg >= request.context.userDataBaseRegister && index < 64u ? std::uint64_t{1} << index : ~std::uint64_t{0};
@@ -2062,6 +2094,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
         result.specializationId = module->specializationId;
         result.spirv = std::move(built);
         result.specialization = module->specialization;
+        result.moduleSpecialization = module->key;
         bindingPlan = &entry->bindings;
     } else {
         result.spirv = artifact.spirv;
@@ -2096,13 +2129,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
     if (std::ranges::none_of(result.bindings, [](const DescriptorBinding& binding) { return binding.role == DescriptorRole::BdaPagetable || binding.role == DescriptorRole::FaultBuffer; })) result.bdaAbiVersion = 0u;
     result.pushConstants = std::move(bindings.pushConstants);
     result.readsDepthRemapPush = depthRemap;
-    if (request.shader.stage == ShaderStage::Compute) {
-        for (std::uint32_t component = 0; component < PipelineSpecialization::WorkgroupOffsetWords; ++component) result.specialization.push_back({PipelineSpecialization::WorkgroupOffsetBase + component, 0u});
-        result.specialization.push_back({PipelineSpecialization::StorePages, 0u});
-    }
-    if (declaresAtomicLockTable(artifact.spirv.Words())) {
-        for (std::uint32_t word = 0; word < PipelineSpecialization::AtomicLockTableWords; ++word) result.specialization.push_back({PipelineSpecialization::AtomicLockTableBase + word, 0u});
-    }
+    appendDispatchSpecialization(result, artifact, request.shader.stage);
     if (!artifact.stencilReferences.empty()) {
         if (artifact.stencilReferenceDword * sizeof(std::uint32_t) != result.pushConstants.size() || result.pushConstants.size() + sizeof(std::uint32_t) > request.layout.pushConstantSizeBytes) throw std::runtime_error("stencil replay push constant lies outside the stage range");
         result.pushConstants.resize(result.pushConstants.size() + sizeof(std::uint32_t));
@@ -3444,6 +3471,63 @@ std::shared_ptr<const RecompileResult> MaterializeShader(const RecompileRequest&
     auto result = std::make_shared<RecompileResult>(materializeResult(*handle.artifact, request, capture.snapshot));
     result->cacheHit = true;
     return result;
+}
+
+std::vector<RecordedBinding> RecordedBindingsOf(const RecompileResult& result) {
+    std::vector<RecordedBinding> bindings;
+    bindings.reserve(result.bindings.size());
+    for (const auto& binding : result.bindings) bindings.push_back({binding.descriptorSet, binding.binding, binding.kind, binding.role, binding.count});
+    return bindings;
+}
+
+RecordedMaterialization MaterializeRecordedSpecialization(const RecompileRequest& request, const SourceHandle& handle, const RecordedSpecialization& recorded) {
+    RecordedMaterialization materialized;
+    const auto refuse = [&](RecordedRefusal refusal) {
+        materialized.refusal = refusal;
+        return materialized;
+    };
+    if (request.shader.stage != ShaderStage::Compute) return refuse(RecordedRefusal::NotCompute);
+    if (handle.artifact == nullptr || !MatchesPreparedShader(request, handle)) throw std::runtime_error("ShaderRecompiler: prepared artifact does not match the static ABI");
+    const auto& variant = *handle.artifact;
+    const auto& artifact = variant.artifact;
+    const bool pushData = variant.bindings.layout.UsesPushData();
+    if ((recorded.pushConstantBytes != 0u) != pushData) return refuse(RecordedRefusal::PushConstants);
+    auto result = std::make_shared<RecompileResult>();
+    static_cast<CompiledShaderArtifact&>(*result) = artifactFields(artifact);
+    if (recorded.module == nullptr) {
+        if (!declaresRecordedIds(artifact.spirv.Words(), {})) return refuse(RecordedRefusal::SpecializationIds);
+        result->spirv = artifact.spirv;
+    } else {
+        if (!declaresRecordedIds(artifact.spirv.Words(), recorded.module->constants)) return refuse(RecordedRefusal::SpecializationIds);
+        auto specialized = specializeModule(artifact, recorded.module->classes, recorded.module->constants, request.target, &planCountersFor(ShaderStage::Compute, artifact.spirv.size()));
+        const auto& module = specialized.module;
+        if (pushData && !module->pushData) return refuse(RecordedRefusal::PushConstants);
+        const std::set<std::uint32_t> kept(module->bindings.begin(), module->bindings.end());
+        std::set<std::uint32_t> shape;
+        for (const auto& binding : recorded.bindings) shape.insert(binding.binding);
+        if (shape != kept || shape.size() != recorded.bindings.size()) return refuse(RecordedRefusal::BindingShape);
+        result->specializationId = module->specializationId;
+        result->spirv = std::move(specialized.spirv);
+        result->specialization = module->specialization;
+        result->moduleSpecialization = module->key;
+    }
+    result->workgroupMemoryDwords = WorkgroupMemoryStrideDwords(variant.info.info);
+    result->bindings.reserve(recorded.bindings.size());
+    for (const auto& binding : recorded.bindings) {
+        DescriptorBinding described{};
+        described.kind = binding.kind;
+        described.role = binding.role;
+        described.descriptorSet = binding.descriptorSet;
+        described.binding = binding.binding;
+        described.count = binding.count;
+        result->bindings.push_back(std::move(described));
+    }
+    if (std::ranges::none_of(result->bindings, [](const DescriptorBinding& binding) { return binding.role == DescriptorRole::BdaPagetable || binding.role == DescriptorRole::FaultBuffer; })) result->bdaAbiVersion = 0u;
+    result->pushConstants.assign(recorded.pushConstantBytes, std::byte{0});
+    appendDispatchSpecialization(*result, artifact, ShaderStage::Compute);
+    result->cacheHit = true;
+    materialized.result = std::move(result);
+    return materialized;
 }
 
 std::shared_ptr<const ResourceCapture> CaptureResources(const RecompileRequest& request, const SrtRuntime& runtime, const SourceHandle& handle) {

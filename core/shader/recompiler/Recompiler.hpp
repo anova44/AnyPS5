@@ -1028,6 +1028,12 @@ struct PipelineIdentity {
     auto operator<=>(const PipelineIdentity&) const = default;
 };
 
+struct ModuleSpecialization {
+    std::vector<std::uint32_t> classes;
+    std::vector<PipelineSpecializationConstant> constants;
+    bool operator==(const ModuleSpecialization&) const = default;
+};
+
 struct ResultKeyMemo {
     mutable AtomicSharedPtr<const std::vector<std::uint32_t>> words;
     mutable std::atomic<const std::vector<std::uint32_t>*> raw{nullptr};
@@ -1045,6 +1051,7 @@ struct RecompileResult : CompiledShaderArtifact, ShaderInvocation {
     bool cacheHit = false;
     std::uint32_t workgroupMemoryDwords = 0;
     std::vector<std::uint32_t> shaderDataUserWords;
+    std::shared_ptr<const ModuleSpecialization> moduleSpecialization;
     [[nodiscard]] std::uint64_t PipelineVariantId() const { return specializationId != 0 ? specializationId : variantId; }
     [[nodiscard]] PipelineIdentity Identity() const {
         const auto hash = spirv.ContentHash();

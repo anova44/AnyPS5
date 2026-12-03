@@ -84,6 +84,32 @@ void BuildPreparedShaderKey(const RecompileRequest& request, std::vector<std::ui
 [[nodiscard]] const CompiledShaderArtifact& GetPreparedArtifact(const SourceHandle& handle);
 [[nodiscard]] std::shared_ptr<const RecompileResult> RegistrationResult(const RecompileRequest& request, const SourceHandle& handle);
 [[nodiscard]] std::shared_ptr<const RecompileResult> MaterializeShader(const RecompileRequest& request, const ResourceCapture& capture, const SourceHandle& handle);
+struct RecordedBinding {
+    std::uint32_t descriptorSet = 0;
+    std::uint32_t binding = 0;
+    DescriptorKind kind{};
+    DescriptorRole role{};
+    std::uint32_t count = 0;
+    bool operator==(const RecordedBinding&) const = default;
+};
+struct RecordedSpecialization {
+    std::shared_ptr<const ModuleSpecialization> module;
+    std::vector<RecordedBinding> bindings;
+    std::uint32_t pushConstantBytes = 0;
+};
+enum class RecordedRefusal : std::uint8_t {
+    None,
+    NotCompute,
+    SpecializationIds,
+    BindingShape,
+    PushConstants
+};
+struct RecordedMaterialization {
+    std::shared_ptr<const RecompileResult> result;
+    RecordedRefusal refusal = RecordedRefusal::None;
+};
+[[nodiscard]] std::vector<RecordedBinding> RecordedBindingsOf(const RecompileResult& result);
+[[nodiscard]] RecordedMaterialization MaterializeRecordedSpecialization(const RecompileRequest& request, const SourceHandle& handle, const RecordedSpecialization& recorded);
 [[nodiscard]] std::shared_ptr<const SourceHandle> ResolveSource(const RecompileRequest& request);
 void ReleaseUndrawnResourcePlan(const SourceHandle& handle);
 [[nodiscard]] std::shared_ptr<const ResourceCapture> CaptureResources(const RecompileRequest& request, const SrtRuntime& runtime, const SourceHandle& handle);

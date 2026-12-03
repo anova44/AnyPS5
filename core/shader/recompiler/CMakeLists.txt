@@ -302,7 +302,9 @@ function(add_shader_recompiler target runtimeTarget)
             RetargetTableCallPointer
             SetDiagnosticSink
             Recompile
+            RecompileCacheKey::BuildInterface
             RecompileCacheKey::ContextHash
+            RecompileCacheKey::HashCode
             RecompileCacheKey::SealFeatureDigest
             RecompileResult
             MetadataBytes
@@ -312,6 +314,8 @@ function(add_shader_recompiler target runtimeTarget)
             MatchesPreparedShader
             GetPreparedArtifact
             MaterializeShader
+            MaterializeRecordedSpecialization
+            RecordedBindingsOf
             RegistrationResult
             ResolveSource
             ResourceMaterializer::EvaluateNanoseconds

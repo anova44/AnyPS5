@@ -1719,6 +1719,65 @@ int runSpecializedReload() {
     return 0;
 }
 
+void requireRecordedMatches(const RecompileResult& atUse, const RecompileResult& recorded, const std::string& what) {
+    require(recorded.spirv.ContentHash() == atUse.spirv.ContentHash() && std::ranges::equal(recorded.spirv.Words(), atUse.spirv.Words()), what + ": the recorded specialization gave other SPIR-V than the dispatch");
+    require(recorded.specialization == atUse.specialization, what + ": the recorded specialization gave other pipeline constants than the dispatch");
+    require(recorded.hostSubgroupSize == atUse.hostSubgroupSize && recorded.fullSubgroups == atUse.fullSubgroups && recorded.workgroupMemoryDwords == atUse.workgroupMemoryDwords && recorded.scratchPoolSlotDwords == atUse.scratchPoolSlotDwords && recorded.splitStateLanes == atUse.splitStateLanes && recorded.bindlessHeap == atUse.bindlessHeap && recorded.dispatchThreadLimit == atUse.dispatchThreadLimit, what + ": the recorded specialization gave another subgroup, workgroup memory or pipeline shape than the dispatch");
+    require(RecordedBindingsOf(recorded) == RecordedBindingsOf(atUse) && recorded.pushConstants.size() == atUse.pushConstants.size(), what + ": the recorded specialization gave another binding shape or push size than the dispatch");
+    require(recorded.Identity() == atUse.Identity(), what + ": the recorded specialization gave another pipeline identity than the dispatch");
+    require(recorded.moduleSpecialization != nullptr && *recorded.moduleSpecialization == *atUse.moduleSpecialization, what + ": the recorded specialization does not name the constants it was specialized with");
+}
+
+int runRecordedSpecialization() {
+    const auto directory = std::filesystem::temp_directory_path() / ("aps5-recorded-specialization-" + std::to_string(std::random_device{}()));
+    std::filesystem::remove_all(directory);
+    setEnvironment("ANYPS5_NO_SHADER_CACHE", "0");
+    setPathEnvironment("ANYPS5_SHADER_CACHE_DIR", directory);
+    require(ShaderDiskCache::Enabled(), "the disk cache is not enabled");
+    ComputeRequest bound(true);
+    ComputeRequest unbound(true);
+    unbound.userData = {0u, 0u, 0u, 0u};
+    std::optional<RecompileResult> boundUse;
+    for (auto* fixture : {&bound, &unbound}) {
+        const std::string what = fixture == &bound ? "a bound buffer" : "a null buffer";
+        const auto atUse = Recompile(fixture->request);
+        require(atUse.moduleSpecialization != nullptr && atUse.specializationId != 0u, what + ": the dispatch's result does not name the constants its module was specialized with");
+        const auto handle = PrepareShader(fixture->request);
+        require(handle != nullptr && handle->artifact != nullptr, what + ": the program was not prepared");
+        const RecordedSpecialization recorded{atUse.moduleSpecialization, RecordedBindingsOf(atUse), static_cast<std::uint32_t>(atUse.pushConstants.size())};
+        const auto materialized = MaterializeRecordedSpecialization(fixture->request, *handle, recorded);
+        require(materialized.refusal == RecordedRefusal::None && materialized.result != nullptr, what + ": the recorded specialization was refused");
+        requireRecordedMatches(atUse, *materialized.result, what);
+        if (fixture == &bound) boundUse = atUse;
+    }
+    const auto handle = PrepareShader(bound.request);
+    const auto& atUse = *boundUse;
+    const auto refusal = [&](const RecompileRequest& request, RecordedSpecialization recorded) {
+        return MaterializeRecordedSpecialization(request, *handle, recorded).refusal;
+    };
+    const auto declared = std::ranges::find_if(atUse.specialization, [](const PipelineSpecializationConstant& constant) { return !PipelineSpecialization::IsDispatchSupplied(constant.id) && !PipelineSpecialization::IsAtomicLockTable(constant.id); });
+    require(declared != atUse.specialization.end(), "the bound buffer fixture's module declares no prepared specialization ID");
+    auto dropped = *atUse.moduleSpecialization;
+    std::erase_if(dropped.constants, [&](const PipelineSpecializationConstant& constant) { return constant.id == declared->id; });
+    require(refusal(bound.request, {std::make_shared<const ModuleSpecialization>(dropped), RecordedBindingsOf(atUse), static_cast<std::uint32_t>(atUse.pushConstants.size())}) == RecordedRefusal::SpecializationIds, "a record without a value for a declared specialization ID was not refused by its IDs");
+    auto extra = *atUse.moduleSpecialization;
+    extra.constants.push_back({0x7ffffff0u, 1u});
+    const auto extended = MaterializeRecordedSpecialization(bound.request, *handle, {std::make_shared<const ModuleSpecialization>(extra), RecordedBindingsOf(atUse), static_cast<std::uint32_t>(atUse.pushConstants.size())});
+    require(extended.refusal == RecordedRefusal::None && extended.result != nullptr && extended.result->spirv.ContentHash() == atUse.spirv.ContentHash(), "a record with a value for an ID the module does not declare was refused or gave other SPIR-V");
+    auto moved = RecordedBindingsOf(atUse);
+    require(!moved.empty(), "the bound buffer fixture has no binding");
+    moved.front().binding += 1000u;
+    require(refusal(bound.request, {atUse.moduleSpecialization, moved, static_cast<std::uint32_t>(atUse.pushConstants.size())}) == RecordedRefusal::BindingShape, "a record with another binding number was not refused by its shape");
+    require(refusal(bound.request, {atUse.moduleSpecialization, RecordedBindingsOf(atUse), atUse.pushConstants.empty() ? 4u : 0u}) == RecordedRefusal::PushConstants, "a record with another push constant use was not refused by its push constants");
+    auto vertex = bound.request;
+    vertex.shader.stage = ShaderStage::Vertex;
+    require(refusal(vertex, {atUse.moduleSpecialization, RecordedBindingsOf(atUse), static_cast<std::uint32_t>(atUse.pushConstants.size())}) == RecordedRefusal::NotCompute, "a graphics request was not refused");
+    ShaderDiskCache::Flush();
+    removeCacheDirectory(directory);
+    std::cout << "a recorded specialization materializes the dispatch's module, constants and binding shape, and missing IDs, other shapes, other push use and graphics stages are refused\n";
+    return 0;
+}
+
 struct ClockRequest {
     std::vector<std::uint32_t> code{0xf4900100u, 0x00000000u, 0xbf8cc07fu, 0x7e020204u, 0xe0700000u, 0x80000100u, 0xf800180fu, 0x01010101u, 0xbf810000u};
     std::array<std::uint32_t, 4> userData{0x10000000u, 0x00000000u, 0x40u, 0x00027facu};
@@ -3664,6 +3723,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--no-failure-memo") return runWithoutFailureMemo();
         if (argc == 2 && std::string_view(argv[1]) == "--specialized-switch") return runSwitchedSpecialized();
         if (argc == 2 && std::string_view(argv[1]) == "--specialized-reload") return runSpecializedReload();
+        if (argc == 2 && std::string_view(argv[1]) == "--recorded-specialization") return runRecordedSpecialization();
         if (argc == 2 && std::string_view(argv[1]).starts_with("--load-plan")) return runPlanLoadingProcess(argv[1]);
         if (argc == 3 && std::string_view(argv[1]) == "--entry-name") return computeEntryName() == argv[2] ? 0 : 1;
         verifyTraceSwitchKeepsKey(argv[0]);
