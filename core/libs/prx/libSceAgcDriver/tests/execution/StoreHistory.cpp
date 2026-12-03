@@ -479,7 +479,7 @@ int Bench() {
     const auto wait = PerEvent(Events, [&] {
         for (std::uint64_t index = 0; index < Events; ++index) History::NoteWait(History::WaitKind::Satisfied, 0, 0xffffu, 0x60000, 4, 1, index, 0, 0);
     });
-    constexpr unsigned Threads = 4;
+    static constexpr unsigned Threads = 4;
     const auto contended = PerEvent(Events, [&] {
         std::vector<std::thread> threads;
         for (unsigned thread = 0; thread < Threads; ++thread) {
