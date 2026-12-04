@@ -2580,7 +2580,7 @@ VkDescriptorPool CreateSetPool(const Context& context, std::span<const VkDescrip
 // ends), so no build takes the shared mutex per phase; the totals lag by up to 999 builds per
 // worker.
 constexpr std::size_t BuildPhaseCount = static_cast<std::size_t>(ShaderResources::BuildPhase::Count);
-constexpr std::array<const char*, BuildPhaseCount> BuildPhaseNames{"bindings", "precollect", "guest memory upload", "descriptors", "stage A", "images", "bda", "stage B"};
+constexpr std::array<const char*, BuildPhaseCount> BuildPhaseNames{"bindings", "precollect", "guest memory upload", "descriptors", "stage A", "images", "bda", "image tables", "stage B"};
 
 struct BuildProfile {
     AgcDriver::Mutex mutex;
@@ -3396,8 +3396,9 @@ void ShaderResources::buildComplete() {
             bda->SetSrtGuards(std::move(srtGuardFaults));
             bda->SetStageShaders(std::move(stageShaders));
         }
-        finishImageTables();
         phase(BuildPhase::Bda);
+        finishImageTables();
+        phase(BuildPhase::ImageTables);
         if (_set != VK_NULL_HANDLE || fragment.set != VK_NULL_HANDLE) {
             // One update call for the whole set: the info arrays are sized up front so every write's
             // pointer into them stays valid until the call.

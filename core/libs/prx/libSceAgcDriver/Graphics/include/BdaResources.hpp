@@ -3,6 +3,7 @@
 
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "Recompiler.hpp"
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -80,6 +81,8 @@ public:
         std::uint64_t firstDiffersHeap = 0;
         std::uint64_t firstSameHash = 0;
         std::uint64_t firstEmpty = 0;
+        std::uint64_t timedTables = 0;
+        std::array<std::uint64_t, 6> stepNs{};
     };
     static TableCacheStats TableCacheCounters();
 

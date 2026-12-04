@@ -6065,6 +6065,11 @@ void GuestBufferMemory::CountAddressBuild(double snapshotsUs) {
     AgcDriver::ProfilePrint_nid_no_patch("[address] mirror publish (10 s): published %llu (%.1f MiB), skipped unchanged %llu, fallbacks %llu (%s), refreshes %llu%s\n", delta(publish.published, publishSeen.published), static_cast<double>(publish.bytes - publishSeen.bytes) / 1048576.0, delta(publish.skipped, publishSeen.skipped), delta(publish.fallbacks, publishSeen.fallbacks), fallbackReasons.empty() ? "none" : fallbackReasons.c_str(), delta(publish.refreshed, publishSeen.refreshed), StorageTexture::MirrorPublishEnabled() ? "" : " (off)");
     publishSeen = publish;
     reportHeapRefreshes();
+    if (table.timedTables != seen.timedTables) {
+        const auto tables = static_cast<double>(table.timedTables - seen.timedTables);
+        const auto step = [&](std::size_t index) { return static_cast<double>(table.stepNs[index] - seen.stepNs[index]) / 1000.0 / tables; };
+        AgcDriver::ProfilePrint_nid_no_patch("[bda-table] build steps (10 s, %llu tables), us per table: setup %.1f, gather %.1f, lookup %.1f, alloc %.1f, write %.1f, cache %.1f\n", delta(table.timedTables, seen.timedTables), step(0), step(1), step(2), step(3), step(4), step(5));
+    }
     totals.tableSeen = table;
     totals.spaceSeen = space;
     totals.builds = 0;
