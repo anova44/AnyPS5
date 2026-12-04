@@ -4091,16 +4091,134 @@ void planSpaceMirrors(GuestBufferMemory::AddressSpace& space) {
     space.verified = std::make_unique<std::atomic<std::uint64_t>[]>(space.heapRuns.size());
 }
 
-std::vector<std::pair<std::size_t, std::uint64_t>> refreshHeapRuns(const GuestBufferMemory::AddressSpace& space, std::vector<RefreshBlock>& blocks) {
+enum class HeapRefreshCaller : std::uint8_t { Build = 0, Retake, Count };
+constexpr const char* HeapRefreshCallerNames[static_cast<std::size_t>(HeapRefreshCaller::Count)] = {"build", "retake"};
+enum class HeapRefreshStep : std::uint8_t { Accessible = 0, Sync, Collect, Unchanged, Append, Count };
+constexpr std::size_t HeapRefreshSteps = static_cast<std::size_t>(HeapRefreshStep::Count);
+constexpr std::uint64_t HeapRefreshSampleEvery = 8;
+
+struct HeapRefreshCounts {
+    std::uint64_t calls = 0;
+    std::uint64_t runs = 0;
+    std::uint64_t appended = 0;
+    std::uint64_t unverified = 0;
+    double us = 0;
+    std::uint64_t sampled = 0;
+    std::uint64_t sampledRuns = 0;
+    std::array<double, HeapRefreshSteps> stepUs{};
+};
+
+struct HeapRefreshStats {
+    AgcDriver::Mutex mutex;
+    std::map<std::pair<std::size_t, std::uint32_t>, HeapRefreshCounts> counts;
+    std::chrono::steady_clock::time_point lastReport = std::chrono::steady_clock::now();
+};
+
+HeapRefreshStats& HeapRefreshes() {
+    static HeapRefreshStats stats;
+    return stats;
+}
+
+bool heapRefreshProfiled() {
+    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    return profile;
+}
+
+void countHeapRefresh(HeapRefreshCaller caller, const HeapRefreshCounts& call) {
+    auto& stats = HeapRefreshes();
+    std::lock_guard lock(stats.mutex);
+    auto& counts = stats.counts[{static_cast<std::size_t>(caller), GuestMemory::GpuLockThreadTag()}];
+    counts.calls += call.calls;
+    counts.runs += call.runs;
+    counts.appended += call.appended;
+    counts.unverified += call.unverified;
+    counts.us += call.us;
+    counts.sampled += call.sampled;
+    counts.sampledRuns += call.sampledRuns;
+    for (std::size_t step = 0; step < HeapRefreshSteps; ++step) counts.stepUs[step] += call.stepUs[step];
+}
+
+void reportHeapRefreshes() {
+    auto& stats = HeapRefreshes();
+    std::map<std::pair<std::size_t, std::uint32_t>, HeapRefreshCounts> counts;
+    double seconds = 0;
+    {
+        std::lock_guard lock(stats.mutex);
+        counts.swap(stats.counts);
+        const auto now = std::chrono::steady_clock::now();
+        seconds = std::chrono::duration<double>(now - stats.lastReport).count();
+        stats.lastReport = now;
+    }
+    if (counts.empty()) return;
+    std::string text;
+    for (const auto& [key, entry] : counts) {
+        if (entry.calls == 0) continue;
+        const auto calls = static_cast<double>(entry.calls);
+        char thread[24];
+        if (key.second == 0xffffffffu) std::snprintf(thread, sizeof(thread), "untagged");
+        else std::snprintf(thread, sizeof(thread), "q0x%x", key.second);
+        char line[320];
+        std::snprintf(line, sizeof(line), "%s %s %s %llu calls, per call: %.0f runs, %.1f changed, %.1f never verified, %.0f us", text.empty() ? "" : ";", HeapRefreshCallerNames[key.first], thread, static_cast<unsigned long long>(entry.calls), static_cast<double>(entry.runs) / calls, static_cast<double>(entry.appended) / calls, static_cast<double>(entry.unverified) / calls, entry.us / calls);
+        text += line;
+        if (entry.sampled != 0) {
+            const auto sampled = static_cast<double>(entry.sampled);
+            const auto& step = entry.stepUs;
+            std::snprintf(line, sizeof(line), " (%llu sampled, %.0f runs each, us per call: accessible %.0f, sync %.0f, collect %.0f, unchanged %.0f, append %.0f)", static_cast<unsigned long long>(entry.sampled), static_cast<double>(entry.sampledRuns) / sampled, step[0] / sampled, step[1] / sampled, step[2] / sampled, step[3] / sampled, step[4] / sampled);
+            text += line;
+        }
+    }
+    AgcDriver::ProfilePrint_nid_no_patch("[heap-runs] heap run refreshes (%.0f s), by caller and thread:%s\n", seconds, text.c_str());
+}
+
+std::vector<std::pair<std::size_t, std::uint64_t>> refreshHeapRuns(const GuestBufferMemory::AddressSpace& space, std::vector<RefreshBlock>& blocks, HeapRefreshCaller caller) {
     std::vector<std::pair<std::size_t, std::uint64_t>> checked;
     checked.reserve(space.heapRuns.size());
+    const bool profile = heapRefreshProfiled();
+    thread_local std::array<std::uint64_t, static_cast<std::size_t>(HeapRefreshCaller::Count)> profiledCalls{};
+    const bool sample = profile && profiledCalls[static_cast<std::size_t>(caller)]++ % HeapRefreshSampleEvery == 0;
+    HeapRefreshCounts call;
+    using Clock = std::chrono::steady_clock;
+    const auto started = profile ? Clock::now() : Clock::time_point{};
+    auto at = started;
+    const auto lap = [&](HeapRefreshStep step) {
+        const auto now = Clock::now();
+        call.stepUs[static_cast<std::size_t>(step)] += std::chrono::duration<double, std::micro>(now - at).count();
+        at = now;
+    };
     for (std::size_t index = 0; index < space.heapRuns.size(); ++index) {
         const auto& run = space.heapRuns[index];
-        prepareHeapRange(run.begin, run.bytes, std::span<ImageMirror* const>(space.heapMirrors).subspan(run.first, run.last - run.first));
+        const auto mirrors = std::span<ImageMirror* const>(space.heapMirrors).subspan(run.first, run.last - run.first);
+        if (sample) {
+            at = Clock::now();
+            Require(GuestMemory::Accessible(reinterpret_cast<const void*>(run.begin), static_cast<std::size_t>(run.bytes)), "image mirror range became inaccessible");
+            lap(HeapRefreshStep::Accessible);
+            syncHeapRange(run.begin, run.bytes, mirrors);
+            lap(HeapRefreshStep::Sync);
+        } else {
+            prepareHeapRange(run.begin, run.bytes, mirrors);
+        }
         const auto generation = GuestMemory::CollectWrites(run.begin, static_cast<std::size_t>(run.bytes));
+        if (sample) lap(HeapRefreshStep::Collect);
         const auto since = space.verified[index].load(std::memory_order_relaxed);
-        if (since == 0 || !GuestMemory::UnchangedSince(run.begin, static_cast<std::size_t>(run.bytes), since)) appendHeapRun(std::span<ImageMirror* const>(space.heapMirrors).subspan(run.first, run.last - run.first), generation, blocks);
+        const bool changed = since == 0 || !GuestMemory::UnchangedSince(run.begin, static_cast<std::size_t>(run.bytes), since);
+        if (sample) lap(HeapRefreshStep::Unchanged);
+        if (changed) appendHeapRun(mirrors, generation, blocks);
+        if (sample) lap(HeapRefreshStep::Append);
+        if (profile) {
+            if (changed) ++call.appended;
+            if (since == 0) ++call.unverified;
+        }
         checked.emplace_back(index, generation);
+    }
+    if (profile) {
+        call.calls = 1;
+        call.runs = space.heapRuns.size();
+        call.us = std::chrono::duration<double, std::micro>(Clock::now() - started).count();
+        if (sample) {
+            call.sampled = 1;
+            call.sampledRuns = space.heapRuns.size();
+        }
+        countHeapRefresh(caller, call);
     }
     return checked;
 }
@@ -5745,6 +5863,7 @@ void GuestBufferMemory::CountAddressBuild(double snapshotsUs) {
     }
     AgcDriver::ProfilePrint_nid_no_patch("[address] mirror publish (10 s): published %llu (%.1f MiB), skipped unchanged %llu, fallbacks %llu (%s), refreshes %llu%s\n", delta(publish.published, publishSeen.published), static_cast<double>(publish.bytes - publishSeen.bytes) / 1048576.0, delta(publish.skipped, publishSeen.skipped), delta(publish.fallbacks, publishSeen.fallbacks), fallbackReasons.empty() ? "none" : fallbackReasons.c_str(), delta(publish.refreshed, publishSeen.refreshed), StorageTexture::MirrorPublishEnabled() ? "" : " (off)");
     publishSeen = publish;
+    reportHeapRefreshes();
     totals.tableSeen = table;
     totals.spaceSeen = space;
     totals.builds = 0;
@@ -6191,7 +6310,7 @@ void GuestBufferMemory::AcquireRegistered() {
         }
     }
     std::vector<std::pair<std::size_t, std::uint64_t>> checked;
-    if (served) checked = refreshHeapRuns(*space, blocks);
+    if (served) checked = refreshHeapRuns(*space, blocks, HeapRefreshCaller::Build);
     else refreshHeapMirrors(heaps, blocks);
     lap(timing.mirrorsUs, at);
     const auto copiedBefore = Mirrors().blocksCopied;
@@ -6588,7 +6707,7 @@ bool GuestBufferMemory::RetakeSpace() {
         ~PublishingScope() { publishing = nullptr; }
     };
     const PublishingScope publishingScope(mirrorPublishes);
-    const auto checked = refreshHeapRuns(*space, blocks);
+    const auto checked = refreshHeapRuns(*space, blocks, HeapRefreshCaller::Retake);
     compareBlocks(blocks);
     for (const auto& [run, collected] : checked) space->verified[run].store(collected, std::memory_order_relaxed);
     if (!reuse && epoch != 0) {

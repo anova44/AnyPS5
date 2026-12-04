@@ -1481,7 +1481,7 @@ bool IndirectRecordsPending(const Context& context, std::uint64_t address, std::
     if (bytes == 0) return false;
     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> ranges{{{address, address + bytes}}};
     if (StorageTexture::AnyPendingOverlaps(ranges)) return true;
-    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Indirect);
+    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::DrawRecords);
     std::lock_guard lock(GuestMemory::GpuMutex());
     const auto overlaps = [&](const auto& writer) { return writer->CopiedWritesOverlap(address, bytes); };
     if (context.copiedWriters != nullptr && std::any_of(context.copiedWriters->begin(), context.copiedWriters->end(), overlaps)) return true;

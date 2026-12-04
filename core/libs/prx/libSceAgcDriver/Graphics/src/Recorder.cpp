@@ -5654,8 +5654,11 @@ bool Recorder::syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int
         if (std::chrono::steady_clock::now() - stats.lastReport > std::chrono::seconds(10)) ReportSyncWaits(stats);
     }
     if (trace) {
+        static std::atomic<std::int64_t> window{-1};
         static std::atomic<int> lines{0};
-        if (lines.fetch_add(1) < 600) {
+        const auto now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count() / 10;
+        if (auto current = window.load(std::memory_order_relaxed); current < now && window.compare_exchange_strong(current, now, std::memory_order_relaxed)) lines.store(0, std::memory_order_relaxed);
+        if (lines.fetch_add(1, std::memory_order_relaxed) < 60) {
             const auto packet = GuestMemory::CurrentPacket();
             std::fprintf(stderr, "[capsync] sync q0x%x %s %s 0x%llx+0x%llx: target %llu (newest %llu), %zu batches up to it (%zu unsignaled at the start), target noted %zu ranges, hit 0x%llx+0x%llx, GPU wait %.1f ms\n", packet.queue, PacketName(packet.opcode).c_str(), GuestMemory::ReadSiteName(readSite), static_cast<unsigned long long>(address), static_cast<unsigned long long>(end - address), static_cast<unsigned long long>(targetSerial), static_cast<unsigned long long>(newestSerial), batchesToTarget, unsignaledAtStart, targetRanges, static_cast<unsigned long long>(hit.first), static_cast<unsigned long long>(hit.second - hit.first), ms);
         }

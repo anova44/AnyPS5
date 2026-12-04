@@ -4213,7 +4213,7 @@ VulkanDevice::ColdIndirectResult VulkanDevice::CheckColdIndirectArguments(std::u
     const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::IndirectArguments);
     static_cast<void>(Graphics::FlushDepthPlanes(arguments, bytes));
     {
-        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Indirect);
+        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::ColdIndirect);
         std::lock_guard gpuLock(GuestMemory::GpuMutex());
         if (state->recorder == nullptr || Graphics::Recorder::Active() != state->recorder.get()) return finish(ColdIndirectResult::Unreadable);
         Graphics::FinishLeaseWork();
@@ -4222,7 +4222,7 @@ VulkanDevice::ColdIndirectResult VulkanDevice::CheckColdIndirectArguments(std::u
     }
     GuestMemory::FlushGpuWrites(arguments, bytes);
     {
-        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Indirect);
+        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::ColdIndirect);
         std::lock_guard gpuLock(GuestMemory::GpuMutex());
         if (state->recorder == nullptr || Graphics::Recorder::Active() != state->recorder.get()) return finish(ColdIndirectResult::Unreadable);
         if (Graphics::LeaseWorkPending()) Graphics::FinishLeaseWork();
