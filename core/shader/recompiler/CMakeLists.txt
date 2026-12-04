@@ -306,6 +306,13 @@ function(add_shader_recompiler target runtimeTarget)
             RecompileCacheKey::ContextHash
             RecompileCacheKey::HashCode
             RecompileCacheKey::ParseCompute
+            RecompileCacheKey::ParseRequest
+            RecompileCacheKey::LayoutVersion
+            SetTranslationObserver
+            TranslateForCache
+            VerifiedHits
+            AddressPreparations
+            HostSubgroupSizeOf
             RecompileCacheKey::SealFeatureDigest
             RecompileResult
             MetadataBytes
@@ -341,6 +348,13 @@ function(add_shader_recompiler target runtimeTarget)
             ShaderStage
             HashSpirvWords
             ShaderDiskCache::DecodeResult
+            ShaderDiskCache::BuildKey
+            ShaderDiskCache::Contains
+            ShaderDiskCache::EntryName
+            ShaderDiskCache::Flush
+            ShaderDiskCache::RebuildsKey
+            ShaderDiskCache::VersionlessKey
+            ShaderDiskCache::Totals
             ShaderDiskCache::Enabled
             ShaderDiskCache::EncodeResult
             ShaderDiskCache::EntryDirectory

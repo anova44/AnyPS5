@@ -434,7 +434,7 @@ RecompileResult sampleResult() {
     result.poisonedSrtReads = 3;
     result.shaderDataUserWords = {2u, 0xffffffffu, 9u};
     result.barycentricEmulation = {true, false, true};
-    result.meshBarycentrics = MeshBarycentricLayout{{true, true, false}, {FragmentParameter{0, 2, false, true}, FragmentParameter{3, 3, false, false}}};
+    result.meshBarycentrics = MeshBarycentricLayout{{true, true, false, true}, {FragmentParameter{0, 2, false, true}, FragmentParameter{3, 3, false, false}}};
     result.variantId = 99;
     result.imageTablePoison = {{{1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u}, 8u, 2u, 6u}, {{9u, 0u, 0u, 0u, 0u, 0u, 0u, 0u}, 4u, 0xffffffffu, 19u}};
     result.imageTableRanges = {{0x1000u, 0x200u}, {0x5000000000ull, 48u}};
@@ -4298,6 +4298,322 @@ void verifyNanSpeculationKey() {
     require(ShaderDiskCache::SourceVersionFor(off, true) != version(base), "enabling speculation does not change the cache version");
 }
 
+// Rebuilding requests from variant keys (RecompileCacheKey::ParseRequest), the pinned key layout,
+// and translating for the cache without the title (TranslateForCache) byte for byte as the title
+// writes its entries.
+struct ExportRequest {
+    std::vector<std::uint32_t> code{0x7e020204u, 0xf800180fu, 0x01010101u, 0xbf810000u};
+    std::array<std::uint32_t, 4> userData{0x10000000u, 0x00000000u, 0x40u, 0x00027facu};
+    std::array<std::uint32_t, 4> capabilities{1u, 11u, 5347u, 4448u};
+    std::array<std::string_view, 2> extensions{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage"};
+    RecompileRequest request{};
+
+    ExportRequest() {
+        ShaderPixelStageInfo pixel{};
+        pixel.inputAddr = PixelInputBit(PixelInput::PerspectiveCenter);
+        pixel.hasPerspectiveCenterVgpr = true;
+        pixel.targetOutputMode[0] = 9u;
+        pixel.targetExportMapping.fill(0xe4u);
+        request.shader = {ShaderStage::Fragment, 0x31000u, code, 0, {}};
+        request.context.waveSize = 64;
+        request.context.userDataBaseRegister = 0;
+        request.context.userData = userData;
+        request.context.pixel = pixel;
+        request.graphics.emplace();
+        request.target.vulkanVersion = 0x00401000u;
+        request.target.spirvVersion = 0x00010300u;
+        request.target.subgroupSize = 32;
+        request.target.supportedCapabilities = capabilities;
+        request.target.supportedExtensions = extensions;
+        request.target.bdaAbiVersion = 1u;
+        request.layout.pushConstantSizeBytes = 128;
+    }
+};
+
+void requireRebuilt(const RecompileRequest& request, const RequestTargets& targets, const std::string& what, std::uint32_t keyFormat = ShaderDiskCache::FormatVersion) {
+    std::vector<std::uint64_t> words;
+    RecompileCacheKey::Build(request, words);
+    const char* refusal = nullptr;
+    const auto parsed = RecompileCacheKey::ParseRequest(words, request.shader.code, request.shader.codeAddress, targets, request.layout, keyFormat, &refusal);
+    require(parsed != nullptr, what + " was not rebuilt from its key: " + (refusal != nullptr ? refusal : "no reason"));
+    std::vector<std::byte> key;
+    ShaderDiskCache::BuildKey(request, HostSubgroupSizeOf(request), key);
+    require(ShaderDiskCache::RebuildsKey(parsed->request, key), what + ": the rebuilt request does not build the disk key");
+    require(parsed->request.shader.codeAddress == request.shader.codeAddress && parsed->request.shader.stage == request.shader.stage, what + ": the rebuilt request lost its address or stage");
+}
+
+void requireRefused(const RecompileRequest& request, const RequestTargets& targets, const std::string& what, std::string_view reason, std::uint32_t keyFormat = ShaderDiskCache::FormatVersion, std::span<const std::uint64_t> words = {}) {
+    std::vector<std::uint64_t> built;
+    if (words.empty()) {
+        RecompileCacheKey::Build(request, built);
+        words = built;
+    }
+    const char* refusal = nullptr;
+    const auto parsed = RecompileCacheKey::ParseRequest(words, request.shader.code, request.shader.codeAddress, targets, request.layout, keyFormat, &refusal);
+    require(parsed == nullptr, what + " was rebuilt from its key");
+    require(refusal != nullptr && std::string_view(refusal) == reason, what + " was refused for another reason: " + (refusal != nullptr ? refusal : "none"));
+}
+
+std::uint64_t layoutHash(std::span<const std::uint64_t> words) {
+    std::uint64_t hash = 0xcbf29ce484222325ull;
+    for (const auto word : words) {
+        for (std::size_t shift = 0; shift < 64; shift += 8) hash = (hash ^ ((word >> shift) & 0xffu)) * 0x100000001b3ull;
+    }
+    return hash;
+}
+
+void verifyRequestRebuild() {
+    ComputeRequest compute(true);
+    ExportRequest fragment;
+    const RequestTargets targets{&fragment.request.target, &compute.request.target, &compute.request.target};
+    requireRebuilt(compute.request, targets, "a plain compute request");
+    ComputeRequest shaped(true);
+    shaped.request.context.floatMode = ShaderFloatMode{3u, true, true, false};
+    shaped.request.context.compute->partialThreads = {1u, 1u, 1u};
+    shaped.request.context.compute->groupIdEnable = {true, false, true};
+    shaped.request.context.convertedSamples = true;
+    shaped.request.context.layerRowSamples = true;
+    const std::vector<std::uint32_t> fallbacks{0x40u, 0x80u};
+    const std::vector<std::uint32_t> splitState{3u, 7u, 11u};
+    shaped.request.context.linkedCallFallbacks = fallbacks;
+    shaped.request.context.splitState = splitState;
+    requireRebuilt(shaped.request, targets, "a compute request with float mode, partial groups, sample flags, fallbacks and split state");
+    ComputeRequest wave32(true);
+    wave32.request.context.waveSize = 32;
+    auto target32 = compute.request.target;
+    target32.subgroupSize = 64u;
+    const RequestTargets split{&fragment.request.target, &target32, &compute.request.target};
+    requireRebuilt(wave32.request, RequestTargets{&fragment.request.target, &wave32.request.target, &compute.request.target}, "a wave32 compute request");
+    requireRefused(wave32.request, split, "a wave32 compute request against another wave32 target", "the key does not rebuild");
+
+    requireRebuilt(fragment.request, targets, "a fragment request");
+    ExportRequest merged;
+    auto& pixel = *merged.request.context.pixel;
+    pixel.depthExportEnable = true;
+    pixel.depthExportMin = 0.25f;
+    pixel.depthExportMax = 0.75f;
+    pixel.interpolatorCount = 3u;
+    pixel.interpolatorSettings[1] = 0x21u;
+    pixel.quadSampleMask = {0x1u, 0x3u, 0x7u, 0xfu};
+    pixel.sampleLocations[5] = 0x7u;
+    TargetMerge plain;
+    plain.target = 0u;
+    plain.mask = 0xfu;
+    plain.samples = 1u;
+    plain.packing = ColorExportPacking::None;
+    TargetMerge blended = plain;
+    blended.target = 2u;
+    blended.mask = 0xf00u;
+    blended.blend.enabled = true;
+    blended.blend.colorSource = 6u;
+    blended.blend.colorDestination = 7u;
+    blended.blend.writeMask = 0xfu;
+    blended.blend.constants = {1u, 2u, 3u, 4u};
+    pixel.targetMerges = {plain, blended, plain};
+    pixel.targetMerges[2].target = 5u;
+    requireRebuilt(merged.request, targets, "a fragment request with depth export and a blending merge between two that do not blend");
+    ExportRequest meshPath;
+    meshPath.request.graphics->mesh = MeshConfiguration{4u, 4u, 12u, 12u, 4u, 64u, 1024u, 0u, 4u};
+    meshPath.request.graphics->emulateBarycentrics = true;
+    requireRebuilt(meshPath.request, targets, "a fragment request on the mesh path with emulated barycentrics");
+
+    ExportRequest vertex;
+    vertex.request.shader.stage = ShaderStage::Vertex;
+    vertex.request.context.pixel.reset();
+    vertex.request.context.vertex.emplace();
+    auto& input = *vertex.request.context.vertex;
+    input.resourcesNum = 3u;
+    input.resources[0].fields = {0x10000u, 16u << 16u, 64u, (22u << 12u) | 0xfacu};
+    input.resources[1].fields = {0x20000u, 8u << 16u, 64u, (20u << 12u) | 0xfacu};
+    input.resources[2].fields = {0x30000u, 4u << 16u, 64u, (21u << 12u) | 0xfacu};
+    input.resourcesDst[0] = {0, 4, 0, 0u};
+    input.resourcesDst[1] = {4, 2, 1, 1u};
+    input.resourcesDst[2] = {6, 1, 2, 2u};
+    input.pointList = true;
+    input.pointSize = 2.0f;
+    requireRebuilt(vertex.request, targets, "a vertex request with float, unsigned and signed inputs");
+    input.fetchEmbedded = true;
+    requireRebuilt(vertex.request, targets, "a vertex request with embedded fetch");
+
+    ExportRequest mesh;
+    mesh.request.shader.stage = ShaderStage::Mesh;
+    mesh.request.context.pixel.reset();
+    mesh.request.graphics->mesh = MeshConfiguration{4u, 4u, 12u, 12u, 4u, 64u, 1024u, 0u, 4u};
+    requireRebuilt(mesh.request, targets, "a mesh request");
+    mesh.request.graphics->meshBarycentrics = MeshBarycentricLayout{{true, true, false}, {FragmentParameter{0, 2, false, true}, FragmentParameter{3, 3, false, false}}};
+    requireRebuilt(mesh.request, targets, "a mesh request with emulated barycentrics");
+    requireRefused(mesh.request, targets, "a mesh request with per-vertex emulated parameters of format 102", "a mesh barycentric offset the key did not hold", 102u);
+    std::vector<std::uint64_t> withoutOffset;
+    RecompileCacheKey::Build(mesh.request, withoutOffset);
+    mesh.request.graphics->meshBarycentrics->emulation.smoothOffset = true;
+    std::vector<std::uint64_t> withOffset;
+    RecompileCacheKey::Build(mesh.request, withOffset);
+    require(withOffset != withoutOffset, "the key ignores the mesh barycentric offset");
+    requireRebuilt(mesh.request, targets, "a mesh request with the barycentric offset");
+    mesh.request.graphics->tessellation = TessellationConfiguration{3u, 3u, 1u, 2u, 2u};
+    requireRebuilt(mesh.request, targets, "a mesh request after tessellation");
+
+    for (const auto stage : {ShaderStage::TessellationControl, ShaderStage::TessellationEvaluation, ShaderStage::Local}) {
+        ExportRequest tessellated;
+        tessellated.request.shader.stage = stage;
+        tessellated.request.context.pixel.reset();
+        tessellated.request.graphics->tessellation = TessellationConfiguration{3u, 3u, 1u, 2u, 2u};
+        const std::string name = stage == ShaderStage::TessellationControl ? "TessellationControl" : stage == ShaderStage::TessellationEvaluation ? "TessellationEvaluation" : "Local";
+        requireRefused(tessellated.request, targets, "a " + name + " request", "stage " + name + " is not rebuilt");
+    }
+    std::vector<std::uint64_t> words;
+    RecompileCacheKey::Build(compute.request, words);
+    auto marked = words;
+    marked.insert(marked.begin() + 4, RecompileCacheKey::NanMarker);
+    requireRefused(compute.request, targets, "a compute key with the NaN-suppression marker", "runtime state", ShaderDiskCache::FormatVersion, marked);
+    auto guarded = words;
+    guarded.insert(guarded.begin() + 4, {RecompileCacheKey::LoopGuardMarker, 4096u});
+    requireRefused(compute.request, targets, "a loop-guarded compute key at an address with no loop guard", "the loop guard differs at this address", ShaderDiskCache::FormatVersion, guarded);
+    auto truncated = words;
+    truncated.pop_back();
+    requireRefused(compute.request, targets, "a truncated compute key", "the key does not rebuild", ShaderDiskCache::FormatVersion, truncated);
+    auto longer = words;
+    longer.push_back(0u);
+    requireRefused(compute.request, targets, "a compute key with a word too many", "the key does not rebuild", ShaderDiskCache::FormatVersion, longer);
+    auto otherCode = compute;
+    otherCode.code.back() ^= 1u;
+    otherCode.request.shader.code = otherCode.code;
+    requireRefused(otherCode.request, targets, "a compute key against other code", "the key does not hold this code", ShaderDiskCache::FormatVersion, words);
+
+    // The key layout is pinned: a change to what the keys hold fails here until LayoutVersion is
+    // raised and these hashes are updated, which ends the import of every older version folder.
+    require(RecompileCacheKey::LayoutVersion == 1u, "RecompileCacheKey::LayoutVersion changed: update the pinned key hashes below with it");
+    std::vector<std::uint64_t> pinned;
+    for (const auto* request : {&compute.request, &shaped.request, &fragment.request, &merged.request, &vertex.request, &mesh.request}) {
+        std::vector<std::uint64_t> requestWords;
+        RecompileCacheKey::Build(*request, requestWords);
+        pinned.push_back(layoutHash(requestWords));
+    }
+    const std::array<std::uint64_t, 6> expected{0x9e4315e4341be3c9ull, 0xf14ea038588de77cull, 0xd550dbd2de4665d2ull, 0x9a1513570b252495ull, 0x0d207dfc933fa96eull, 0x0d89e71a653cac59ull};
+    if (!std::ranges::equal(pinned, expected)) {
+        std::string hashes;
+        for (const auto hash : pinned) {
+            char text[32];
+            std::snprintf(text, sizeof(text), "%s0x%016llxull", hashes.empty() ? "" : ", ", static_cast<unsigned long long>(hash));
+            hashes += text;
+        }
+        require(false, "the cache key layout changed (the requests now hash to " + hashes + "): raise RecompileCacheKey::LayoutVersion, which ends the import of version folders written under the old layout, and pin the new hashes");
+    }
+
+    std::vector<std::byte> key;
+    ShaderDiskCache::BuildKey(compute.request, 32u, key);
+    auto foreign = key;
+    const std::uint32_t otherFormat = ShaderDiskCache::FormatVersion - 1u;
+    const std::uint64_t otherVersion = ShaderDiskCache::SourceVersion() ^ 0x77u;
+    std::memcpy(foreign.data() + 4, &otherFormat, sizeof(otherFormat));
+    std::memcpy(foreign.data() + 8, &otherVersion, sizeof(otherVersion));
+    require(ShaderDiskCache::VersionlessKey(foreign) == ShaderDiskCache::VersionlessKey(key) && ShaderDiskCache::VersionlessKey(key) != key, "a versionless key keeps its format or source version");
+    require(ShaderDiskCache::RebuildsKey(compute.request, foreign), "a key of another format and version is not rebuilt by its request");
+    auto otherSubgroup = key;
+    otherSubgroup[otherSubgroup.size() - 1u - 16u] ^= std::byte{1};
+    require(!ShaderDiskCache::RebuildsKey(compute.request, otherSubgroup), "a key with other trailing fields is rebuilt");
+}
+
+std::vector<std::byte> entryFile(std::span<const std::byte> key) {
+    std::vector<std::byte> file;
+    require(ReadWholeFile(ShaderDiskCache::EntryDirectory() / ShaderDiskCache::EntryName(key), file), "no entry file " + ShaderDiskCache::EntryName(key));
+    return file;
+}
+
+void requireTranslatedLikeTitle(const RecompileRequest& request, std::uint64_t planAddress, const std::string& what) {
+    ShaderDiskCache::Flush();
+    const auto translated = TranslateForCache(request, planAddress, CacheTranslationMode::Compare);
+    require(translated.refused == nullptr && !translated.entry.empty(), what + ": nothing was translated");
+    require(translated.entry == entryFile(translated.key), what + ": the variant entry differs from the one the title wrote");
+    require(!translated.planWithheld && !translated.planEntry.empty(), what + ": no plan was translated");
+    require(translated.planEntry == entryFile(translated.planKey), what + ": the plan entry differs from the one the title wrote");
+}
+
+int runRetranslate() {
+    verifyRequestRebuild();
+    const auto directory = std::filesystem::temp_directory_path() / ("aps5-retranslate-" + std::to_string(std::random_device{}()));
+    std::filesystem::remove_all(directory);
+    setEnvironment("ANYPS5_NO_SHADER_CACHE", "0");
+    setPathEnvironment("ANYPS5_SHADER_CACHE_DIR", directory);
+    require(ShaderDiskCache::Enabled(), "the disk cache is not enabled");
+
+    // The title translates a compute and a fragment program at first use; the offline translation of
+    // the same requests gives the same bytes.
+    ComputeRequest compute(true);
+    static_cast<void>(Recompile(compute.request));
+    requireTranslatedLikeTitle(compute.request, compute.request.shader.codeAddress, "a compute program");
+    ExportRequest fragment;
+    static_cast<void>(Recompile(fragment.request));
+    requireTranslatedLikeTitle(fragment.request, fragment.request.shader.codeAddress, "a fragment program");
+    // A second layout prepared as a layout pair, from the interface program of the first.
+    ExportRequest paired;
+    paired.request.layout.pushConstantSizeBytes = 64u;
+    ShaderPreparationContext preparation;
+    ExportRequest first;
+    static_cast<void>(PrepareShader(first.request, &preparation));
+    static_cast<void>(PrepareShader(paired.request, &preparation));
+    requireTranslatedLikeTitle(paired.request, first.request.shader.codeAddress, "a fragment layout prepared as a layout pair");
+
+    // The same code at a second address: its plan was built for the first requester and its
+    // variant for another layout is compiled from a program at its own address.
+    ComputeRequest planner(true);
+    planner.code.push_back(0xbf800000u);
+    planner.request.shader.code = planner.code;
+    static_cast<void>(ResolveSource(planner.request));
+    ComputeRequest moved(true);
+    moved.code = planner.code;
+    moved.request.shader.code = moved.code;
+    moved.request.shader.codeAddress = planner.request.shader.codeAddress + 0x4000u;
+    moved.request.layout.pushConstantSizeBytes = 64u;
+    const auto preparedBefore = AddressPreparations();
+    static_cast<void>(Recompile(moved.request));
+    require(AddressPreparations() == preparedBefore + 1u, "the program kept for the plan's first requester was compiled for a request at another address");
+    requireTranslatedLikeTitle(moved.request, planner.request.shader.codeAddress, "a variant at a second address of a program whose plan another address built");
+    ShaderDiskCache::Flush();
+    CompiledVariant loaded;
+    std::vector<std::byte> movedKey;
+    ShaderDiskCache::BuildKey(moved.request, HostSubgroupSizeOf(moved.request), movedKey);
+    require(ShaderDiskCache::Load(movedKey, loaded) && loaded.info.shaderHash == moved.request.shader.codeAddress, "the variant at the second address does not carry its own address");
+
+    // The plan is withheld when its address is not known.
+    const auto withheld = TranslateForCache(compute.request, 0u, CacheTranslationMode::Compare);
+    require(withheld.planWithheld && withheld.planEntry.empty() && !withheld.entry.empty(), "a plan was translated without its address");
+    ShaderDiskCache::Shutdown();
+    removeCacheDirectory(directory);
+    std::cout << "requests rebuild from their keys for every stage the keys hold, the key layout is pinned, and offline translation writes the title's bytes\n";
+    return 0;
+}
+
+int runRetranslateWrite() {
+    const auto directory = std::filesystem::temp_directory_path() / ("aps5-retranslate-write-" + std::to_string(std::random_device{}()));
+    std::filesystem::remove_all(directory);
+    setEnvironment("ANYPS5_NO_SHADER_CACHE", "0");
+    setPathEnvironment("ANYPS5_SHADER_CACHE_DIR", directory);
+    require(ShaderDiskCache::Enabled(), "the disk cache is not enabled");
+    ComputeRequest compute(true);
+    ExportRequest fragment;
+    const auto before = ShaderDiskCache::Totals();
+    for (const auto* request : {&compute.request, &fragment.request}) {
+        const auto written = TranslateForCache(*request, request->shader.codeAddress, CacheTranslationMode::Write);
+        require(written.refused == nullptr && !written.present && !written.planPresent && written.entryBytes != 0u && written.planBytes != 0u && written.entry.empty(), "an offline translation was not written or kept its bytes");
+        require(ShaderDiskCache::Contains(written.key) && ShaderDiskCache::Contains(written.planKey), "an offline translation's entries are not in the cache");
+        const auto again = TranslateForCache(*request, request->shader.codeAddress, CacheTranslationMode::Write);
+        require(again.present && again.planPresent && again.entryBytes == 0u, "an entry already in the cache was translated again");
+    }
+    const auto after = ShaderDiskCache::Totals();
+    require(after.writes == before.writes + 2u && after.planWrites == before.planWrites + 2u, "the offline writes were not counted");
+    const auto compiledCompute = Recompile(compute.request);
+    const auto compiledFragment = Recompile(fragment.request);
+    const auto loaded = ShaderDiskCache::Totals();
+    require(loaded.hits == after.hits + 2u && loaded.misses == after.misses && loaded.planHits >= after.planHits + 2u && loaded.writes == after.writes, "the title translated what the offline pass had written (hits " + std::to_string(loaded.hits - after.hits) + ", misses " + std::to_string(loaded.misses - after.misses) + ")");
+    ComputeRequest uncached(false);
+    requireSameResult(Recompile(uncached.request), compiledCompute, "an offline-translated compute entry against a fresh translation");
+    ShaderDiskCache::Shutdown();
+    removeCacheDirectory(directory);
+    std::cout << "offline translation writes entries the title loads\n";
+    return 0;
+}
+
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--housekeeping-safety") {
@@ -4370,6 +4686,8 @@ int main(int argc, char** argv) {
         if (argc == 3 && std::string_view(argv[1]) == "--record-null-slot-uses") return recordNullSlotUses(ArgumentPath(argv, 2));
         if (argc == 3 && std::string_view(argv[1]) == "--materialize-null-slot-uses") return materializeNullSlotUses(ArgumentPath(argv, 2));
         if (argc == 2 && std::string_view(argv[1]) == "--key-parsers") return runKeyParsers();
+        if (argc == 2 && std::string_view(argv[1]) == "--retranslate") return runRetranslate();
+        if (argc == 2 && std::string_view(argv[1]) == "--retranslate-write") return runRetranslateWrite();
         if (argc == 2 && std::string_view(argv[1]) == "--foreign-formats") return runForeignFormats();
         if (argc == 2 && std::string_view(argv[1]).starts_with("--load-plan")) return runPlanLoadingProcess(argv[1]);
         if (argc == 3 && std::string_view(argv[1]) == "--entry-name") return computeEntryName() == argv[2] ? 0 : 1;

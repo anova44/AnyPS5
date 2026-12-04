@@ -1245,6 +1245,70 @@ struct BarycentricTessellationShaders {
 
 [[nodiscard]] BarycentricTessellationShaders BuildBarycentricTessellationShaders(const RecompileResult& vertex, const RecompileResult& fragment, const SpirvTarget& target, std::uint32_t maxFragmentInputComponents, std::uint32_t provokingVertex);
 
+// A variant the shader disk cache stored after translating it (a miss) or loaded (a hit), reported
+// to an observer installed by the driver, which records the request so agc_compute_precompile can
+// translate it again under a later source version. The observer runs on the translating thread
+// with the program's source lock held; it must not throw, translate or block.
+struct TranslationEvent {
+    const RecompileRequest* request = nullptr;
+    std::span<const std::byte> diskKey;
+    // The code address the stored or loaded entry carries (CompiledShaderInfo::shaderHash): the
+    // request's own on a miss; on a hit, the address of the request that translated it.
+    std::uint64_t entryAddress = 0;
+    // The resource plan's address in this process, 0 when plans are not kept on disk.
+    std::uint64_t planAddress = 0;
+    std::uint64_t variantId = 0;
+    bool hit = false;
+};
+using TranslationObserver = void (*)(const TranslationEvent&) noexcept;
+void SetTranslationObserver(TranslationObserver observer) noexcept;
+
+enum class CacheTranslationMode {
+    // Translate unless the entry is present, write the variant entry and (unless present) the plan
+    // entry, and keep nothing.
+    Write,
+    // Translate and return the bytes the entries would hold, writing nothing.
+    Compare,
+};
+
+struct CacheTranslation {
+    std::vector<std::byte> key;
+    std::vector<std::byte> entry;
+    std::vector<std::byte> planKey;
+    std::vector<std::byte> planEntry;
+    std::uint64_t spirvWords = 0;
+    std::uint64_t entryBytes = 0;
+    std::uint64_t planBytes = 0;
+    bool present = false;
+    bool planPresent = false;
+    // No plan was written: the plan address is unknown (0), plans are off, or the plan key at the
+    // plan address differs from the variant's (an address-listed switch).
+    bool planWithheld = false;
+    // Why nothing was translated; null when translated (or present).
+    const char* refused = nullptr;
+};
+
+// Translates `request` (its code address is the entry's) into the shader disk cache of this source
+// version without keeping anything: the resource plan is built at `planAddress`, the variant from a
+// program prepared at the request's own address, and the entries are written as the title would
+// write them, without reading them back. Requests carrying runtime NaN-speculation state are
+// refused. Safe to call from several threads at once.
+[[nodiscard]] CacheTranslation TranslateForCache(const RecompileRequest& request, std::uint64_t planAddress, CacheTranslationMode mode);
+
+struct VerifiedShaderCacheHits {
+    std::uint64_t checked = 0;
+    std::uint64_t mismatches = 0;
+    std::uint64_t plansChecked = 0;
+    std::uint64_t planMismatches = 0;
+    std::uint64_t failures = 0;
+};
+[[nodiscard]] VerifiedShaderCacheHits VerifiedHits();
+// Variants whose program was prepared again because the source's kept program was at another
+// code address.
+[[nodiscard]] std::uint64_t AddressPreparations();
+// The host subgroup width a request is laid out for, as the shader disk cache keys it.
+[[nodiscard]] std::uint32_t HostSubgroupSizeOf(const RecompileRequest& request);
+
 }
 
 #endif

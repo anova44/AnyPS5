@@ -17,6 +17,7 @@
 #include "FragmentOutputSpecialization.hpp"
 #include "SpirvBackend/SpirvSpecialization.hpp"
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
+#include "ShaderCacheDirectory.hpp"
 #include "ShaderDiskCache.hpp"
 #include <list>
 #include <functional>
@@ -829,7 +830,9 @@ std::shared_ptr<SourceEntry> getSource(const RecompileRequest& request, ShaderPr
                         source->planKey = planKey;
                         source->planShaderHash = request.shader.codeAddress;
                     }
-                    ShaderDiskCache::StorePlan(std::move(planKey), source->plan);
+                    // A plan rebuilt after eviction is stored with its first builder's address, as
+                    // when it was first built, not with this requester's.
+                    ShaderDiskCache::StorePlan(std::move(planKey), source->plan, source->planShaderHash);
                 }
             }
             holdPlan(*source);
@@ -2426,11 +2429,29 @@ std::optional<MeshBarycentricLayout> MeshBarycentricLayoutOf(const RecompileResu
     return layout;
 }
 
+namespace {
+
+std::atomic<std::uint64_t> addressPreparations{0};
+
+// A variant is compiled only from a program prepared at its own code address. The program kept from
+// building the resource plan belongs to whichever request reached the source first, and a program
+// carries its address into the variant (CompiledShaderInfo, and the constants a loop-guarded program
+// reports), so reusing it for a request at another address would make the entry depend on the order
+// the requests came in.
+void dropProgramAtOtherAddress(SourceEntry& source, const RecompileRequest& request) {
+    if (source.program == nullptr || source.program->Resources().shaderHash == request.shader.codeAddress) return;
+    source.program.reset();
+    addressPreparations.fetch_add(1, std::memory_order_relaxed);
+}
+
+}
+
 struct PreparedInterface {
     static CompiledVariant Compile(SourceEntry& source, const RecompileRequest& request, ShaderPreparationContext& preparation, std::exception_ptr* emissionFailure) {
         if (preparation.interfaceSource.get() != &source || preparation.interfaceProgram->Resources().shaderHash != request.shader.codeAddress) {
             preparation.interfaceSource.reset();
             preparation.interfaceProgram.reset();
+            dropProgramAtOtherAddress(source, request);
             auto program = source.program != nullptr ? std::move(source.program) : std::make_unique<IrProgram>(PrepareResourceProgram(request, &preparation));
             recordEmissionFailure(emissionFailure, [&] { prepareInterface(request, *program); });
             preparation.interfaceSource = source.shared_from_this();
@@ -2467,20 +2488,21 @@ void NoteFailureOnce() {
 }
 
 struct CompileTimer {
+    ShaderStage stage;
     std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
-    CompileTimer() = default;
+    explicit CompileTimer(ShaderStage stage) : stage(stage) {}
     CompileTimer(const CompileTimer&) = delete;
     CompileTimer& operator=(const CompileTimer&) = delete;
     ~CompileTimer() {
-        if (const auto* sink = Diagnostics(); sink != nullptr && sink->compileTime != nullptr) {
-            sink->compileTime(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
-        }
+        const auto nanoseconds = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count();
+        ShaderDiskCache::NoteCompileTime(stage, static_cast<std::uint64_t>(nanoseconds));
+        if (const auto* sink = Diagnostics(); sink != nullptr && sink->compileTime != nullptr) sink->compileTime(nanoseconds);
     }
 };
 
 template <typename Compile>
-auto CountedCompile(Compile&& compile) {
-    const CompileTimer timer;
+auto CountedCompile(ShaderStage stage, Compile&& compile) {
+    const CompileTimer timer(stage);
     try {
         auto result = compile();
         NoteShader(0);
@@ -2491,6 +2513,93 @@ auto CountedCompile(Compile&& compile) {
         NoteFailureOnce();
         throw;
     }
+}
+
+std::atomic<TranslationObserver> translationObserver{nullptr};
+
+void observeTranslation(const RecompileRequest& request, std::span<const std::byte> diskKey, const CompiledVariant& variant, const SourceEntry& source, bool hit) noexcept {
+    const auto observer = translationObserver.load(std::memory_order_acquire);
+    if (observer == nullptr) return;
+    TranslationEvent event;
+    event.request = &request;
+    event.diskKey = diskKey;
+    event.entryAddress = variant.info.shaderHash;
+    event.planAddress = source.planKey.empty() ? 0u : source.planShaderHash;
+    event.variantId = variant.artifact.variantId;
+    event.hit = hit;
+    observer(event);
+}
+
+// APS5_VERIFY_SHADER_CACHE_HITS=N translates every N-th disk hit again at the entry's code address
+// and compares the entry's bytes, and the plan's bytes when the plan came from disk, with what this
+// process would write. Nothing is stored; a mismatch uses the new translation.
+std::uint64_t VerifyShaderCacheHits() {
+    static const std::uint64_t every = [] {
+        const char* value = std::getenv("APS5_VERIFY_SHADER_CACHE_HITS");
+        return value != nullptr && *value != '\0' ? static_cast<std::uint64_t>(std::strtoull(value, nullptr, 10)) : std::uint64_t{0};
+    }();
+    return every;
+}
+
+struct HitVerification {
+    std::atomic<std::uint64_t> seen{0};
+    std::atomic<std::uint64_t> checked{0};
+    std::atomic<std::uint64_t> mismatches{0};
+    std::atomic<std::uint64_t> plansChecked{0};
+    std::atomic<std::uint64_t> planMismatches{0};
+    std::atomic<std::uint64_t> failures{0};
+};
+
+HitVerification& hitVerification() {
+    static HitVerification counts;
+    return counts;
+}
+
+bool sameBytes(std::span<const std::byte> left, std::span<const std::byte> right) {
+    return left.size() == right.size() && std::equal(left.begin(), left.end(), right.begin());
+}
+
+std::optional<CompiledVariant> verifyHit(const SourceEntry& source, const RecompileRequest& request, std::span<const std::byte> diskKey, const CompiledVariant& loaded) {
+    const auto every = VerifyShaderCacheHits();
+    auto& counts = hitVerification();
+    if (every == 0u || counts.seen.fetch_add(1, std::memory_order_relaxed) % every != 0u) return std::nullopt;
+    const auto stored = ShaderDiskCache::ReadEntryFile(diskKey);
+    if (!stored.has_value()) return std::nullopt;
+    auto at = request;
+    at.shader.codeAddress = loaded.info.shaderHash;
+    std::optional<CompiledVariant> fresh;
+    try {
+        fresh = compileVariant(at, PrepareResourceProgram(at));
+        fresh->layout = request.layout;
+    } catch (const std::exception& error) {
+        if (counts.failures.fetch_add(1, std::memory_order_relaxed) < 20u) std::fprintf(stderr, "[shader-disk-cache] verify could not translate stage %u at 0x%llx: %s\n", static_cast<unsigned>(request.shader.stage), static_cast<unsigned long long>(at.shader.codeAddress), error.what());
+        return std::nullopt;
+    }
+    counts.checked.fetch_add(1, std::memory_order_relaxed);
+    const auto bytes = ShaderDiskCache::EncodeEntry(diskKey, *fresh);
+    const bool same = sameBytes(bytes, *stored);
+    if (!same) {
+        const auto count = counts.mismatches.fetch_add(1, std::memory_order_relaxed);
+        if (count < 20u) std::fprintf(stderr, "[shader-disk-cache] verify mismatch: stage %u at 0x%llx, entry %s, %zu stored bytes (hash %016llx) against %zu translated (hash %016llx)\n", static_cast<unsigned>(request.shader.stage), static_cast<unsigned long long>(at.shader.codeAddress), ShaderDiskCache::EntryName(diskKey).c_str(), stored->size(), static_cast<unsigned long long>(HashBytes(*stored)), bytes.size(), static_cast<unsigned long long>(HashBytes(bytes)));
+    }
+    if (!source.planKey.empty() && source.planShaderHash != 0u) {
+        if (const auto storedPlan = ShaderDiskCache::ReadEntryFile(source.planKey)) {
+            auto planRequest = request;
+            planRequest.shader.codeAddress = source.planShaderHash;
+            try {
+                const ResourceProgram resource(planRequest);
+                counts.plansChecked.fetch_add(1, std::memory_order_relaxed);
+                if (!sameBytes(ShaderDiskCache::EncodePlanEntry(source.planKey, *resource.plan), *storedPlan)) {
+                    const auto count = counts.planMismatches.fetch_add(1, std::memory_order_relaxed);
+                    if (count < 20u) std::fprintf(stderr, "[shader-disk-cache] verify mismatch: resource plan of stage %u at 0x%llx, entry %s\n", static_cast<unsigned>(request.shader.stage), static_cast<unsigned long long>(planRequest.shader.codeAddress), ShaderDiskCache::EntryName(source.planKey).c_str());
+                }
+            } catch (const std::exception&) {
+                counts.failures.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+    if (same) return std::nullopt;
+    return fresh;
 }
 
 std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source, const RecompileRequest& request, bool& cacheHit, ShaderPreparationContext* preparation = nullptr) {
@@ -2514,6 +2623,7 @@ std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source,
         CompiledVariant loaded;
         if (ShaderDiskCache::Load(diskKey, loaded)) {
             loaded.layout = request.layout;
+            if (auto fresh = verifyHit(source, request, diskKey, loaded)) loaded = std::move(*fresh);
             if (loaded.artifact.bindlessHeap) ResourceMaterializer::RegisterBindlessInterfaces(loaded.info.info, loaded.info.stage);
             loaded.artifact.variantId = nextVariantId();
             ShaderDiskCache::ReleaseMapped(loaded.artifact.spirv);
@@ -2523,6 +2633,7 @@ std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source,
                 source.nanSpeculated = true;
                 MarkNanSpeculationApplied(request.shader.codeAddress);
             }
+            observeTranslation(request, diskKey, *variant, source, true);
         }
     }
     if (variant == nullptr) {
@@ -2530,10 +2641,11 @@ std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source,
         std::exception_ptr emissionFailure;
         try {
             auto compiled = [&] {
-                if (layoutPair && preparation != nullptr) return CountedCompile([&] { return PreparedInterface::Compile(source, request, *preparation, &emissionFailure); });
+                if (layoutPair && preparation != nullptr) return CountedCompile(request.shader.stage, [&] { return PreparedInterface::Compile(source, request, *preparation, &emissionFailure); });
+                dropProgramAtOtherAddress(source, request);
                 auto program = source.program != nullptr ? std::move(*source.program) : PrepareResourceProgram(request, preparation);
                 source.program.reset();
-                return CountedCompile([&] { return compileVariant(request, std::move(program), &emissionFailure); });
+                return CountedCompile(request.shader.stage, [&] { return compileVariant(request, std::move(program), &emissionFailure); });
             }();
             variant = std::make_shared<const CompiledVariant>(std::move(compiled));
         } catch (...) {
@@ -2543,7 +2655,8 @@ std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source,
         if (NanSpeculationApplied(request.shader.codeAddress)) source.nanSpeculated = true;
         if (disk) {
             if (auto persisted = ShaderDiskCache::Persist(diskKey, *variant)) variant = std::move(persisted);
-            else ShaderDiskCache::Store(std::move(diskKey), variant);
+            else ShaderDiskCache::Store(diskKey, variant);
+            observeTranslation(request, diskKey, *variant, source, false);
         }
     }
     source.program.reset();
@@ -2573,7 +2686,7 @@ RecompileResult recompileOnce(const RecompileRequest& request) {
         auto program = PrepareResourceProgram(request);
         const auto plan = materializer.ExtractPlan(program);
         materializer.Materialize(plan, runtime, snapshot);
-        const auto variant = CountedCompile([&] { return compileVariant(request, std::move(program)); });
+        const auto variant = CountedCompile(request.shader.stage, [&] { return compileVariant(request, std::move(program)); });
         return materializeResult(variant, request, snapshot);
     }
     const auto source = getSource(request);
@@ -3374,7 +3487,7 @@ std::shared_ptr<const RecompileResult> materializeMemoized(SourceEntry& source, 
 std::shared_ptr<const RecompileResult> RecompileImpl(const RecompileRequest& request, const ResourceCapture& capture, bool* memoHit) {
     if (!request.useCache || capture.source == nullptr) {
         auto program = PrepareResourceProgram(request);
-        const auto variant = CountedCompile([&] { return compileVariant(request, std::move(program)); });
+        const auto variant = CountedCompile(request.shader.stage, [&] { return compileVariant(request, std::move(program)); });
         return std::make_shared<const RecompileResult>(materializeResult(variant, request, capture.snapshot));
     }
     if (!ResultMemo()) return std::make_shared<const RecompileResult>(materializeVariant(*capture.source, request, capture.snapshot));
@@ -3878,7 +3991,7 @@ std::shared_ptr<const RecompileResult> Recompile(const RecompileRequest& request
             request, [&] { return RecompileImpl(request, capture, memoHit); },
             [&] {
                 auto program = PrepareResourceProgram(request);
-                const auto variant = CountedCompile([&] { return compileVariant(request, std::move(program)); });
+                const auto variant = CountedCompile(request.shader.stage, [&] { return compileVariant(request, std::move(program)); });
                 return std::make_shared<const RecompileResult>(materializeResult(variant, request, capture.snapshot));
             });
     });
@@ -3979,6 +4092,88 @@ std::uint64_t ResourcePlanBytes(const IrResourcePlan& plan) {
 ResourcePlanCounters ResourcePlanTotals() {
     auto& plans = resourcePlans();
     return {plans.heldBytes.load(std::memory_order_relaxed), plans.heldPlans.load(std::memory_order_relaxed), plans.evictions.load(std::memory_order_relaxed), plans.reloads.load(std::memory_order_relaxed)};
+}
+
+
+void SetTranslationObserver(TranslationObserver observer) noexcept {
+    translationObserver.store(observer, std::memory_order_release);
+}
+
+VerifiedShaderCacheHits VerifiedHits() {
+    const auto& counts = hitVerification();
+    return {counts.checked.load(std::memory_order_relaxed), counts.mismatches.load(std::memory_order_relaxed), counts.plansChecked.load(std::memory_order_relaxed), counts.planMismatches.load(std::memory_order_relaxed), counts.failures.load(std::memory_order_relaxed)};
+}
+
+std::uint32_t HostSubgroupSizeOf(const RecompileRequest& request) {
+    return HostSubgroupSize(request);
+}
+
+std::uint64_t AddressPreparations() {
+    return addressPreparations.load(std::memory_order_relaxed);
+}
+
+CacheTranslation TranslateForCache(const RecompileRequest& request, std::uint64_t planAddress, CacheTranslationMode mode) {
+    CacheTranslation result;
+    if (!ShaderDiskCache::Enabled() || DebugProbeActive()) {
+        result.refused = "the shader disk cache is off";
+        return result;
+    }
+    // The NaN-suppression marker comes from a runtime failure registry, not from the request.
+    if (NanSpeculationSuppressed(request.shader.codeAddress)) {
+        result.refused = "runtime state";
+        return result;
+    }
+    const bool write = mode == CacheTranslationMode::Write;
+    const auto hostSubgroupSize = HostSubgroupSize(request);
+    ShaderDiskCache::BuildKey(request, hostSubgroupSize, result.key);
+    result.present = write && ShaderDiskCache::Contains(result.key);
+    std::optional<ResourceProgram> planned;
+    if (planAddress == 0u || !diskPlans()) {
+        result.planWithheld = true;
+    } else {
+        auto planRequest = request;
+        planRequest.shader.codeAddress = planAddress;
+        std::vector<std::byte> variantPlanKey;
+        ShaderDiskCache::BuildPlanKey(request, hostSubgroupSize, variantPlanKey);
+        ShaderDiskCache::BuildPlanKey(planRequest, HostSubgroupSize(planRequest), result.planKey);
+        if (!sameBytes(variantPlanKey, result.planKey)) {
+            result.planWithheld = true;
+            result.planKey.clear();
+        } else if (write && ShaderDiskCache::Contains(result.planKey)) {
+            result.planPresent = true;
+        } else {
+            // As getSource builds it for the program's first requester: the program is kept for
+            // that requester's variant.
+            planned.emplace(planRequest);
+            result.planEntry = ShaderDiskCache::EncodePlanEntry(result.planKey, *planned->plan);
+            if (result.planEntry.empty()) throw std::runtime_error("TranslateForCache: the resource plan does not encode");
+            result.planBytes = result.planEntry.size();
+            if (planAddress != request.shader.codeAddress) planned.reset();
+        }
+    }
+    if (!result.present) {
+        auto program = [&] {
+            if (planned.has_value() && planned->program != nullptr) {
+                planned->program->ReleaseUseArena();
+                return std::move(*planned->program);
+            }
+            return PrepareResourceProgram(request);
+        }();
+        planned.reset();
+        const CompileTimer timer(request.shader.stage);
+        auto variant = compileVariant(request, std::move(program));
+        variant.layout = request.layout;
+        result.spirvWords = variant.artifact.spirv.size();
+        result.entry = ShaderDiskCache::EncodeEntry(result.key, variant);
+        result.entryBytes = result.entry.size();
+    }
+    if (write) {
+        if (!result.entry.empty() && !ShaderDiskCache::WriteEntryFile(result.key, result.entry, ShaderDiskCache::EntryKind::Variant)) throw std::runtime_error("TranslateForCache: cannot write " + ShaderDiskCache::EntryName(result.key));
+        if (!result.planEntry.empty() && !ShaderDiskCache::WriteEntryFile(result.planKey, result.planEntry, ShaderDiskCache::EntryKind::Plan)) throw std::runtime_error("TranslateForCache: cannot write " + ShaderDiskCache::EntryName(result.planKey));
+        std::vector<std::byte>().swap(result.entry);
+        std::vector<std::byte>().swap(result.planEntry);
+    }
+    return result;
 }
 
 }
