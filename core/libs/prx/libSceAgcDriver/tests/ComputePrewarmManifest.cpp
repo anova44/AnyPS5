@@ -150,6 +150,21 @@ void Retention(const std::filesystem::path& directory) {
     Require(left == std::set<std::uint64_t>{20u, 12u, 15u} && kept.validBytes == kept.fileBytes, "compaction did not keep the current version and the two newest others");
     Require(Append(path, std::vector<Record>{Encode(SamplePipeline(20u, 2u))}) && Read(path).pipelines.size() == kept.pipelines.size() + 1u, "an append after compaction was lost");
     std::puts("manifest retention: compaction keeps the current version and the newest others");
+
+    // A file holding only the versions compaction keeps is neither rewritten nor changed.
+    const auto full = directory / "full.manifest";
+    std::vector<Record> fullRecords;
+    for (const auto version : {11u, 12u, 13u, 20u}) fullRecords.push_back(Encode(SamplePipeline(version, version)));
+    WriteBytes(full, Framed(fullRecords));
+    std::vector<std::byte> before;
+    Require(ShaderRecompiler::ReadWholeFile(full, before), "cannot read the full manifest");
+    std::error_code error;
+    const auto written = std::filesystem::last_write_time(full, error);
+    Require(!Compact(full, 20u, 3u), "a compaction that keeps every version reported a rewrite");
+    std::vector<std::byte> after;
+    Require(ShaderRecompiler::ReadWholeFile(full, after) && after == before && std::filesystem::last_write_time(full, error) == written, "a compaction that keeps every version rewrote the file");
+    Require(Compact(full, 20u, 2u) && Read(full).pipelines.size() == 3u, "a compaction that drops the oldest version did not rewrite the file");
+    std::puts("manifest retention: a file of only kept versions is not rewritten");
 }
 
 void Milestones(const std::filesystem::path& directory) {
