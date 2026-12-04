@@ -87,6 +87,10 @@ public:
     explicit VulkanDevice(CompileOnly);
     struct Precompile {};
     explicit VulkanDevice(Precompile);
+    // agc_compute_precompile's translation pass: a precompile device whose driver pipeline cache
+    // is neither loaded nor saved, since the pass builds no pipeline.
+    struct Retranslate {};
+    explicit VulkanDevice(Retranslate);
     ComputePipelineReplayResult ReplayComputePipeline(const ComputePipelineCapture& capture, std::span<const std::byte> initialCache = {});
     // Builds the pipeline of a journaled compute result ahead of its first dispatch (the journal
     // replay's hook, on its threads): false when the device already holds a pipeline for the module.
@@ -139,6 +143,7 @@ public:
     std::uint64_t StorageBufferRangeLimit() const;
     std::uint64_t DeviceLocalBytes() const;
     std::uint32_t VendorId() const;
+    std::uint32_t PhysicalDeviceId() const;
     ShaderRecompiler::SpirvTarget ComputeTarget(std::uint32_t waveSize) const;
     bool ComputeFullSubgroups() const;
     // Distinguishes this device from every earlier one in the process (a memo keyed by the device
@@ -479,7 +484,7 @@ private:
     static constexpr std::uint32_t SplitSelectWords = SplitSelectArgumentWords + 4u * (SplitSelectMaxTargets + 1u);
     void recordSplitSelect(const Graphics::Context& context, VkCommandBuffer commands, VkDescriptorSet stateSet, const SplitSlice& slice, std::uint64_t listBase);
     std::optional<SplitSlice> splitSlice;
-    VulkanDevice(const PresentationWindow* window, bool compileOnly, bool precompile);
+    VulkanDevice(const PresentationWindow* window, bool compileOnly, bool precompile, bool pipelineCacheFile = true);
     friend struct VulkanDeviceTestAccess;
     std::pair<VkBuffer, std::uint64_t> scratchPoolHeader(const ShaderRecompiler::RecompileResult& shader) const;
     int writeLabelOnGpu(std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t stamp, std::uint32_t queue, bool reapFirst);

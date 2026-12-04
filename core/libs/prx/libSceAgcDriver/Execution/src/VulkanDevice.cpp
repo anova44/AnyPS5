@@ -76,6 +76,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureService.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureCache.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineCache.hpp"
+#include "prx/libSceAgcDriver/Execution/include/TranslationRecorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
@@ -1645,7 +1646,9 @@ VulkanDevice::VulkanDevice(CompileOnly) : VulkanDevice(nullptr, true, false) {}
 
 VulkanDevice::VulkanDevice(Precompile) : VulkanDevice(nullptr, false, true) {}
 
-VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, bool precompile) : state(std::make_unique<State>()), serial([] { static std::atomic<std::uint64_t> serials{0}; return serials.fetch_add(1, std::memory_order_relaxed) + 1; }()) {
+VulkanDevice::VulkanDevice(Retranslate) : VulkanDevice(nullptr, false, true, false) {}
+
+VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, bool precompile, bool pipelineCacheFile) : state(std::make_unique<State>()), serial([] { static std::atomic<std::uint64_t> serials{0}; return serials.fetch_add(1, std::memory_order_relaxed) + 1; }()) {
     state->compileOnly = compileOnly;
     state->precompile = precompile;
     const bool hostReport = !compileOnly && ParseHostReportSetting(std::getenv("ANYPS5_HOST_REPORT"));
@@ -3048,7 +3051,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, b
         std::memset(words.data(), 0, words.size());
     }
     static const bool headlessPipelineCache = std::getenv("APS5_HEADLESS_PIPELINE_CACHE") != nullptr;
-    state->pipelineCache = std::make_unique<Graphics::PipelineCache>(graphicsContext(), state->properties, window != nullptr || compileOnly || headlessPipelineCache || state->precompile);
+    state->pipelineCache = std::make_unique<Graphics::PipelineCache>(graphicsContext(), state->properties, window != nullptr || compileOnly || headlessPipelineCache || state->precompile, pipelineCacheFile);
     if (state->pipelineBinaries) {
         const auto path = Graphics::PipelineBinaries::DefaultPath();
         if (path.empty()) {
@@ -3238,6 +3241,7 @@ void VulkanDevice::startJournalReplay() {
     if (!state->journalReplayPending.exchange(false, std::memory_order_acq_rel)) return;
     state->journalReplay = Graphics::StartPipelineJournalReplay(graphicsContext(), Graphics::PipelineJournalDeviceFingerprint(state->properties), {[this](const ShaderRecompiler::RecompileResult& shader, bool pushConstants) { return ReplayComputePipeline(shader, pushConstants); }});
     state->prewarm = ComputePrewarm::Start(*this);
+    TranslationRecorder::Start(*this);
 }
 
 VulkanDevice::~VulkanDevice() = default;
@@ -5484,6 +5488,10 @@ void VulkanDevice::BindlessPresentWait() {
 
 std::string VulkanDevice::DeviceName() const {
     return state->properties.deviceName;
+}
+
+std::uint32_t VulkanDevice::PhysicalDeviceId() const {
+    return state->properties.deviceID;
 }
 
 std::string VulkanDevice::DriverInfo() const {

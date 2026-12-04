@@ -492,6 +492,9 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/VulkanDevice.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/ComputePrewarm.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/ComputePrewarmImport.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Retranslate.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/TranslationRecorder.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/TranslationRecorderDevice.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Float16NanProbe.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/FloatFlushProbe.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/FloatProbeTolerance.cpp
@@ -520,6 +523,7 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/PipelineCache.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/PipelineJournal.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/ComputePrewarmManifest.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/TranslationRequestStore.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/PipelineBinaryPack.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/PipelineBinaryStore.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/RuntimeSwitches.cpp

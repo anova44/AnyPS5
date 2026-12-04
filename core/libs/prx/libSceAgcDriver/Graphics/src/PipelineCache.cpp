@@ -110,9 +110,9 @@ HostMemory HostMemoryNow() {
     return {};
 }
 
-PipelineCache::PipelineCache(const Context& context, const VkPhysicalDeviceProperties& properties, bool loadFromFile) : context(context), properties(properties) {
+PipelineCache::PipelineCache(const Context& context, const VkPhysicalDeviceProperties& properties, bool loadFromFile, bool persistent) : context(context), properties(properties) {
     static_assert(sizeof(FileHeader) == 24);
-    const auto directory = ShaderRecompiler::ShaderCacheDirectory();
+    const auto directory = persistent ? ShaderRecompiler::ShaderCacheDirectory() : std::filesystem::path();
     if (!directory.empty()) {
         std::string uuid;
         for (const auto byte : properties.pipelineCacheUUID) {
