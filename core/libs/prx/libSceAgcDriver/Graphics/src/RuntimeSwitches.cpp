@@ -50,6 +50,8 @@ constexpr std::array<const char*, SwitchCount> SwitchNames{
     "APS5_VERIFY_HEAP_RUN_BATCH",
     "APS5_NO_LOCKFREE_DRAW_RECORDS",
     "APS5_VERIFY_DRAW_RECORDS",
+    "APS5_NO_CHANGED_HEAP_RUNS",
+    "APS5_VERIFY_CHANGED_HEAP_RUNS",
 };
 
 struct SwitchValues {
@@ -88,6 +90,8 @@ struct SwitchValues {
             std::getenv("APS5_VERIFY_HEAP_RUN_BATCH") != nullptr,
             std::getenv("APS5_NO_LOCKFREE_DRAW_RECORDS") != nullptr,
             std::getenv("APS5_VERIFY_DRAW_RECORDS") != nullptr,
+            std::getenv("APS5_NO_CHANGED_HEAP_RUNS") != nullptr,
+            std::getenv("APS5_VERIFY_CHANGED_HEAP_RUNS") != nullptr,
         };
         for (std::size_t index = 0; index < SwitchCount; ++index) set[index].store(environment[index], std::memory_order_relaxed);
     }

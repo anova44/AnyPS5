@@ -334,6 +334,10 @@ struct MirrorStats {
     std::uint64_t heapRunsFlagged = 0;
     std::uint64_t heapRunsVerified = 0;
     std::uint64_t heapRunVerifyRaces = 0;
+    std::uint64_t heapRunsSkipped = 0;
+    std::uint64_t heapRunWatchFull = 0;
+    std::uint64_t heapRunWatchVerified = 0;
+    std::uint64_t heapRunWatchRaces = 0;
 };
 MirrorStats MirrorCounters();
 struct AddressStoreStats {
