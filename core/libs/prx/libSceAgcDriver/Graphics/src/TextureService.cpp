@@ -1645,9 +1645,20 @@ void TextureService::drainNotices() {
             if (entry == entries.end() || entry->second.dirty) continue;
             const auto& resolution = entry->second.resolution;
             const auto bytes = static_cast<std::size_t>(resolution.bytes);
-            if ((entry->second.swept || memory->Armed(resolution.address, bytes)) && memory->Unchanged(resolution.address, bytes, resolution.generation) && resolver->Current(resolution)) {
+            const bool noticed = entry->second.swept || memory->Armed(resolution.address, bytes);
+            if (noticed && memory->Unchanged(resolution.address, bytes, resolution.generation) && resolver->Current(resolution)) {
                 ++totals.noticesFiltered;
                 continue;
+            }
+            if (options.lateLines) {
+                if (!resolver->Current(resolution)) {
+                    ++totals.dirtiedReleased;
+                } else if (noticed) {
+                    ++totals.dirtiedWritten;
+                } else {
+                    ++totals.dirtiedOpened;
+                    if (memory->Unchanged(resolution.address, bytes, resolution.generation)) ++totals.dirtiedOpenedUnwritten;
+                }
             }
             entry->second.dirty = true;
             dirtyKeys.push_back(*key);
@@ -1712,8 +1723,8 @@ std::optional<std::string> TextureService::TakeLateBindingLine(std::uint64_t now
     }
     const auto serves = now.serves - was.serves;
     char text[2048];
-    std::snprintf(text, sizeof(text), "[late-binding] %.1f s: entries follow %llu, snapshot %llu (%llu swept), old path %llu (%llu per-use, %llu in shared views, %llu other); notices %s; dirtied %llu, device writes followed %llu, dirty blocks drained %llu (%llu entries in them unchanged); re-proved %llu (%.1f ms); old-path checks %llu; arms %llu (%.1f ms), traps fired %llu (%.2f ms in the handler on the writing thread), host-opened pages %llu, armed pages %llu; sweeps %llu (%.1f ms); serve %.1f ms over %llu calls (%.3f ms each, max %.2f ms); presents without a wait %llu, misses repaired a present late %llu",
-        seconds, static_cast<unsigned long long>(now.followEntries), static_cast<unsigned long long>(now.snapshotEntries), static_cast<unsigned long long>(now.sweptEntries), static_cast<unsigned long long>(now.oldEntries), static_cast<unsigned long long>(now.oldPerUse), static_cast<unsigned long long>(now.oldShared), static_cast<unsigned long long>(now.oldOther), notices.c_str(), delta(now.noticesDirtied, was.noticesDirtied), delta(now.noticesFollowed, was.noticesFollowed), delta(now.dirtyBlocks, was.dirtyBlocks), delta(now.noticesFiltered, was.noticesFiltered), delta(now.reproved, was.reproved), Milliseconds(now.reproveNanoseconds - was.reproveNanoseconds), delta(now.oldChecked, was.oldChecked), delta(now.armed, was.armed), Milliseconds(now.armNanoseconds - was.armNanoseconds), delta(trap[0], trapReported[0]), Milliseconds(trap[1] - std::min(trap[1], trapReported[1])), delta(trap[3], trapReported[3]), static_cast<unsigned long long>(trap[2]), delta(now.sweeps, was.sweeps), Milliseconds(now.sweepNanoseconds - was.sweepNanoseconds), Milliseconds(now.serveNanoseconds - was.serveNanoseconds), static_cast<unsigned long long>(serves), serves == 0u ? 0.0 : Milliseconds(now.serveNanoseconds - was.serveNanoseconds) / static_cast<double>(serves), Milliseconds(now.maxServeNanoseconds), delta(now.unwaitedPresents, was.unwaitedPresents), delta(ring.lateMisses, lateMissesReported));
+    std::snprintf(text, sizeof(text), "[late-binding] %.1f s: entries follow %llu, snapshot %llu (%llu swept), old path %llu (%llu per-use, %llu in shared views, %llu other); notices %s; dirtied %llu, device writes followed %llu, dirty blocks drained %llu (%llu entries in them unchanged); re-proved %llu (%.1f ms); old-path checks %llu; arms %llu (%.1f ms), traps fired %llu (%.2f ms in the handler on the writing thread), host-opened pages %llu, armed pages %llu; sweeps %llu (%.1f ms); serve %.1f ms over %llu calls (%.3f ms each, max %.2f ms); presents without a wait %llu, misses repaired a present late %llu; entries dirtied from drained blocks by cause: trap run opened %llu (%llu with no write over their own pages), pages written %llu, texture released %llu",
+        seconds, static_cast<unsigned long long>(now.followEntries), static_cast<unsigned long long>(now.snapshotEntries), static_cast<unsigned long long>(now.sweptEntries), static_cast<unsigned long long>(now.oldEntries), static_cast<unsigned long long>(now.oldPerUse), static_cast<unsigned long long>(now.oldShared), static_cast<unsigned long long>(now.oldOther), notices.c_str(), delta(now.noticesDirtied, was.noticesDirtied), delta(now.noticesFollowed, was.noticesFollowed), delta(now.dirtyBlocks, was.dirtyBlocks), delta(now.noticesFiltered, was.noticesFiltered), delta(now.reproved, was.reproved), Milliseconds(now.reproveNanoseconds - was.reproveNanoseconds), delta(now.oldChecked, was.oldChecked), delta(now.armed, was.armed), Milliseconds(now.armNanoseconds - was.armNanoseconds), delta(trap[0], trapReported[0]), Milliseconds(trap[1] - std::min(trap[1], trapReported[1])), delta(trap[3], trapReported[3]), static_cast<unsigned long long>(trap[2]), delta(now.sweeps, was.sweeps), Milliseconds(now.sweepNanoseconds - was.sweepNanoseconds), Milliseconds(now.serveNanoseconds - was.serveNanoseconds), static_cast<unsigned long long>(serves), serves == 0u ? 0.0 : Milliseconds(now.serveNanoseconds - was.serveNanoseconds) / static_cast<double>(serves), Milliseconds(now.maxServeNanoseconds), delta(now.unwaitedPresents, was.unwaitedPresents), delta(ring.lateMisses, lateMissesReported), delta(now.dirtiedOpened, was.dirtiedOpened), delta(now.dirtiedOpenedUnwritten, was.dirtiedOpenedUnwritten), delta(now.dirtiedWritten, was.dirtiedWritten), delta(now.dirtiedReleased, was.dirtiedReleased));
     lateReported = now;
     trapReported = trap;
     lateMissesReported = ring.lateMisses;

@@ -519,6 +519,14 @@ public:
         std::memcpy(reinterpret_cast<void*>(address), words.data(), words.size() * 4u);
         return fired;
     }
+    void TitleWriteInRun(std::uint64_t runBegin, std::uint64_t runEnd, std::uint64_t address, std::span<const std::uint32_t> words) {
+        {
+            std::lock_guard lock(mutex);
+            for (auto page = runBegin / TextureService::PageBytes; page < runEnd / TextureService::PageBytes; ++page) armed.erase(page);
+        }
+        TextureService::PushNotice(runBegin, runEnd, AgcDriver::Graphics::HeapNotice::Title);
+        Write(address, words);
+    }
     bool Watched(std::uint64_t, std::size_t) override {
         return watched;
     }
@@ -1997,6 +2005,52 @@ void lateBindingHandOverTests(const Device& device) {
     std::cout << "late binding: a retired service hands the write notices to its replacement, and its teardown leaves the replacement's notices on\n";
 }
 
+void lateBindingRunTests(const Device& device) {
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    options.lateBinding = true;
+    options.lateLines = true;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, DistinctImages))};
+    service.Serve(served, recorder);
+    Require(service.Totals().snapshotEntries == DistinctImages, "one snapshot entry per surface was not armed");
+    const std::array<std::uint32_t, 4> texels{5u, 6u, 7u, 8u};
+    const auto surface = [&](std::uint32_t image) { return fixture.resolver->Surface(image); };
+
+    const auto beforeInside = service.Totals();
+    const auto insideCommits = fixture.resolver->commits.load();
+    fixture.memory->TitleWriteInRun(surface(30u), surface(31u), surface(30u) + 128u, texels);
+    service.Serve(served, recorder);
+    const auto afterInside = service.Totals();
+    Require(afterInside.reproved - beforeInside.reproved == 1u && fixture.resolver->commits.load() - insideCommits == 1u, "a write inside one entry's surface did not re-prove that entry alone: " + std::to_string(afterInside.reproved - beforeInside.reproved));
+    Require(afterInside.noticesFiltered > beforeInside.noticesFiltered, "the entries beside a written surface in its notice block were not passed over as unwritten");
+    Require(afterInside.dirtiedOpened - beforeInside.dirtiedOpened == 1u && afterInside.dirtiedOpenedUnwritten == beforeInside.dirtiedOpenedUnwritten, "a written entry was not counted as dirtied by its opened run with its pages written");
+
+    const auto beforeRun = service.Totals();
+    fixture.memory->TitleWriteInRun(surface(40u), surface(44u), surface(41u) + 128u, texels);
+    service.Serve(served, recorder);
+    const auto afterRun = service.Totals();
+    Require(afterRun.reproved - beforeRun.reproved == 4u, "the entries over an opened trap run were not all re-proved to arm them again: " + std::to_string(afterRun.reproved - beforeRun.reproved));
+    Require(afterRun.dirtiedOpened - beforeRun.dirtiedOpened == 4u && afterRun.dirtiedOpenedUnwritten - beforeRun.dirtiedOpenedUnwritten == 3u, "the entries of an opened run whose own pages were not written were not counted: " + std::to_string(afterRun.dirtiedOpenedUnwritten - beforeRun.dirtiedOpenedUnwritten) + " of " + std::to_string(afterRun.dirtiedOpened - beforeRun.dirtiedOpened));
+    Require(fixture.memory->Armed(surface(40u), 4u * TextureService::PageBytes), "the entries of an opened run were not armed again");
+
+    const auto beforeStamp = service.Totals();
+    fixture.memory->Touch(surface(50u), 4u);
+    TextureService::PushNotice(surface(50u), surface(51u), AgcDriver::Graphics::HeapNotice::Cpu);
+    service.Serve(served, recorder);
+    const auto afterStamp = service.Totals();
+    Require(afterStamp.reproved - beforeStamp.reproved == 1u && afterStamp.dirtiedWritten - beforeStamp.dirtiedWritten == 1u && afterStamp.dirtiedOpened == beforeStamp.dirtiedOpened, "a stamped write over an armed entry was not counted as written pages");
+
+    const auto now = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+    const auto line = service.TakeLateBindingLine(now + options.lateLinePeriodNanoseconds + 1u);
+    Require(line.has_value() && line->ends_with("; entries dirtied from drained blocks by cause: trap run opened 5 (3 with no write over their own pages), pages written 1, texture released 0"), "the late-binding line does not end with the causes of its re-proves: " + line.value_or("no line"));
+    std::cout << "late binding: a write re-proves the entries of the trap run it opened, 3 of 5 here with no write over their own pages, and none beside the run\n";
+}
+
 void lateBindingLineTests(const Device& device) {
     const auto clock = [] { return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()); };
     const auto serveTwice = [&](TextureService::Options options) {
@@ -2067,6 +2121,7 @@ int main(int argc, char** argv) {
             lateBindingOldTests(*device);
             lateBindingSweptTests(*device);
             lateBindingHandOverTests(*device);
+            lateBindingRunTests(*device);
             lateBindingLineTests(*device);
             return 0;
         }

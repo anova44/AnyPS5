@@ -206,6 +206,10 @@ public:
         std::uint64_t useWalks = 0;
         std::uint64_t useWalkTables = 0;
         std::uint64_t useWalkNanoseconds = 0;
+        std::uint64_t dirtiedOpened = 0;
+        std::uint64_t dirtiedOpenedUnwritten = 0;
+        std::uint64_t dirtiedWritten = 0;
+        std::uint64_t dirtiedReleased = 0;
     };
 
     TextureService(BindlessTable& table, std::shared_ptr<BindlessResolver> resolver, std::shared_ptr<BindlessMemory> memory, Options options);
