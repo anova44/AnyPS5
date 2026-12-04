@@ -81,6 +81,13 @@ public:
         std::uint64_t firstDiffersHeap = 0;
         std::uint64_t firstSameHash = 0;
         std::uint64_t firstEmpty = 0;
+        std::uint64_t heapDeviceOnly = 0;
+        std::uint64_t heapInserted = 0;
+        std::uint64_t heapRemoved = 0;
+        std::uint64_t heapBounds = 0;
+        std::uint64_t heapPermissions = 0;
+        std::uint64_t heapTail = 0;
+        std::uint64_t heapCountChanged = 0;
         std::uint64_t timedTables = 0;
         std::array<std::uint64_t, 6> stepNs{};
     };

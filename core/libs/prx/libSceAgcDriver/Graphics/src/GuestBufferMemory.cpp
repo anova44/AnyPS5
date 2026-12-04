@@ -6068,7 +6068,7 @@ void GuestBufferMemory::CountAddressBuild(double snapshotsUs) {
     if (table.timedTables != seen.timedTables) {
         const auto tables = static_cast<double>(table.timedTables - seen.timedTables);
         const auto step = [&](std::size_t index) { return static_cast<double>(table.stepNs[index] - seen.stepNs[index]) / 1000.0 / tables; };
-        AgcDriver::ProfilePrint_nid_no_patch("[bda-table] build steps (10 s, %llu tables), us per table: setup %.1f, gather %.1f, lookup %.1f, alloc %.1f, write %.1f, cache %.1f\n", delta(table.timedTables, seen.timedTables), step(0), step(1), step(2), step(3), step(4), step(5));
+        AgcDriver::ProfilePrint_nid_no_patch("[bda-table] build steps (10 s, %llu tables), us per table: setup %.1f, gather %.1f, lookup %.1f, alloc %.1f, write %.1f, cache %.1f; first differing heap range: device address only %llu, inserted %llu, removed %llu, other bounds %llu, permissions %llu, past the shorter table %llu (range count changed %llu)\n", delta(table.timedTables, seen.timedTables), step(0), step(1), step(2), step(3), step(4), step(5), delta(table.heapDeviceOnly, seen.heapDeviceOnly), delta(table.heapInserted, seen.heapInserted), delta(table.heapRemoved, seen.heapRemoved), delta(table.heapBounds, seen.heapBounds), delta(table.heapPermissions, seen.heapPermissions), delta(table.heapTail, seen.heapTail), delta(table.heapCountChanged, seen.heapCountChanged));
     }
     totals.tableSeen = table;
     totals.spaceSeen = space;

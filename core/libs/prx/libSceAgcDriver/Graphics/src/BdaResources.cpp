@@ -69,6 +69,20 @@ void classifyFirstEntry(TableCache& cache, std::uint64_t hash, const std::vector
     while (at < common && std::memcmp(&first.ranges[at], &ranges[at], sizeof(ranges[at])) == 0) ++at;
     const auto begin = at < ranges.size() ? ranges[at].begin : at < first.ranges.size() ? first.ranges[at].begin : 0;
     ++(begin < 0x10000000ull ? classes.firstDiffersLow : classes.firstDiffersHeap);
+    if (begin < 0x10000000ull) return;
+    if (first.ranges.size() != ranges.size()) ++classes.heapCountChanged;
+    const auto same = [](const ShaderRecompiler::BdaAbi::Range& left, const ShaderRecompiler::BdaAbi::Range& right) { return std::memcmp(&left, &right, sizeof(left)) == 0; };
+    if (at >= common) {
+        ++classes.heapTail;
+        return;
+    }
+    const auto& now = ranges[at];
+    const auto& before = first.ranges[at];
+    if (now.begin == before.begin && now.end == before.end && now.permissions == before.permissions) ++classes.heapDeviceOnly;
+    else if (at + 1 < ranges.size() && same(ranges[at + 1], before)) ++classes.heapInserted;
+    else if (at + 1 < first.ranges.size() && same(now, first.ranges[at + 1])) ++classes.heapRemoved;
+    else if (now.begin != before.begin || now.end != before.end) ++classes.heapBounds;
+    else ++classes.heapPermissions;
 }
 
 TableCache& Tables() {

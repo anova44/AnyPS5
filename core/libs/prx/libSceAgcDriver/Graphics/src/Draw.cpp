@@ -1448,6 +1448,9 @@ struct DrawRecordCounts {
     std::atomic<std::uint64_t> locked{0};
     std::atomic<std::uint64_t> verified{0};
     std::atomic<std::uint64_t> races{0};
+    std::atomic<std::uint64_t> publishes{0};
+    std::atomic<std::uint64_t> publishNs{0};
+    std::atomic<std::uint64_t> publishRanges{0};
     std::atomic<std::int64_t> window{-1};
 };
 
@@ -1467,13 +1470,19 @@ void reportDrawRecords() {
     const auto locked = counts.locked.exchange(0, std::memory_order_relaxed);
     const auto verified = counts.verified.exchange(0, std::memory_order_relaxed);
     const auto races = counts.races.exchange(0, std::memory_order_relaxed);
+    const auto publishes = counts.publishes.exchange(0, std::memory_order_relaxed);
+    const auto publishNs = counts.publishNs.exchange(0, std::memory_order_relaxed);
+    const auto publishRanges = counts.publishRanges.exchange(0, std::memory_order_relaxed);
     if (current < 0) return;
-    AgcDriver::ProfilePrint_nid_no_patch("[draw-records] indirect record checks (%lld s): %llu answered without the GPU lock, %llu took it (a copied writer's range overlaps, or the switch is set); verified %llu, %llu races\n", static_cast<long long>((now - current) * 10), static_cast<unsigned long long>(unlocked), static_cast<unsigned long long>(locked), static_cast<unsigned long long>(verified), static_cast<unsigned long long>(races));
+    const auto perPublish = [&](std::uint64_t total) { return publishes != 0 ? static_cast<double>(total) / static_cast<double>(publishes) : 0.0; };
+    AgcDriver::ProfilePrint_nid_no_patch("[draw-records] indirect record checks (%lld s): %llu answered without the GPU lock, %llu took it (a copied writer's range overlaps, or the switch is set); verified %llu, %llu races; %llu publishes, %.2f us and %.1f merged ranges each\n", static_cast<long long>((now - current) * 10), static_cast<unsigned long long>(unlocked), static_cast<unsigned long long>(locked), static_cast<unsigned long long>(verified), static_cast<unsigned long long>(races), static_cast<unsigned long long>(publishes), perPublish(publishNs) / 1000.0, perPublish(publishRanges));
 }
 
 }
 
 void PublishCopiedWriters(const std::vector<std::shared_ptr<ShaderResources>>& writers) {
+    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    const auto start = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     auto& registry = CopiedWriterRegistry();
     std::lock_guard lock(registry.mutex);
     if (registry.failed) return;
@@ -1495,6 +1504,12 @@ void PublishCopiedWriters(const std::vector<std::shared_ptr<ShaderResources>>& w
         }
         merged->resize(out);
         registry.published.store(std::move(merged), std::memory_order_release);
+        if (profile) {
+            auto& counts = DrawRecordCounters();
+            counts.publishes.fetch_add(1, std::memory_order_relaxed);
+            counts.publishRanges.fetch_add(out, std::memory_order_relaxed);
+            counts.publishNs.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count()), std::memory_order_relaxed);
+        }
     } catch (...) {
         registry.failed = true;
         registry.published.store(registry.everything, std::memory_order_release);
