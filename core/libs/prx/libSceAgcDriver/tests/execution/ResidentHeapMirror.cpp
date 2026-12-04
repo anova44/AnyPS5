@@ -494,6 +494,38 @@ void CopiedTests(AgcDriver::VulkanDevice& device) {
     CheckStores(written, "copied, after a guest write");
 }
 
+void HeapRunBatchTests(AgcDriver::VulkanDevice& device) {
+    GuestHeap read(false);
+    GuestHeap written(true);
+    const OutputBlock output;
+    for (std::uint32_t thread = 0; thread * ThreadStride < Block; ++thread) read.Store(thread * ThreadStride, Pattern(thread));
+    const ImportBudget budget(AgcDriver::Graphics::HostImportLiveBytes() + Block);
+    const auto lockedDispatch = [&] {
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            Dispatch(device, read, written, output, false);
+        }
+        device.WaitIdle();
+    };
+    lockedDispatch();
+    const auto before = AgcDriver::Graphics::MirrorCounters();
+    read.Store(LateThread * ThreadStride, Pattern(LateThread));
+    lockedDispatch();
+    CheckReads(output, "heap run batch, after a guest write", true);
+    CheckStores(written, "heap run batch, after a guest write");
+    lockedDispatch();
+    CheckReads(output, "heap run batch, unchanged", true);
+    CheckStores(written, "heap run batch, unchanged");
+    const auto after = AgcDriver::Graphics::MirrorCounters();
+    const auto batched = after.heapRunsBatched - before.heapRunsBatched;
+    const auto perRun = after.heapRunsPerRun - before.heapRunsPerRun;
+    const auto verified = after.heapRunsVerified - before.heapRunsVerified;
+    const auto counts = " (" + std::to_string(batched) + " batched, " + std::to_string(perRun) + " per run, " + std::to_string(verified) + " verified)";
+    Require(after.heapRunVerifyRaces == before.heapRunVerifyRaces, "heap run batch: the verify switch counted races in a single-threaded test" + counts);
+    if (std::getenv("APS5_NO_HEAP_RUN_BATCH") != nullptr) Require(batched == 0 && perRun != 0, "heap run batch: with APS5_NO_HEAP_RUN_BATCH a heap run skipped its refresh sync" + counts);
+    else Require(batched + verified != 0, "heap run batch: no heap run of the two reused address spaces skipped its refresh sync" + counts);
+}
+
 struct ImportWindow {
     explicit ImportWindow(std::uint64_t bytes) { AgcDriver::Graphics::SetHostImportRangeWindow(bytes); }
     ~ImportWindow() { AgcDriver::Graphics::SetHostImportRangeWindow(std::uint64_t{64} << 20u); }
@@ -927,6 +959,7 @@ int main() {
             std::puts("the device has no sparseBinding, sparseResidencyBuffer and sparseResidencyAliased, so every heap mirror is a whole copy; the resident heap mirror tests are skipped");
         }
         CopiedTests(*device);
+        HeapRunBatchTests(*device);
         BudgetEvictionTests(*device, sparse);
         if (sparse) StorageImageTests(*device, AgcDriver::Graphics::StorageTexture::MirrorPublishEnabled() || std::getenv("ANYPS5_TEST_EXPECT_MIRROR_PUBLISH") != nullptr, false);
         if (sparse && AgcDriver::Graphics::StorageTexture::MirrorPublishEnabled()) {

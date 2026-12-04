@@ -3217,6 +3217,11 @@ struct ImageMirrors {
     std::uint64_t sweeps = 0;
     std::uint64_t heapChecks = 0;
     std::uint64_t evictions = 0;
+    std::uint64_t heapRunsBatched = 0;
+    std::uint64_t heapRunsPerRun = 0;
+    std::uint64_t heapRunsFlagged = 0;
+    std::uint64_t heapRunsVerified = 0;
+    std::uint64_t heapRunVerifyRaces = 0;
     std::uint64_t dispatchCounter = 0;
     std::chrono::steady_clock::time_point lastReport = std::chrono::steady_clock::now();
 };
@@ -4093,7 +4098,7 @@ void planSpaceMirrors(GuestBufferMemory::AddressSpace& space) {
 
 enum class HeapRefreshCaller : std::uint8_t { Build = 0, Retake, Count };
 constexpr const char* HeapRefreshCallerNames[static_cast<std::size_t>(HeapRefreshCaller::Count)] = {"build", "retake"};
-enum class HeapRefreshStep : std::uint8_t { Accessible = 0, Sync, Collect, Unchanged, Append, Count };
+enum class HeapRefreshStep : std::uint8_t { Accessible = 0, Sync, Collect, Unchanged, Append, Flags, Count };
 constexpr std::size_t HeapRefreshSteps = static_cast<std::size_t>(HeapRefreshStep::Count);
 constexpr std::uint64_t HeapRefreshSampleEvery = 8;
 
@@ -4105,6 +4110,12 @@ struct HeapRefreshCounts {
     double us = 0;
     std::uint64_t sampled = 0;
     std::uint64_t sampledRuns = 0;
+    std::uint64_t batched = 0;
+    std::uint64_t flagged = 0;
+    std::uint64_t builds = 0;
+    std::uint64_t oldLoop = 0;
+    std::uint64_t verifiedRuns = 0;
+    std::uint64_t races = 0;
     std::array<double, HeapRefreshSteps> stepUs{};
 };
 
@@ -4135,6 +4146,12 @@ void countHeapRefresh(HeapRefreshCaller caller, const HeapRefreshCounts& call) {
     counts.us += call.us;
     counts.sampled += call.sampled;
     counts.sampledRuns += call.sampledRuns;
+    counts.batched += call.batched;
+    counts.flagged += call.flagged;
+    counts.builds += call.builds;
+    counts.oldLoop += call.oldLoop;
+    counts.verifiedRuns += call.verifiedRuns;
+    counts.races += call.races;
     for (std::size_t step = 0; step < HeapRefreshSteps; ++step) counts.stepUs[step] += call.stepUs[step];
 }
 
@@ -4158,21 +4175,120 @@ void reportHeapRefreshes() {
         if (key.second == 0xffffffffu) std::snprintf(thread, sizeof(thread), "untagged");
         else std::snprintf(thread, sizeof(thread), "q0x%x", key.second);
         char line[320];
-        std::snprintf(line, sizeof(line), "%s %s %s %llu calls, per call: %.0f runs, %.1f changed, %.1f never verified, %.0f us", text.empty() ? "" : ";", HeapRefreshCallerNames[key.first], thread, static_cast<unsigned long long>(entry.calls), static_cast<double>(entry.runs) / calls, static_cast<double>(entry.appended) / calls, static_cast<double>(entry.unverified) / calls, entry.us / calls);
+        std::snprintf(line, sizeof(line), "%s %s %s %llu calls, per call: %.0f runs, %.1f changed, %.1f never verified, %.0f batched, %.1f flagged, %.1f source builds, %.0f us", text.empty() ? "" : ";", HeapRefreshCallerNames[key.first], thread, static_cast<unsigned long long>(entry.calls), static_cast<double>(entry.runs) / calls, static_cast<double>(entry.appended) / calls, static_cast<double>(entry.unverified) / calls, static_cast<double>(entry.batched) / calls, static_cast<double>(entry.flagged) / calls, static_cast<double>(entry.builds) / calls, entry.us / calls);
         text += line;
+        if (entry.oldLoop != 0) {
+            std::snprintf(line, sizeof(line), ", %llu calls on the old loop", static_cast<unsigned long long>(entry.oldLoop));
+            text += line;
+        }
+        if (entry.verifiedRuns != 0) {
+            std::snprintf(line, sizeof(line), ", verified %llu runs, %llu races", static_cast<unsigned long long>(entry.verifiedRuns), static_cast<unsigned long long>(entry.races));
+            text += line;
+        }
         if (entry.sampled != 0) {
             const auto sampled = static_cast<double>(entry.sampled);
             const auto& step = entry.stepUs;
-            std::snprintf(line, sizeof(line), " (%llu sampled, %.0f runs each, us per call: accessible %.0f, sync %.0f, collect %.0f, unchanged %.0f, append %.0f)", static_cast<unsigned long long>(entry.sampled), static_cast<double>(entry.sampledRuns) / sampled, step[0] / sampled, step[1] / sampled, step[2] / sampled, step[3] / sampled, step[4] / sampled);
+            std::snprintf(line, sizeof(line), " (%llu sampled, %.0f runs each, us per call: accessible %.0f, sync %.0f, collect %.0f, unchanged %.0f, append %.0f, flags %.0f)", static_cast<unsigned long long>(entry.sampled), static_cast<double>(entry.sampledRuns) / sampled, step[0] / sampled, step[1] / sampled, step[2] / sampled, step[3] / sampled, step[4] / sampled, step[5] / sampled);
             text += line;
         }
     }
     AgcDriver::ProfilePrint_nid_no_patch("[heap-runs] heap run refreshes (%.0f s), by caller and thread:%s\n", seconds, text.c_str());
 }
 
+enum class HeapRunMode : std::uint8_t { Off, Batch, Verify };
+constexpr std::size_t HeapRunFlagLimit = 16;
+constexpr std::uint64_t HeapRunVerifyEvery = 16;
+
+HeapRunMode heapRunMode(HeapRefreshCaller caller) {
+    if (RuntimeSwitches::Set(RuntimeSwitch::NoHeapRunBatch)) return HeapRunMode::Off;
+    if (!RuntimeSwitches::Set(RuntimeSwitch::VerifyHeapRunBatch)) return HeapRunMode::Batch;
+    thread_local std::array<std::uint64_t, static_cast<std::size_t>(HeapRefreshCaller::Count)> verifyCalls{};
+    return verifyCalls[static_cast<std::size_t>(caller)]++ % HeapRunVerifyEvery == 0 ? HeapRunMode::Verify : HeapRunMode::Batch;
+}
+
+bool heapRunBatchGate() {
+    return GuestMemory::GpuMutex().HeldByThisThread() && Recorder::DefaultFlushHook();
+}
+
+using HeapRunRanges = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+
+void mergeHeapRunRanges(HeapRunRanges& ranges) {
+    std::sort(ranges.begin(), ranges.end());
+    std::size_t out = 0;
+    for (const auto& [begin, end] : ranges) {
+        if (out != 0 && begin <= ranges[out - 1].second) ranges[out - 1].second = std::max(ranges[out - 1].second, end);
+        else ranges[out++] = {begin, end};
+    }
+    ranges.resize(out);
+}
+
+struct HeapRunSources {
+    std::shared_ptr<const HeapRunRanges> writes;
+    std::shared_ptr<const HeapRunRanges> recorded;
+    std::shared_ptr<const HeapRunRanges> images;
+    std::shared_ptr<const HeapRunRanges> units;
+    HeapRunRanges own;
+    const Recorder* recorder = nullptr;
+    std::uint64_t publishGeneration = 0;
+    std::uint64_t writeNotes = 0;
+    std::uint64_t imageVersion = 0;
+    std::uint64_t unitSerial = 0;
+    std::uint64_t lastBegin = 0;
+    std::array<std::size_t, 5> cursor{};
+
+    void build() {
+        publishGeneration = Recorder::PublishGeneration();
+        writes = Recorder::PendingWriteSnapshot();
+        recorder = Recorder::Active();
+        recorded = recorder != nullptr ? recorder->PendingWriteCover() : nullptr;
+        if (recorded == writes) recorded = nullptr;
+        writeNotes = recorder != nullptr ? recorder->WriteNoteCount() : 0;
+        const auto labels = Recorder::ThreadQueuedLabelRanges();
+        own.assign(labels.begin(), labels.end());
+        images = StorageTexture::PendingExtents(imageVersion, own);
+        units = LiveUnitRanges(unitSerial);
+        mergeHeapRunRanges(own);
+        cursor.fill(0);
+        lastBegin = 0;
+    }
+
+    bool stale() const {
+        if (Recorder::PublishGeneration() != publishGeneration || StorageTexture::PendingVersion() != imageVersion || LiveUnitSerial() != unitSerial) return true;
+        const auto* active = Recorder::Active();
+        return active != recorder || (active != nullptr && active->WriteNoteCount() != writeNotes);
+    }
+
+    bool flagged(std::uint64_t begin, std::uint64_t end) {
+        if (begin < lastBegin) cursor.fill(0);
+        lastBegin = begin;
+        const std::array<const HeapRunRanges*, 5> lists{writes.get(), recorded.get(), images.get(), units.get(), &own};
+        for (std::size_t list = 0; list < lists.size(); ++list) {
+            const auto* ranges = lists[list];
+            if (ranges == nullptr) continue;
+            auto& at = cursor[list];
+            while (at < ranges->size() && (*ranges)[at].second <= begin) ++at;
+            if (at < ranges->size() && (*ranges)[at].first < end) return true;
+        }
+        return false;
+    }
+};
+
+struct HeapRunProbe {
+    std::uint64_t hookActions = 0;
+    std::uint64_t syncs = 0;
+    std::size_t publishes = 0;
+    std::uint64_t fallbacks = 0;
+    bool operator==(const HeapRunProbe&) const = default;
+};
+
+HeapRunProbe probeHeapRun() {
+    return {Recorder::ThreadHookActions(), Mirrors().syncs, publishing != nullptr ? publishing->size() : 0, StorageTexture::MirrorPublishTotals().fallbacks};
+}
+
 std::vector<std::pair<std::size_t, std::uint64_t>> refreshHeapRuns(const GuestBufferMemory::AddressSpace& space, std::vector<RefreshBlock>& blocks, HeapRefreshCaller caller) {
     std::vector<std::pair<std::size_t, std::uint64_t>> checked;
-    checked.reserve(space.heapRuns.size());
+    const auto runs = space.heapRuns.size();
+    checked.reserve(runs);
     const bool profile = heapRefreshProfiled();
     thread_local std::array<std::uint64_t, static_cast<std::size_t>(HeapRefreshCaller::Count)> profiledCalls{};
     const bool sample = profile && profiledCalls[static_cast<std::size_t>(caller)]++ % HeapRefreshSampleEvery == 0;
@@ -4185,18 +4301,12 @@ std::vector<std::pair<std::size_t, std::uint64_t>> refreshHeapRuns(const GuestBu
         call.stepUs[static_cast<std::size_t>(step)] += std::chrono::duration<double, std::micro>(now - at).count();
         at = now;
     };
-    for (std::size_t index = 0; index < space.heapRuns.size(); ++index) {
+    const auto runMirrors = [&](std::size_t index) {
         const auto& run = space.heapRuns[index];
-        const auto mirrors = std::span<ImageMirror* const>(space.heapMirrors).subspan(run.first, run.last - run.first);
-        if (sample) {
-            at = Clock::now();
-            Require(GuestMemory::Accessible(reinterpret_cast<const void*>(run.begin), static_cast<std::size_t>(run.bytes)), "image mirror range became inaccessible");
-            lap(HeapRefreshStep::Accessible);
-            syncHeapRange(run.begin, run.bytes, mirrors);
-            lap(HeapRefreshStep::Sync);
-        } else {
-            prepareHeapRange(run.begin, run.bytes, mirrors);
-        }
+        return std::span<ImageMirror* const>(space.heapMirrors).subspan(run.first, run.last - run.first);
+    };
+    const auto finishRun = [&](std::size_t index, std::span<ImageMirror* const> mirrors) {
+        const auto& run = space.heapRuns[index];
         const auto generation = GuestMemory::CollectWrites(run.begin, static_cast<std::size_t>(run.bytes));
         if (sample) lap(HeapRefreshStep::Collect);
         const auto since = space.verified[index].load(std::memory_order_relaxed);
@@ -4209,14 +4319,100 @@ std::vector<std::pair<std::size_t, std::uint64_t>> refreshHeapRuns(const GuestBu
             if (since == 0) ++call.unverified;
         }
         checked.emplace_back(index, generation);
+    };
+    const auto perRun = [&](std::size_t index) {
+        const auto& run = space.heapRuns[index];
+        const auto mirrors = runMirrors(index);
+        if (sample) {
+            Require(GuestMemory::Accessible(reinterpret_cast<const void*>(run.begin), static_cast<std::size_t>(run.bytes)), "image mirror range became inaccessible");
+            lap(HeapRefreshStep::Accessible);
+            syncHeapRange(run.begin, run.bytes, mirrors);
+            lap(HeapRefreshStep::Sync);
+        } else {
+            prepareHeapRange(run.begin, run.bytes, mirrors);
+        }
+        finishRun(index, mirrors);
+    };
+    const auto batchedRun = [&](std::size_t index) {
+        const auto& run = space.heapRuns[index];
+        const auto mirrors = runMirrors(index);
+        Require(GuestMemory::Accessible(reinterpret_cast<const void*>(run.begin), static_cast<std::size_t>(run.bytes)), "image mirror range became inaccessible");
+        if (sample) lap(HeapRefreshStep::Accessible);
+        const bool resident = !mirrors.empty() && std::all_of(mirrors.begin(), mirrors.end(), [](const ImageMirror* mirror) { return mirror->resident != nullptr; });
+        if (publishing != nullptr && resident && StorageTexture::MirrorPublishEnabled()) static_cast<void>(GuestMemory::TrackerGeneration());
+        ++Mirrors().refreshes;
+        if (sample) lap(HeapRefreshStep::Sync);
+        finishRun(index, mirrors);
+        ++call.batched;
+    };
+    const auto verifyRun = [&](std::size_t index) {
+        const auto version = StorageTexture::PendingVersion();
+        const auto before = probeHeapRun();
+        perRun(index);
+        ++call.verifiedRuns;
+        const auto after = probeHeapRun();
+        if (after == before) return;
+        if (StorageTexture::PendingVersion() != version) {
+            ++call.races;
+            return;
+        }
+        const auto& run = space.heapRuns[index];
+        char message[384];
+        std::snprintf(message, sizeof(message), "APS5_VERIFY_HEAP_RUN_BATCH: heap run 0x%llx+0x%llx would skip its refresh sync, but the sync acted (hook actions +%llu, recorder syncs +%llu, publish entries +%zu, publish fallbacks +%llu)", static_cast<unsigned long long>(run.begin), static_cast<unsigned long long>(run.bytes), static_cast<unsigned long long>(after.hookActions - before.hookActions), static_cast<unsigned long long>(after.syncs - before.syncs), after.publishes - before.publishes, static_cast<unsigned long long>(after.fallbacks - before.fallbacks));
+        throw std::runtime_error(message);
+    };
+    const auto mode = runs == 0 ? HeapRunMode::Off : heapRunMode(caller);
+    if (mode == HeapRunMode::Off || !heapRunBatchGate()) {
+        if (runs != 0) call.oldLoop = 1;
+        for (std::size_t index = 0; index < runs; ++index) {
+            if (sample) at = Clock::now();
+            perRun(index);
+        }
+    } else {
+        HeapRunSources sources;
+        if (sample) at = Clock::now();
+        sources.build();
+        ++call.builds;
+        for (std::size_t index = 0; index < runs; ++index) {
+            if (sample) at = Clock::now();
+            if (call.flagged == HeapRunFlagLimit) {
+                perRun(index);
+                continue;
+            }
+            const auto& run = space.heapRuns[index];
+            if (sources.stale()) {
+                sources.build();
+                ++call.builds;
+            }
+            const bool flagged = sources.flagged(run.begin, run.begin + run.bytes);
+            if (sample) lap(HeapRefreshStep::Flags);
+            if (flagged) {
+                ++call.flagged;
+                perRun(index);
+                if (call.flagged != HeapRunFlagLimit && index + 1 < runs) {
+                    sources.build();
+                    ++call.builds;
+                }
+            } else if (mode == HeapRunMode::Verify) {
+                verifyRun(index);
+            } else {
+                batchedRun(index);
+            }
+        }
     }
+    auto& state = Mirrors();
+    state.heapRunsBatched += call.batched;
+    state.heapRunsPerRun += runs - call.batched;
+    state.heapRunsFlagged += call.flagged;
+    state.heapRunsVerified += call.verifiedRuns;
+    state.heapRunVerifyRaces += call.races;
     if (profile) {
         call.calls = 1;
-        call.runs = space.heapRuns.size();
+        call.runs = runs;
         call.us = std::chrono::duration<double, std::micro>(Clock::now() - started).count();
         if (sample) {
             call.sampled = 1;
-            call.sampledRuns = space.heapRuns.size();
+            call.sampledRuns = runs;
         }
         countHeapRefresh(caller, call);
     }
@@ -4894,6 +5090,11 @@ MirrorStats MirrorCounters() {
     auto& state = Mirrors();
     std::lock_guard lock(state.mutex);
     MirrorStats stats{0, state.heapBytes, state.rebuilds, state.blocksCopied, state.heapRefills, state.sweeps, state.heapChecks, state.sparseBinds, state.evictions};
+    stats.heapRunsBatched = state.heapRunsBatched;
+    stats.heapRunsPerRun = state.heapRunsPerRun;
+    stats.heapRunsFlagged = state.heapRunsFlagged;
+    stats.heapRunsVerified = state.heapRunsVerified;
+    stats.heapRunVerifyRaces = state.heapRunVerifyRaces;
     for (const auto& [base, mirror] : state.entries) {
         stats.heapMirrors += mirror->heap ? 1 : 0;
         stats.rangeMirrors += mirror->heap ? 0 : 1;
