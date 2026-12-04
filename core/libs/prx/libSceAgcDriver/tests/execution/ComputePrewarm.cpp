@@ -491,7 +491,7 @@ void WriteFormatFolder(const std::filesystem::path& source, const std::filesyste
         }
         if (Fixture::KeyNamesFormat(entry->key)) Fixture::SetKeyFormat(entry->key, keyFormat);
         entry->format = headerFormat;
-        Require(ShaderRecompiler::WriteFileAtomically(folder / path.filename(), Fixture::Encode(*entry)), "cannot write an entry of format " + std::to_string(headerFormat));
+        Require(ShaderRecompiler::WriteFileAtomically(folder / ShaderRecompiler::ShaderDiskCache::EntryName(entry->key), Fixture::Encode(*entry)), "cannot write an entry of format " + std::to_string(headerFormat));
     }
     Require(variants != 0u, "the version folder holds no compiled variant entry");
 }
