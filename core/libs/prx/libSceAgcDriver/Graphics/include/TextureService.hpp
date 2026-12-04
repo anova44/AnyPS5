@@ -203,6 +203,9 @@ public:
         std::uint64_t maxServeNanoseconds = 0;
         std::uint64_t unwaitedPresents = 0;
         std::uint64_t lateLines = 0;
+        std::uint64_t useWalks = 0;
+        std::uint64_t useWalkTables = 0;
+        std::uint64_t useWalkNanoseconds = 0;
     };
 
     TextureService(BindlessTable& table, std::shared_ptr<BindlessResolver> resolver, std::shared_ptr<BindlessMemory> memory, Options options);
@@ -272,6 +275,7 @@ private:
         bool unmapped = false;
         std::vector<DeviceImageKeys::Key> perUse;
         std::uint64_t perUseEpoch = ~std::uint64_t{0};
+        bool useDue = false;
     };
     enum class Binding : std::uint8_t { Old, Follows, Snapshot };
     struct Entry {
@@ -297,6 +301,8 @@ private:
 
     void workerLoop();
     void readTable(Tracked& table);
+    bool readWords(const BindlessTableRegistration& registration, std::vector<std::uint32_t>& words);
+    void stampUses();
     std::vector<DeviceImageKeys::Key> recordKeys(const Tracked& table, std::uint32_t record) const;
     BindlessPrepared prepare(const DeviceImageKeys::Key& key);
     void completeTable(Tracked& table, Recorder& recorder, Lock& lock);
@@ -363,6 +369,8 @@ private:
     std::uint64_t perUseEpoch = 0;
     std::uint64_t mappingSerial = 0;
     std::uint64_t surfaceEpoch = 0;
+    bool useDue = false;
+    std::uint64_t useWalkedAt = 0;
     std::uint64_t pinnedBytes = 0;
     std::uint64_t budgetBytes = 0;
     std::uint64_t lastRings = 0;

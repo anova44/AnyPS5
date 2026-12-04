@@ -31,6 +31,7 @@
 #include <cstring>
 #include <exception>
 #include <functional>
+#include <initializer_list>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -1150,6 +1151,59 @@ void liveBudgetTests(const Device& device) {
     std::cout << "live budget: nothing evicted under 64 surfaces, " << counts.evicted << " idle entries evicted when it fell to 16\n";
 }
 
+void lazyBudgetTests(const Device& device) {
+    Fixture fixture(device);
+    fixture.mask = 63u;
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    std::uint64_t live = 1024u * TextureService::PageBytes;
+    TextureService::Options options;
+    options.lazy = true;
+    options.worker = false;
+    options.budgetBytes = live;
+    options.budgetSource = [&live] { return live; };
+    options.idleSubmits = 4u;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto busy = service.Register(fixture.Registration(0u, 16u));
+    const auto recent = service.Register(fixture.Registration(16u, 16u));
+    const auto older = service.Register(fixture.Registration(32u, 16u));
+    const auto oldest = service.Register(fixture.Registration(48u, 16u));
+    const auto serve = [&](std::initializer_list<std::uint64_t> ids) {
+        const std::vector<std::uint64_t> served(ids);
+        service.Serve(served, recorder);
+    };
+    const auto held = [&](std::uint32_t first) {
+        std::uint32_t count = 0;
+        for (std::uint32_t record = first; record < first + 16u; ++record) count += service.Find(fixture.Key(record)).has_value() ? 1u : 0u;
+        return count;
+    };
+    const auto state = [&] { return std::to_string(service.Totals().evicted) + " evicted, held " + std::to_string(held(0u)) + "/" + std::to_string(held(16u)) + "/" + std::to_string(held(32u)) + "/" + std::to_string(held(48u)) + " of the 16 entries of the table served every submit, the two served once more and the one never served again"; };
+    serve({busy, recent, older, oldest});
+    fixture.Dispatch(recorder, 0x800u);
+    Present(service, recorder);
+    Require(service.Totals().created == 64u && service.Totals().pinnedBytes == 64u * TextureService::PageBytes && fixture.memory->Reads() == 0u, "the lazy mode did not create the 64 entries its tables' records missed");
+    serve({busy, older});
+    Advance(recorder);
+    serve({busy, recent});
+    Advance(recorder);
+    for (std::uint32_t submit = 0; submit < 6u; ++submit) {
+        serve({busy});
+        Advance(recorder);
+    }
+    live = 43u * TextureService::PageBytes;
+    service.Revalidate(recorder);
+    Require(service.Totals().evicted == 32u && held(0u) == 16u && held(16u) == 16u && held(32u) == 0u && held(48u) == 0u, "a lazy eviction over budget did not retire the idle entries used longest ago and keep the others: " + state());
+    live = 8u * TextureService::PageBytes;
+    serve({busy});
+    Advance(recorder);
+    service.Revalidate(recorder);
+    Require(service.Totals().evicted == 48u && held(0u) == 16u && held(16u) == 0u && service.Totals().pinnedBytes == 16u * TextureService::PageBytes, "a lazy eviction over budget retired entries of a table served every submit, or kept idle ones: " + state());
+    recorder.Sync();
+    service.Publish(recorder);
+    std::cout << "lazy budget eviction: the entries of a table served every submit stay pinned over the budget, idle entries go in order of their last use\n";
+}
+
 struct GuestBlock {
     static constexpr std::uint32_t Surfaces = 8u;
     static constexpr std::uint32_t SurfaceSide = 128u;
@@ -2023,6 +2077,7 @@ int main(int argc, char** argv) {
         perUseTests(*device);
         budgetTests(*device);
         liveBudgetTests(*device);
+        lazyBudgetTests(*device);
         rejectionCapTests(*device);
         stateConsistencyTests(*device);
         return 0;
