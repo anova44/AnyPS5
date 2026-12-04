@@ -417,7 +417,7 @@ bool EmptyIndirectSkip() {
 
 void FinishLeaseWritesBeforeRead() {
     if (!Graphics::LeaseWritesMayBePending()) return;
-    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Indirect);
+    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::LeaseRead);
     std::lock_guard gpuLock(GuestMemory::GpuMutex());
     Graphics::FinishLeaseWrites();
 }

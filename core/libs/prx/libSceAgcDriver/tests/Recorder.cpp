@@ -792,6 +792,7 @@ void copiedDirectOrderingTests(const Device& device, Recorder& recorder) {
             recorder.Sync();
             writers.clear();
             DrawCopiedWriters()->clear();
+            PublishCopiedWriters(*DrawCopiedWriters());
             if (pipeline) context.Function<PFN_vkDestroyPipeline>("vkDestroyPipeline")(context.device, pipeline, nullptr);
             if (layout) context.Function<PFN_vkDestroyPipelineLayout>("vkDestroyPipelineLayout")(context.device, layout, nullptr);
             if (module) context.Function<PFN_vkDestroyShaderModule>("vkDestroyShaderModule")(context.device, module, nullptr);

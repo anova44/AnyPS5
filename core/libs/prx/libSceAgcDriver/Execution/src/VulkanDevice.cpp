@@ -1407,6 +1407,7 @@ struct VulkanDevice::State {
             // Every ShaderResources (kept by the recorder or the resource cache) is gone now, so the
             // sets and samplers they borrowed can go.
             copiedWriters->clear();
+            Graphics::PublishCopiedWriters(*copiedWriters);
             resourceCache.Clear();
             Graphics::ClearRetainedSpaces(device);
             Graphics::ClearCachedTextures(device);
@@ -4213,7 +4214,7 @@ VulkanDevice::ColdIndirectResult VulkanDevice::CheckColdIndirectArguments(std::u
     const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::IndirectArguments);
     static_cast<void>(Graphics::FlushDepthPlanes(arguments, bytes));
     {
-        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Indirect);
+        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::ColdIndirect);
         std::lock_guard gpuLock(GuestMemory::GpuMutex());
         if (state->recorder == nullptr || Graphics::Recorder::Active() != state->recorder.get()) return finish(ColdIndirectResult::Unreadable);
         Graphics::FinishLeaseWork();
@@ -4222,7 +4223,7 @@ VulkanDevice::ColdIndirectResult VulkanDevice::CheckColdIndirectArguments(std::u
     }
     GuestMemory::FlushGpuWrites(arguments, bytes);
     {
-        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Indirect);
+        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::ColdIndirect);
         std::lock_guard gpuLock(GuestMemory::GpuMutex());
         if (state->recorder == nullptr || Graphics::Recorder::Active() != state->recorder.get()) return finish(ColdIndirectResult::Unreadable);
         if (Graphics::LeaseWorkPending()) Graphics::FinishLeaseWork();
@@ -6016,8 +6017,8 @@ ResourceCache::Key DispatchContentKey(const Graphics::CompiledShader& shader, Vk
 
 // The phases of VulkanDevice::dispatch (APS5_PROFILE_DRAW), followed by one row per image lookup
 // outcome (Graphics::LookupOutcomes) on the [indirect] line.
-enum DispatchPhase : std::size_t { PhaseReap, PhaseResources, PhaseResourcesInsert, PhaseResourcesComplete, PhaseResourcesImages, PhaseResourcesUpload, PhaseResourcesDescriptors, PhaseResourcesOther, PhaseResourcesALocked, PhaseResourcesAddress, PhaseResourcesAUnlocked, PhaseResourcesRevalidate, PhaseResourcesFullBuild, PhaseResourcesHookWaits, PhaseProof, PhasePipeline, PhaseDecide, PhaseArgumentRead, PhaseRecordCommands, PhaseRecordKeeps, PhaseRecordDataRefresh, PhaseRecordBind, PhaseRecordMarks, PhaseRecordCompletion, PhaseRecord, PhaseSync, DispatchPhaseCount };
-constexpr std::array<const char*, DispatchPhaseCount> DispatchPhaseNames{"reap", "resources", "resources: cache insert", "resources: complete (wall)", "resources: B images", "resources: B upload", "resources: B descriptors", "resources: B bda+other", "resources: A locked (bda)", "resources: address bindings (bda)", "resources A (unlocked)", "resources: revalidate", "resources: full build (locked)", "resources: hook waits", "proof", "pipeline", "decide", "argument read", "record: commands", "record: keeps", "record: data refresh", "record: bind+dispatch", "record: marks", "record: completion", "record", "sync"};
+enum DispatchPhase : std::size_t { PhaseReap, PhaseResources, PhaseResourcesInsert, PhaseResourcesComplete, PhaseResourcesImages, PhaseResourcesUpload, PhaseResourcesDescriptors, PhaseResourcesOther, PhaseResourcesALocked, PhaseResourcesAddress, PhaseResourcesAUnlocked, PhaseResourcesRevalidate, PhaseResourcesFullBuild, PhaseResourcesHookWaits, PhaseProof, PhasePipeline, PhaseDecide, PhaseArgumentRead, PhaseRecordKeyStores, PhaseRecordStores, PhaseRecordBindlessLock, PhaseRecordBindless, PhaseRecordDrawnLinear, PhaseRecordGuestBuffers, PhaseRecordStorageRefresh, PhaseRecordScratch, PhaseRecordCommands, PhaseRecordKeeps, PhaseRecordDataRefresh, PhaseRecordBind, PhaseRecordMarks, PhaseRecordCompletion, PhaseRecord, PhaseSync, DispatchPhaseCount };
+constexpr std::array<const char*, DispatchPhaseCount> DispatchPhaseNames{"reap", "resources", "resources: cache insert", "resources: complete (wall)", "resources: B images", "resources: B upload", "resources: B descriptors", "resources: B bda+other", "resources: A locked (bda)", "resources: address bindings (bda)", "resources A (unlocked)", "resources: revalidate", "resources: full build (locked)", "resources: hook waits", "proof", "pipeline", "decide", "argument read", "record: key stores", "record: stores", "record: bindless lock", "record: bindless serve", "record: drawn linear", "record: guest buffers", "record: storage refresh", "record: scratch pool", "record: commands", "record: keeps", "record: data refresh", "record: bind+dispatch", "record: marks", "record: completion", "record", "sync"};
 constexpr std::size_t DispatchRows = static_cast<std::size_t>(DispatchPhaseCount) + static_cast<std::size_t>(Graphics::LookupOutcomes::Count);
 
 const char* DispatchRowName(std::size_t row) {
@@ -6942,21 +6943,29 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
         return resources.WritesOverlap(begin, bytes) || resources.ReadsOverlap(begin, bytes) || (argumentImport != nullptr && begin < arguments + 12 && arguments < end);
     };
     if (recorder.HasQueuedKeyStores() && (resources.HoldsLease() || recorder.AnyQueuedKeyStore(touches))) recorder.FlushKeyStores();
+    recordStep(PhaseRecordKeyStores);
     if (recorder.HasQueuedStores() && (resources.HoldsLease() || recorder.AnyQueuedStore(touches))) recorder.FlushStores();
+    recordStep(PhaseRecordStores);
     if (record.shader->program->bindlessHeap) {
         require(context.bindlessTable != nullptr && context.textureService != nullptr, "a bindless image dispatch needs the device's descriptor heap and texture service");
         std::unique_lock gpuLock(GuestMemory::GpuMutex(), std::defer_lock);
         if (!GuestMemory::GpuMutex().HeldByThisThread()) gpuLock.lock();
+        recordStep(PhaseRecordBindlessLock);
         Graphics::ServeBindlessTables(context, recorder, record.shader->program->bindlessTables);
+        recordStep(PhaseRecordBindless);
     }
     static_cast<void>(Graphics::StorageTexture::StoreDrawnLinearTouching("dispatch access", touches, resources.HoldsLease()));
+    recordStep(PhaseRecordDrawnLinear);
     resources.RequireGuestBuffers();
+    recordStep(PhaseRecordGuestBuffers);
     static_cast<void>(resources.RefreshStorageChangedOutsideWatch());
+    recordStep(PhaseRecordStorageRefresh);
     std::shared_ptr<ScratchPool> pool;
     if (const auto slotDwords = record.shader->program->scratchPoolSlotDwords; slotDwords != 0) {
         const std::uint64_t groups = argumentImport != nullptr ? std::numeric_limits<std::uint64_t>::max() : static_cast<std::uint64_t>(record.x) * record.y * record.z;
         pool = state->ScratchPoolFor(context, record.shader->program->Identity(), slotDwords, groups);
     }
+    recordStep(PhaseRecordScratch);
     bool unordered = false;
     const auto overlapQueue = Graphics::Recorder::TakeDispatchOrder(unordered);
     const auto* groupLimit = state->properties.limits.maxComputeWorkGroupCount;
@@ -7315,11 +7324,18 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
             // Delisted before the write-back: one that fails must not keep indirect dispatches on the CPU.
             writers->erase(std::remove(writers->begin(), writers->end(), kept), writers->end());
             kept->WriteBackBuffers();
+            Graphics::PublishCopiedWriters(*writers);
             if (htileClear.has_value()) Graphics::CompleteHtileDepthClear(*htileDispatch, htileClear->first, htileClear->second);
         });
-        recorder.OnDiscard([kept, writers] { writers->erase(std::remove(writers->begin(), writers->end(), kept), writers->end()); });
+        recorder.OnDiscard([kept, writers] {
+            writers->erase(std::remove(writers->begin(), writers->end(), kept), writers->end());
+            Graphics::PublishCopiedWriters(*writers);
+        });
         // Listed after the registration: a throw there leaves nothing that would pin the CPU path forever.
-        if (resources.HasCopiedWrites()) writers->push_back(kept);
+        if (resources.HasCopiedWrites()) {
+            writers->push_back(kept);
+            Graphics::PublishCopiedWriters(*writers);
+        }
     }
     recordStep(PhaseRecordCompletion);
 }

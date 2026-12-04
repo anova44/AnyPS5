@@ -85,7 +85,7 @@ std::string Driver::describeIndirectSource() {
 std::array<std::uint32_t, 5> Driver::readDispatchArguments(std::uint32_t queue, std::uint64_t arguments, std::uint32_t initiator) {
     recordQueuedLabelsBeforeRead(queue);
     if (!resolvingAhead()) {
-        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Indirect);
+        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::IndirectArgs);
         std::lock_guard gpuLock(GuestMemory::GpuMutex());
         Graphics::FinishLeaseWork();
     }

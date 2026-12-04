@@ -4,6 +4,8 @@
 #include "ShaderCacheDirectory.hpp"
 #include "ShaderDiskCache.hpp"
 #include <algorithm>
+#include <optional>
+#include <span>
 #include <atomic>
 #include <cerrno>
 #include <condition_variable>
@@ -151,7 +153,14 @@ bool headerValid(std::span<const std::byte> file) {
 struct FileState {
     bool known = false;
     std::uint64_t validBytes = 0;
+    // The source versions the file held when this process last read or compacted it, newest first.
+    std::optional<std::vector<std::uint64_t>> versionOrder;
 };
+
+// Whether keeping the current version and the newest `keepVersions` others would drop a version.
+bool dropsVersions(std::span<const std::uint64_t> versionOrder, std::uint64_t currentVersion, std::uint32_t keepVersions) {
+    return static_cast<std::uint64_t>(std::ranges::count_if(versionOrder, [&](std::uint64_t version) { return version != currentVersion; })) > keepVersions;
+}
 
 std::mutex& fileStatesMutex() {
     static auto* mutex = new std::mutex;
@@ -207,7 +216,10 @@ bool appendLocked(const std::filesystem::path& path, std::span<const std::byte> 
         valid += batch.size();
     }
     std::lock_guard lock(fileStatesMutex());
-    fileStates()[path] = {true, valid};
+    auto& state = fileStates()[path];
+    state.known = true;
+    state.validBytes = valid;
+    if (fresh) state.versionOrder.reset();
     return true;
 }
 
@@ -497,7 +509,7 @@ Contents Read(const std::filesystem::path& path, bool withRequests) {
     auto contents = Parse(bytes, withRequests);
     if (contents.headerValid) {
         std::lock_guard stateLock(fileStatesMutex());
-        fileStates()[path] = {true, contents.validBytes};
+        fileStates()[path] = {true, contents.validBytes, contents.versionOrder};
     }
     return contents;
 }
@@ -520,6 +532,12 @@ bool Compact(const std::filesystem::path& path, std::uint64_t currentVersion, st
     if (!ShaderRecompiler::ReadWholeFile(path, bytes)) return false;
     const auto contents = Parse(bytes, false);
     if (!contents.headerValid) return false;
+    if (!dropsVersions(contents.versionOrder, currentVersion, keepVersions)) {
+        // Nothing would be dropped: rewriting the file would only cost a write of all of it.
+        std::lock_guard stateLock(fileStatesMutex());
+        fileStates()[path] = {true, contents.validBytes, contents.versionOrder};
+        return false;
+    }
     std::set<std::uint64_t> kept{currentVersion};
     std::uint32_t others = 0;
     for (const auto version : contents.versionOrder) {
@@ -546,8 +564,12 @@ bool Compact(const std::filesystem::path& path, std::uint64_t currentVersion, st
         std::filesystem::remove(temporary, error);
         return false;
     }
+    std::vector<std::uint64_t> keptOrder;
+    for (const auto version : contents.versionOrder) {
+        if (kept.contains(version)) keptOrder.push_back(version);
+    }
     std::lock_guard stateLock(fileStatesMutex());
-    fileStates()[path] = {true, out.size()};
+    fileStates()[path] = {true, out.size(), std::move(keptOrder)};
     return true;
 }
 
@@ -593,9 +615,17 @@ struct Writer::State {
                     for (const auto& record : records) batch += PaddedJournalBytes(sizeof(JournalRecordHeader) + record.payload.size());
                     const auto maximum = MaxBytes();
                     if (!error && size + batch > maximum && size >= compactedAt + maximum / 4u) {
-                        static_cast<void>(Compact(path, ShaderRecompiler::ShaderDiskCache::SourceVersion(), KeptVersions()));
+                        const auto current = ShaderRecompiler::ShaderDiskCache::SourceVersion();
+                        std::optional<std::vector<std::uint64_t>> known;
+                        {
+                            std::lock_guard stateLock(fileStatesMutex());
+                            if (const auto found = fileStates().find(path); found != fileStates().end()) known = found->second.versionOrder;
+                        }
+                        // The versions this process already read from the file tell whether a
+                        // compaction would drop one; without them, Compact reads the file once.
+                        if (!known.has_value() || dropsVersions(*known, current, KeptVersions())) static_cast<void>(Compact(path, current, KeptVersions()));
                         compactedAt = std::filesystem::exists(path, error) ? std::filesystem::file_size(path, error) : 0u;
-                        if (error) compactedAt = size;
+                        if (error || compactedAt == 0u) compactedAt = size;
                     }
                     if (Append(path, records)) written.fetch_add(records.size(), std::memory_order_relaxed);
                     else if (failures.fetch_add(1, std::memory_order_relaxed) < 4) std::fprintf(stderr, "[prewarm] cannot write %s\n", path.string().c_str());

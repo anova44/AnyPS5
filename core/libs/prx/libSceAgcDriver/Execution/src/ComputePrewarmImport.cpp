@@ -52,6 +52,7 @@ struct SpecializedEntry {
 struct VariantEntry {
     ProgramKey key;
     std::uint32_t waveSize = 0;
+    std::uint64_t address = 0;
     ShaderRecompiler::ShaderDiskCache::VariantKeyFields fields;
 };
 
@@ -155,6 +156,12 @@ std::optional<ImportSummary> ImportVersionFolder(const std::filesystem::path& fo
         VariantEntry variant;
         variant.key = *key;
         variant.waveSize = static_cast<std::uint32_t>(fields->request[4]);
+        // The program is rebuilt at the code address its entry carries, so the entries the
+        // precompile writes from it name the program the title translated.
+        // An entry whose fields after its SPIR-V do not decode under this build takes its plan's
+        // address, as the title compiled a program's variants from the program its plan was built from.
+        if (const auto info = ShaderRecompiler::ShaderDiskCache::ReadForeignVariantInfo(path)) variant.address = info->shaderHash;
+        else if (const auto planKey = ShaderRecompiler::ShaderDiskCache::PlanKeyOfVariantKey(header->key)) variant.address = ShaderRecompiler::ShaderDiskCache::ForeignPlanAddress(folder / ShaderRecompiler::ShaderDiskCache::EntryName(*planKey)).value_or(0u);
         variant.fields = std::move(*fields);
         variantsByBase[*base].push_back(variants.size());
         variants.push_back(std::move(variant));
@@ -205,8 +212,8 @@ std::optional<ImportSummary> ImportVersionFolder(const std::filesystem::path& fo
     std::set<ProgramKey> requested;
     for (const auto& variant : variants) {
         if (!programs.contains(variant.key) || requested.contains(variant.key)) continue;
-        const auto* target = variant.waveSize == 32u ? computeTarget32 : computeTarget64;
-        const auto parsed = target != nullptr ? ShaderRecompiler::RecompileCacheKey::ParseCompute(variant.fields.request, variant.fields.code, *target, variant.fields.layout) : nullptr;
+        const ShaderRecompiler::RequestTargets targets{nullptr, computeTarget32, computeTarget64};
+        const auto parsed = variant.address != 0u ? ShaderRecompiler::RecompileCacheKey::ParseRequest(variant.fields.request, variant.fields.code, variant.address, targets, variant.fields.layout, variant.fields.format) : nullptr;
         if (parsed == nullptr) {
             ++summary.programsUnparsed;
             continue;

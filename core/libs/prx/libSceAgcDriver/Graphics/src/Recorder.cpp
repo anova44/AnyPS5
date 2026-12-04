@@ -738,6 +738,12 @@ bool ThreadSnapshotOverlaps(std::uint64_t address, std::size_t bytes) {
 
 struct ClearAccessesTag {};
 using ClearAccesses = HostThreadSlot<std::uint64_t, ClearAccessesTag>;
+struct HookActionsTag {};
+using HookActions = HostThreadSlot<std::uint64_t, HookActionsTag>;
+
+void noteHookAction() {
+    HookActions::Set(HookActions::Get() + 1);
+}
 
 bool ClearAccess(std::uint64_t address, std::size_t bytes) {
     return StorageTexture::PendingClearOnThread(address, bytes) && LiveUnitsClear(address, bytes) && !ThreadSnapshotOverlaps(address, bytes);
@@ -1101,7 +1107,7 @@ void FlushForAccess(std::uint64_t address, std::size_t bytes) {
     // would reap nested in the reap in progress, landing later batches' write-backs before the
     // rest of this one's, and this queue's queued label follows every batch of its own in flight
     // anyway, so the write-back landing first is the order the hardware gives.
-    static_cast<void>(Recorder::RecordQueuedLabelsOver(address, bytes));
+    if (Recorder::RecordQueuedLabelsOver(address, bytes)) noteHookAction();
     if (HookClearAccess() && HookSnapshotEnabled() && !HookFlushCpuBlocks() && ClearAccess(address, bytes) && !(GuestMemory::CurrentReadSite() == GuestMemory::ReadSite::HostWrite && AnyPublishInProgress())) {
         ClearAccesses::Set(ClearAccesses::Get() + 1);
         return;
@@ -1111,6 +1117,7 @@ void FlushForAccess(std::uint64_t address, std::size_t bytes) {
         GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Hook);
         std::lock_guard gpu(GuestMemory::GpuMutex());
         if (auto* recorder = Recorder::Active(); recorder != nullptr && recorder->PendingWriteOverlaps(address, bytes)) {
+            noteHookAction();
             const HookSyncScope attribution(*recorder, address, bytes);
             Recorder::CountSync(1);
             // The wait runs without the mutex when this acquisition is the outermost one (a stage-A
@@ -1134,13 +1141,15 @@ void FlushForAccess(std::uint64_t address, std::size_t bytes) {
     std::size_t images = 0, evicted = 0;
     const bool deferred = StorageTexture::DeferToMirror(address, bytes);
     const bool kept = !deferred && !HookFlushCpuBlocks() && StorageTexture::AccessKeptByCpu(address, bytes, &images, &evicted);
-    if (deferred || kept || (images == 0 && !HookFlushCpuBlocks())) {
+    const bool flushing = !(deferred || kept || (images == 0 && !HookFlushCpuBlocks()));
+    if (!flushing) {
         stored = StorageTexture::WaitForFlushing(address, bytes);
         published = StorageTexture::PublishShadowsOnly(address, bytes, scope, "memory access", waited);
         if (kept && HookSyncProfiled()) CountRecordedStoreSkip(RecordedStoreKey(), evicted);
     } else {
         stored = StorageTexture::FlushPending(address, bytes, nullptr, "memory access", scope, &published, waited);
     }
+    if (deferred || kept || flushing || stored || published) noteHookAction();
     const bool publishInProgress = site == GuestMemory::ReadSite::HostWrite && AnyPublishInProgress();
     if (stored || published || publishInProgress || (completionDepth() == 0 && SnapshotOverlaps(address, bytes))) {
         // Stores into imported memory were only recorded; the CPU is about to read them. The wait
@@ -1152,6 +1161,7 @@ void FlushForAccess(std::uint64_t address, std::size_t bytes) {
         GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Hook);
         std::lock_guard gpu(GuestMemory::GpuMutex());
         if (auto* recorder = Recorder::Active(); recorder != nullptr) {
+            noteHookAction();
             const RecordedStoreSyncScope attribution(*recorder, address, bytes, classification, stored, HookSyncProfiled() ? RecordedStoreKey() : HookSyncKey{});
             Recorder::CountSync(2);
             if (HookFullSync() || completionDepth() != 0) recorder->Sync();
@@ -2126,6 +2136,34 @@ bool Recorder::SnapshotWriteOverlaps(std::uint64_t address, std::size_t bytes) {
 
 std::shared_ptr<const Recorder::WriteRanges> Recorder::PendingWriteSnapshot() {
     return pendingWrites.load(std::memory_order_acquire);
+}
+
+std::shared_ptr<const Recorder::WriteRanges> Recorder::PendingWriteCover() const {
+    if (published != nullptr) return published;
+    auto ranges = std::make_shared<WriteRanges>();
+    PendingWriteRanges(*ranges);
+    std::sort(ranges->begin(), ranges->end());
+    std::size_t out = 0;
+    for (const auto& [begin, end] : *ranges) {
+        if (out != 0 && begin <= (*ranges)[out - 1].second) (*ranges)[out - 1].second = std::max((*ranges)[out - 1].second, end);
+        else (*ranges)[out++] = {begin, end};
+    }
+    ranges->resize(out);
+    return ranges;
+}
+
+bool Recorder::DefaultFlushHook() {
+    const auto hook = GuestMemory::CurrentFlushHook();
+    return (hook == nullptr || hook == &FlushForAccess) && HookClearAccess() && HookSnapshotEnabled() && !HookFlushCpuBlocks();
+}
+
+std::span<const std::pair<std::uint64_t, std::uint64_t>> Recorder::ThreadQueuedLabelRanges() {
+    if (!QueuedLabelsOnThread::Get()) return {};
+    return QueuedLabelRanges();
+}
+
+std::uint64_t Recorder::ThreadHookActions() {
+    return HookActions::Get();
 }
 
 bool Recorder::SnapshotOverlaps(const WriteRanges* snapshot, std::uint64_t address, std::size_t bytes) {
@@ -5654,8 +5692,11 @@ bool Recorder::syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int
         if (std::chrono::steady_clock::now() - stats.lastReport > std::chrono::seconds(10)) ReportSyncWaits(stats);
     }
     if (trace) {
+        static std::atomic<std::int64_t> window{-1};
         static std::atomic<int> lines{0};
-        if (lines.fetch_add(1) < 600) {
+        const auto now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count() / 10;
+        if (auto current = window.load(std::memory_order_relaxed); current < now && window.compare_exchange_strong(current, now, std::memory_order_relaxed)) lines.store(0, std::memory_order_relaxed);
+        if (lines.fetch_add(1, std::memory_order_relaxed) < 60) {
             const auto packet = GuestMemory::CurrentPacket();
             std::fprintf(stderr, "[capsync] sync q0x%x %s %s 0x%llx+0x%llx: target %llu (newest %llu), %zu batches up to it (%zu unsignaled at the start), target noted %zu ranges, hit 0x%llx+0x%llx, GPU wait %.1f ms\n", packet.queue, PacketName(packet.opcode).c_str(), GuestMemory::ReadSiteName(readSite), static_cast<unsigned long long>(address), static_cast<unsigned long long>(end - address), static_cast<unsigned long long>(targetSerial), static_cast<unsigned long long>(newestSerial), batchesToTarget, unsignaledAtStart, targetRanges, static_cast<unsigned long long>(hit.first), static_cast<unsigned long long>(hit.second - hit.first), ms);
         }

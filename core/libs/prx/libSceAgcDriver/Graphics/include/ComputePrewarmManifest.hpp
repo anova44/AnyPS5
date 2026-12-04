@@ -134,6 +134,8 @@ struct Contents {
 
 [[nodiscard]] Contents Read(const std::filesystem::path& path, bool withRequests = true);
 bool Append(const std::filesystem::path& path, std::span<const Record> records);
+// Rewrites the file with the current version and the newest `keepVersions` others; false when it
+// would keep every version (the file is then neither rewritten nor changed) or cannot.
 bool Compact(const std::filesystem::path& path, std::uint64_t currentVersion, std::uint32_t keepVersions);
 [[nodiscard]] std::uint64_t MaxBytes();
 [[nodiscard]] std::uint32_t KeptVersions();
