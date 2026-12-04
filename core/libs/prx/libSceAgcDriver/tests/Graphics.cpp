@@ -11639,6 +11639,7 @@ void copiedWriterIndirectOverlapTests() {
 
         auto copiedWriters = DrawCopiedWriters();
         copiedWriters->push_back(writer);
+        PublishCopiedWriters(*copiedWriters);
 
         const auto overlapsMain = [&](const auto& w) { return w->WritesOverlap(directAddress, 16); };
         const auto overlapsPR = [&](const auto& w) { return w->CopiedWritesOverlap(directAddress, 16); };
@@ -11652,8 +11653,34 @@ void copiedWriterIndirectOverlapTests() {
         const auto copiedOverlapsPR = [&](const auto& w) { return w->CopiedWritesOverlap(copiedAddress, 16); };
         Require(std::any_of(copiedWriters->begin(), copiedWriters->end(), copiedOverlapsPR), "PR's check must flag an overlap over copied arguments");
 
+        const bool lockFreeOff = RuntimeSwitches::Set(RuntimeSwitch::NoLockFreeDrawRecords);
+        const bool verifyOn = RuntimeSwitches::Set(RuntimeSwitch::VerifyDrawRecords);
+        RuntimeSwitches::Assign(RuntimeSwitch::NoLockFreeDrawRecords, false);
+        RuntimeSwitches::Assign(RuntimeSwitch::VerifyDrawRecords, false);
+        Require(IndirectRecordsPending(context, copiedAddress, 16), "a published copied writer did not keep the indirect records over its write pending");
+        Require(!IndirectRecordsPending(context, directAddress, 16), "a direct write kept indirect records pending");
+        {
+            std::atomic<bool> held{false}, done{false}, released{false};
+            std::thread holder([&] {
+                std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                held.store(true);
+                for (int wait = 0; wait < 500 && !done.load(); ++wait) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                released.store(true);
+            });
+            while (!held.load()) std::this_thread::yield();
+            const bool pending = IndirectRecordsPending(context, copiedAddress + (std::uint64_t{1} << 30), 16);
+            const bool answeredWhileHeld = !released.load();
+            done.store(true);
+            holder.join();
+            Require(!pending && answeredWhileHeld, "indirect records no copied writer overlaps waited for the GPU lock");
+        }
+        RuntimeSwitches::Assign(RuntimeSwitch::NoLockFreeDrawRecords, lockFreeOff);
+        RuntimeSwitches::Assign(RuntimeSwitch::VerifyDrawRecords, verifyOn);
+
         copiedWriters->erase(std::remove(copiedWriters->begin(), copiedWriters->end(), writer), copiedWriters->end());
         writer->WriteBack();
+        PublishCopiedWriters(*copiedWriters);
+        Require(!IndirectRecordsPending(context, copiedAddress, 16), "a retired copied writer kept indirect records pending");
     }
 
     {

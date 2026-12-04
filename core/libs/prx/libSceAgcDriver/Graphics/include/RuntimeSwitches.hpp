@@ -41,6 +41,8 @@ enum class RuntimeSwitch : std::size_t {
     NoSnapshotDigest,
     NoHeapRunBatch,
     VerifyHeapRunBatch,
+    NoLockFreeDrawRecords,
+    VerifyDrawRecords,
     Count,
 };
 

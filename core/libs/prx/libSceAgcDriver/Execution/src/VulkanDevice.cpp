@@ -1407,6 +1407,7 @@ struct VulkanDevice::State {
             // Every ShaderResources (kept by the recorder or the resource cache) is gone now, so the
             // sets and samplers they borrowed can go.
             copiedWriters->clear();
+            Graphics::PublishCopiedWriters(*copiedWriters);
             resourceCache.Clear();
             Graphics::ClearRetainedSpaces(device);
             Graphics::ClearCachedTextures(device);
@@ -7315,11 +7316,18 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
             // Delisted before the write-back: one that fails must not keep indirect dispatches on the CPU.
             writers->erase(std::remove(writers->begin(), writers->end(), kept), writers->end());
             kept->WriteBackBuffers();
+            Graphics::PublishCopiedWriters(*writers);
             if (htileClear.has_value()) Graphics::CompleteHtileDepthClear(*htileDispatch, htileClear->first, htileClear->second);
         });
-        recorder.OnDiscard([kept, writers] { writers->erase(std::remove(writers->begin(), writers->end(), kept), writers->end()); });
+        recorder.OnDiscard([kept, writers] {
+            writers->erase(std::remove(writers->begin(), writers->end(), kept), writers->end());
+            Graphics::PublishCopiedWriters(*writers);
+        });
         // Listed after the registration: a throw there leaves nothing that would pin the CPU path forever.
-        if (resources.HasCopiedWrites()) writers->push_back(kept);
+        if (resources.HasCopiedWrites()) {
+            writers->push_back(kept);
+            Graphics::PublishCopiedWriters(*writers);
+        }
     }
     recordStep(PhaseRecordCompletion);
 }

@@ -31,6 +31,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileCounter.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
+#include "prx/libc/include/general/AtomicSharedPtr.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ThreadScratch.hpp"
 #include "ThreadOwned.hpp"
 #include "prx/libc/include/General.hpp"
@@ -1419,6 +1420,88 @@ std::shared_ptr<std::vector<std::shared_ptr<ShaderResources>>> DrawCopiedWriters
     return *writers;
 }
 
+namespace {
+
+using CopiedRanges = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+
+struct CopiedWriterRanges {
+    AgcDriver::Mutex mutex;
+    std::map<const void*, CopiedRanges> lists;
+    AtomicSharedPtr<const CopiedRanges> published;
+    const std::shared_ptr<const CopiedRanges> everything = std::make_shared<const CopiedRanges>(CopiedRanges{{0, std::numeric_limits<std::uint64_t>::max()}});
+    bool failed = false;
+};
+
+CopiedWriterRanges& CopiedWriterRegistry() {
+    static auto* const registry = new CopiedWriterRanges();
+    return *registry;
+}
+
+bool CopiedRangesOverlap(const CopiedRanges* ranges, std::uint64_t address, std::size_t bytes) {
+    if (ranges == nullptr || ranges->empty()) return false;
+    const auto it = std::partition_point(ranges->begin(), ranges->end(), [&](const auto& range) { return range.second <= address; });
+    return it != ranges->end() && it->first < address + bytes;
+}
+
+struct DrawRecordCounts {
+    std::atomic<std::uint64_t> unlocked{0};
+    std::atomic<std::uint64_t> locked{0};
+    std::atomic<std::uint64_t> verified{0};
+    std::atomic<std::uint64_t> races{0};
+    std::atomic<std::int64_t> window{-1};
+};
+
+DrawRecordCounts& DrawRecordCounters() {
+    static DrawRecordCounts counts;
+    return counts;
+}
+
+void reportDrawRecords() {
+    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    if (!profile) return;
+    auto& counts = DrawRecordCounters();
+    const auto now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count() / 10;
+    auto current = counts.window.load(std::memory_order_relaxed);
+    if (current == now || !counts.window.compare_exchange_strong(current, now, std::memory_order_relaxed)) return;
+    const auto unlocked = counts.unlocked.exchange(0, std::memory_order_relaxed);
+    const auto locked = counts.locked.exchange(0, std::memory_order_relaxed);
+    const auto verified = counts.verified.exchange(0, std::memory_order_relaxed);
+    const auto races = counts.races.exchange(0, std::memory_order_relaxed);
+    if (current < 0) return;
+    AgcDriver::ProfilePrint_nid_no_patch("[draw-records] indirect record checks (%lld s): %llu answered without the GPU lock, %llu took it (a copied writer's range overlaps, or the switch is set); verified %llu, %llu races\n", static_cast<long long>((now - current) * 10), static_cast<unsigned long long>(unlocked), static_cast<unsigned long long>(locked), static_cast<unsigned long long>(verified), static_cast<unsigned long long>(races));
+}
+
+}
+
+void PublishCopiedWriters(const std::vector<std::shared_ptr<ShaderResources>>& writers) {
+    auto& registry = CopiedWriterRegistry();
+    std::lock_guard lock(registry.mutex);
+    if (registry.failed) return;
+    try {
+        CopiedRanges ranges;
+        for (const auto& writer : writers) {
+            const auto& writes = writer->GpuWrites();
+            ranges.insert(ranges.end(), writes.begin(), writes.end());
+        }
+        if (ranges.empty()) registry.lists.erase(&writers);
+        else registry.lists[&writers] = std::move(ranges);
+        auto merged = std::make_shared<CopiedRanges>();
+        for (const auto& [list, own] : registry.lists) merged->insert(merged->end(), own.begin(), own.end());
+        std::sort(merged->begin(), merged->end());
+        std::size_t out = 0;
+        for (const auto& [begin, end] : *merged) {
+            if (out != 0 && begin <= (*merged)[out - 1].second) (*merged)[out - 1].second = std::max((*merged)[out - 1].second, end);
+            else (*merged)[out++] = {begin, end};
+        }
+        merged->resize(out);
+        registry.published.store(std::move(merged), std::memory_order_release);
+    } catch (...) {
+        registry.failed = true;
+        registry.published.store(registry.everything, std::memory_order_release);
+        throw;
+    }
+}
+
 const char* IndirectDrawPathName(IndirectDrawPath path) {
     return IndirectDrawPathNames[static_cast<std::size_t>(path)];
 }
@@ -1481,12 +1564,42 @@ bool IndirectRecordsPending(const Context& context, std::uint64_t address, std::
     if (bytes == 0) return false;
     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> ranges{{{address, address + bytes}}};
     if (StorageTexture::AnyPendingOverlaps(ranges)) return true;
+    const auto overlaps = [&](const auto& writer) { return writer->CopiedWritesOverlap(address, bytes); };
+    const auto lockedAnswer = [&] {
+        if (context.copiedWriters != nullptr && std::any_of(context.copiedWriters->begin(), context.copiedWriters->end(), overlaps)) return true;
+        const auto drawWriters = DrawCopiedWriters();
+        return std::any_of(drawWriters->begin(), drawWriters->end(), overlaps);
+    };
+    auto& counts = DrawRecordCounters();
+    reportDrawRecords();
+    if (!RuntimeSwitches::Set(RuntimeSwitch::NoLockFreeDrawRecords)) {
+        auto& registry = CopiedWriterRegistry();
+        if (!CopiedRangesOverlap(registry.published.load(std::memory_order_acquire).get(), address, bytes)) {
+            thread_local std::uint64_t verifyCalls = 0;
+            if (!RuntimeSwitches::Set(RuntimeSwitch::VerifyDrawRecords) || verifyCalls++ % 16 != 0) {
+                counts.unlocked.fetch_add(1, std::memory_order_relaxed);
+                return false;
+            }
+            GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::DrawRecords);
+            std::lock_guard lock(GuestMemory::GpuMutex());
+            counts.verified.fetch_add(1, std::memory_order_relaxed);
+            if (!lockedAnswer()) {
+                counts.unlocked.fetch_add(1, std::memory_order_relaxed);
+                return false;
+            }
+            if (CopiedRangesOverlap(registry.published.load(std::memory_order_acquire).get(), address, bytes)) {
+                counts.races.fetch_add(1, std::memory_order_relaxed);
+                return true;
+            }
+            char message[256];
+            std::snprintf(message, sizeof(message), "APS5_VERIFY_DRAW_RECORDS: a copied writer's pending write overlaps indirect records at 0x%llx+0x%zx, but its range was not published", static_cast<unsigned long long>(address), bytes);
+            throw std::runtime_error(message);
+        }
+    }
+    counts.locked.fetch_add(1, std::memory_order_relaxed);
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::DrawRecords);
     std::lock_guard lock(GuestMemory::GpuMutex());
-    const auto overlaps = [&](const auto& writer) { return writer->CopiedWritesOverlap(address, bytes); };
-    if (context.copiedWriters != nullptr && std::any_of(context.copiedWriters->begin(), context.copiedWriters->end(), overlaps)) return true;
-    const auto drawWriters = DrawCopiedWriters();
-    return std::any_of(drawWriters->begin(), drawWriters->end(), overlaps);
+    return lockedAnswer();
 }
 
 std::uint64_t EmptyIndirectDrawCount() {
@@ -3005,9 +3118,14 @@ void keepRecordedDraw(Recorder& recorder, const std::shared_ptr<ShaderResources>
         recorder.OnComplete([resources, writers] {
             writers->erase(std::remove(writers->begin(), writers->end(), resources), writers->end());
             resources->WriteBackBuffers();
+            PublishCopiedWriters(*writers);
         });
-        recorder.OnDiscard([resources, writers] { writers->erase(std::remove(writers->begin(), writers->end(), resources), writers->end()); });
+        recorder.OnDiscard([resources, writers] {
+            writers->erase(std::remove(writers->begin(), writers->end(), resources), writers->end());
+            PublishCopiedWriters(*writers);
+        });
         writers->push_back(resources);
+        PublishCopiedWriters(*writers);
         GuestMemory::BreakProofs();
     } else if (completion) {
         if (use != nullptr) recorder.OnComplete([resources, use] { resources->CompleteDrawUse(*use); });
