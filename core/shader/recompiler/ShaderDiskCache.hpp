@@ -148,6 +148,21 @@ struct VariantKeyFields {
 [[nodiscard]] std::optional<VariantKeyFields> ParseVariantKey(std::span<const std::byte> key);
 [[nodiscard]] std::optional<SpirvContentHash> ForeignArtifactContent(std::span<const std::byte> payload);
 
+// The resource plan key of the program a variant key of any readable format belongs to: the
+// variant key without its binding layout, marked as a plan's.
+[[nodiscard]] std::optional<std::vector<std::byte>> PlanKeyOfVariantKey(std::span<const std::byte> variantKey);
+// The code address a resource plan entry of any readable format carries.
+[[nodiscard]] std::optional<std::uint64_t> ForeignPlanAddress(const std::filesystem::path& file);
+
+struct ForeignVariantInfo {
+    std::uint64_t shaderHash = 0;
+    std::vector<VertexInput> vertexInputs;
+};
+// The code address and vertex inputs a variant entry of any readable format carries, read past its
+// SPIR-V without reading it. Null when the fields after the SPIR-V do not decode in this build's
+// layout of the entry's format.
+[[nodiscard]] std::optional<ForeignVariantInfo> ReadForeignVariantInfo(const std::filesystem::path& file);
+
 }
 
 #endif

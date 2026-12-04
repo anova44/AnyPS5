@@ -2560,4 +2560,85 @@ std::optional<SpirvContentHash> ForeignArtifactContent(std::span<const std::byte
     return spirv.ContentHash();
 }
 
+namespace {
+
+constexpr std::size_t KeyHeadBytes = sizeof(std::uint32_t) + sizeof(std::uint32_t) + sizeof(std::uint64_t) + sizeof(std::uint8_t);
+
+// The header of a foreign entry and a stream positioned at its payload.
+std::optional<std::pair<FileHeader, std::ifstream>> openForeignPayload(const std::filesystem::path& file, std::vector<std::byte>* key) {
+    std::error_code error;
+#ifdef _WIN32
+    const auto native = NativeCachePath_nid_no_patch(file, error);
+    if (error) return std::nullopt;
+#else
+    const auto& native = file;
+#endif
+    std::ifstream input(native, std::ios::binary);
+    if (!input) return std::nullopt;
+    FileHeader header{};
+    if (!input.read(reinterpret_cast<char*>(&header), sizeof(header))) return std::nullopt;
+    if (header.magic != FileMagic || !ReadableForeignFormat(header.format) || header.keyBytes > (std::uint64_t{1} << 30u)) return std::nullopt;
+    if (key != nullptr) {
+        key->resize(static_cast<std::size_t>(header.keyBytes));
+        if (!input.read(reinterpret_cast<char*>(key->data()), static_cast<std::streamsize>(key->size())) || HashBytes(*key) != header.keyHash) return std::nullopt;
+    }
+    input.seekg(static_cast<std::streamoff>(PayloadOffset(static_cast<std::size_t>(header.keyBytes))));
+    if (!input) return std::nullopt;
+    return std::pair{header, std::move(input)};
+}
+
+}
+
+std::optional<std::vector<std::byte>> PlanKeyOfVariantKey(std::span<const std::byte> variantKey) {
+    const auto fields = ParseVariantKey(variantKey);
+    if (!fields.has_value()) return std::nullopt;
+    const auto layoutStart = KeyHeadBytes + sizeof(std::uint64_t) + fields->request.size() * sizeof(std::uint64_t) + sizeof(std::uint64_t) + fields->code.size() * sizeof(std::uint32_t) + sizeof(std::uint32_t);
+    const auto layoutEnd = layoutStart + 4u * sizeof(std::uint32_t);
+    if (layoutEnd > variantKey.size()) return std::nullopt;
+    std::vector<std::byte> plan(variantKey.begin(), variantKey.begin() + KeyHeadBytes);
+    Writer writer(plan);
+    writer.Value(PlanEntryKind);
+    plan.insert(plan.end(), variantKey.begin() + KeyHeadBytes, variantKey.begin() + static_cast<std::ptrdiff_t>(layoutStart));
+    plan.insert(plan.end(), variantKey.begin() + static_cast<std::ptrdiff_t>(layoutEnd), variantKey.end());
+    return plan;
+}
+
+std::optional<std::uint64_t> ForeignPlanAddress(const std::filesystem::path& file) {
+    std::vector<std::byte> key;
+    auto opened = openForeignPayload(file, &key);
+    if (!opened.has_value()) return std::nullopt;
+    auto& [header, input] = *opened;
+    std::uint32_t kind = 0;
+    if (key.size() < KeyHeadBytes + sizeof(kind)) return std::nullopt;
+    std::memcpy(&kind, key.data() + KeyHeadBytes, sizeof(kind));
+    if (kind != PlanEntryKind || header.payloadBytes < sizeof(std::uint32_t) + sizeof(std::uint64_t)) return std::nullopt;
+    std::uint32_t stage = 0;
+    std::uint64_t address = 0;
+    if (!input.read(reinterpret_cast<char*>(&stage), sizeof(stage)) || !input.read(reinterpret_cast<char*>(&address), sizeof(address))) return std::nullopt;
+    return address;
+}
+
+std::optional<ForeignVariantInfo> ReadForeignVariantInfo(const std::filesystem::path& file) {
+    auto opened = openForeignPayload(file, nullptr);
+    if (!opened.has_value()) return std::nullopt;
+    auto& [header, input] = *opened;
+    std::uint32_t runtimeAbiVersion = 0;
+    std::uint64_t words = 0;
+    if (!input.read(reinterpret_cast<char*>(&runtimeAbiVersion), sizeof(runtimeAbiVersion)) || !input.read(reinterpret_cast<char*>(&words), sizeof(words))) return std::nullopt;
+    const auto module = sizeof(runtimeAbiVersion) + sizeof(words) + words * sizeof(std::uint32_t);
+    if (runtimeAbiVersion != RuntimeAbi::Version || words > header.payloadBytes || module > header.payloadBytes || header.payloadBytes - module > (std::uint64_t{1} << 28u)) return std::nullopt;
+    input.seekg(static_cast<std::streamoff>(words * sizeof(std::uint32_t)), std::ios::cur);
+    // The fields after the module, behind an empty module, decode as the whole payload would.
+    std::vector<std::byte> payload(sizeof(runtimeAbiVersion) + sizeof(std::uint64_t) + static_cast<std::size_t>(header.payloadBytes - module));
+    std::memcpy(payload.data(), &runtimeAbiVersion, sizeof(runtimeAbiVersion));
+    if (!input.read(reinterpret_cast<char*>(payload.data() + sizeof(runtimeAbiVersion) + sizeof(std::uint64_t)), static_cast<std::streamsize>(payload.size() - sizeof(runtimeAbiVersion) - sizeof(std::uint64_t)))) return std::nullopt;
+    Reader reader(payload);
+    CompiledVariant decoded;
+    decodeArtifact(reader, decoded.artifact, header.format);
+    decodeInfo(reader, decoded.info);
+    decodeAllocation(reader, decoded.bindings);
+    if (!reader.Done()) return std::nullopt;
+    return ForeignVariantInfo{decoded.info.shaderHash, std::move(decoded.artifact.vertexInputs)};
+}
+
 }

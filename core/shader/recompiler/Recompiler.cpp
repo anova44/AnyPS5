@@ -2526,6 +2526,7 @@ void observeTranslation(const RecompileRequest& request, std::span<const std::by
     event.entryAddress = variant.info.shaderHash;
     event.planAddress = source.planKey.empty() ? 0u : source.planShaderHash;
     event.variantId = variant.artifact.variantId;
+    event.spirvWords = variant.artifact.spirv.size();
     event.hit = hit;
     observer(event);
 }

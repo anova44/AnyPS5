@@ -307,6 +307,7 @@ function(add_shader_recompiler target runtimeTarget)
             RecompileCacheKey::HashCode
             RecompileCacheKey::ParseCompute
             RecompileCacheKey::ParseRequest
+            RecompileCacheKey::Build
             RecompileCacheKey::LayoutVersion
             SetTranslationObserver
             TranslateForCache
@@ -354,6 +355,10 @@ function(add_shader_recompiler target runtimeTarget)
             ShaderDiskCache::Flush
             ShaderDiskCache::RebuildsKey
             ShaderDiskCache::VersionlessKey
+            ShaderDiskCache::PlanKeyOfVariantKey
+            ShaderDiskCache::ForeignPlanAddress
+            ShaderDiskCache::ReadForeignVariantInfo
+            ShaderDiskCache::ReadEntryFile
             ShaderDiskCache::Totals
             ShaderDiskCache::Enabled
             ShaderDiskCache::EncodeResult

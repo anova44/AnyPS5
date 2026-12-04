@@ -1258,6 +1258,7 @@ struct TranslationEvent {
     // The resource plan's address in this process, 0 when plans are not kept on disk.
     std::uint64_t planAddress = 0;
     std::uint64_t variantId = 0;
+    std::uint64_t spirvWords = 0;
     bool hit = false;
 };
 using TranslationObserver = void (*)(const TranslationEvent&) noexcept;
