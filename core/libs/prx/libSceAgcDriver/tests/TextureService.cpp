@@ -531,6 +531,8 @@ public:
         return watched;
     }
     bool watched = false;
+    std::uint64_t OrderingPoint() override { return orderingPoint; }
+    std::uint64_t orderingPoint = 0;
     std::uint64_t Arms() {
         std::lock_guard lock(mutex);
         return arms;
@@ -2047,8 +2049,77 @@ void lateBindingRunTests(const Device& device) {
 
     const auto now = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
     const auto line = service.TakeLateBindingLine(now + options.lateLinePeriodNanoseconds + 1u);
-    Require(line.has_value() && line->ends_with("; entries dirtied from drained blocks by cause: trap run opened 5 (3 with no write over their own pages), pages written 1, texture released 0"), "the late-binding line does not end with the causes of its re-proves: " + line.value_or("no line"));
+    Require(line.has_value() && line->ends_with("; entries dirtied from drained blocks by cause: trap run opened 5 (3 with no write over their own pages), pages written 1, texture released 0; stamped entries proven after the serving thread's ordering point and held for the next 0"), "the late-binding line does not end with the causes of its re-proves: " + line.value_or("no line"));
     std::cout << "late binding: a write re-proves the entries of the trap run it opened, 3 of 5 here with no write over their own pages, and none beside the run\n";
+}
+
+void lateBindingOrderingTests(const Device& device) {
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    options.lateBinding = true;
+    options.lateLines = true;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, DistinctImages))};
+    service.Serve(served, recorder);
+    Require(service.Totals().snapshotEntries == DistinctImages, "one snapshot entry per surface was not armed");
+    const auto surface = [&](std::uint32_t image) { return fixture.resolver->Surface(image); };
+    const std::array<std::uint32_t, 4> texels{9u, 8u, 7u, 6u};
+    const auto stampedWrite = [&](std::uint32_t image, AgcDriver::Graphics::HeapNotice kind = AgcDriver::Graphics::HeapNotice::Cpu) {
+        fixture.memory->Touch(surface(image) + 32u, 16u);
+        TextureService::PushNotice(surface(image), surface(image) + TextureService::PageBytes, kind);
+    };
+    const auto reprovedBy = [&](const std::function<void()>& step) {
+        const auto before = service.Totals().reproved;
+        step();
+        return service.Totals().reproved - before;
+    };
+    const auto serve = [&] { service.Serve(served, recorder); };
+
+    fixture.memory->orderingPoint = 7u;
+    Require(reprovedBy([&] { stampedWrite(20u); serve(); }) == 1u, "a stamped write over an entry proven before the serving thread's ordering point was not re-proved by the next serve");
+    const auto beforeBurst = service.Totals();
+    const auto burstCommits = fixture.resolver->commits.load();
+    for (std::uint32_t write = 0; write < 5u; ++write) {
+        stampedWrite(20u);
+        serve();
+    }
+    const auto afterBurst = service.Totals();
+    Require(afterBurst.reproved == beforeBurst.reproved && fixture.resolver->commits.load() == burstCommits, "stamped writes racing the work of one ordering point re-proved an entry proven after that point at every serve: " + std::to_string(afterBurst.reproved - beforeBurst.reproved) + " re-proves for 5 writes");
+    Require(afterBurst.noticesDeferred - beforeBurst.noticesDeferred == 1u, "an entry held for the next ordering point was not counted once: " + std::to_string(afterBurst.noticesDeferred - beforeBurst.noticesDeferred));
+    Require(reprovedBy(serve) == 0u, "a quiet serve under the same ordering point re-proved a held entry");
+    fixture.memory->orderingPoint = 8u;
+    Require(reprovedBy(serve) == 1u, "the first serve after the next ordering point did not re-prove a held entry exactly once");
+    Require(reprovedBy(serve) == 0u, "a held entry was re-proved twice after one ordering point");
+
+    Require(reprovedBy([&] { stampedWrite(21u); serve(); }) == 1u, "a stamped write over an entry placed before any ordering point was held");
+    Require(reprovedBy([&] { Require(fixture.memory->TitleWrite(surface(21u) + 64u, texels), "a title write to an armed surface did not fire"); serve(); }) == 1u, "a trapped write over an entry proven after the ordering point was not re-proved by the next serve");
+    Require(reprovedBy([&] { stampedWrite(21u, AgcDriver::Graphics::HeapNotice::Driver); serve(); }) == 1u, "a driver store over an entry proven after the ordering point was not re-proved by the next serve");
+    Require(reprovedBy([&] { stampedWrite(21u, AgcDriver::Graphics::HeapNotice::Mapping); serve(); }) == 1u, "a mapping change over an entry proven after the ordering point was not re-proved by the next serve");
+
+    Require(reprovedBy([&] { stampedWrite(20u); serve(); }) == 0u, "a stamped write over an entry proven after the ordering point was not held");
+    Require(reprovedBy([&] { stampedWrite(20u, AgcDriver::Graphics::HeapNotice::Driver); serve(); }) == 1u, "a driver store over a held entry did not re-prove it at the next serve");
+    fixture.memory->orderingPoint = 9u;
+    Require(reprovedBy(serve) == 0u, "an entry re-proved while held was re-proved again at the next ordering point");
+
+    Require(reprovedBy([&] { stampedWrite(22u); serve(); }) == 1u, "a stamped write over an entry placed before any ordering point was held");
+    Require(reprovedBy([&] { stampedWrite(22u); serve(); }) == 0u, "a stamped write over an entry proven after the ordering point was not held");
+    Require(reprovedBy([&] { TextureService::NoteDeviceWrite(surface(22u), surface(22u) + TextureService::PageBytes, fixture.resolver->Owner(23u)); serve(); }) == 1u, "a GPU write over a held entry did not re-prove it at the next serve");
+
+    Require(reprovedBy([&] { stampedWrite(24u); serve(); }) == 1u, "a stamped write over an entry placed before any ordering point was held");
+    Require(reprovedBy([&] { stampedWrite(24u); serve(); }) == 0u, "a stamped write over an entry proven after the ordering point was not held");
+    Require(reprovedBy([&] { service.AfterPresentWait(recorder, 0u); }) == 1u, "a present under the same ordering point did not re-prove a held entry");
+
+    fixture.memory->orderingPoint = 0u;
+    Require(reprovedBy([&] { stampedWrite(25u); serve(); stampedWrite(25u); serve(); stampedWrite(25u); serve(); }) == 3u, "a thread with no ordering point did not re-prove a stamped entry at every serve");
+
+    const auto now = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+    const auto line = service.TakeLateBindingLine(now + options.lateLinePeriodNanoseconds + 1u);
+    Require(line.has_value() && line->ends_with("; stamped entries proven after the serving thread's ordering point and held for the next 4"), "the late-binding line does not end with the held entries: " + line.value_or("no line"));
+    std::cout << "late binding: an entry proven after the serving thread's ordering point is re-proved once at the next one for any number of stamped writes, and at once for a trapped write, a driver store, a GPU write, a mapping change, a present, or a thread with no ordering point\n";
 }
 
 void lateBindingLineTests(const Device& device) {
@@ -2122,6 +2193,7 @@ int main(int argc, char** argv) {
             lateBindingSweptTests(*device);
             lateBindingHandOverTests(*device);
             lateBindingRunTests(*device);
+            lateBindingOrderingTests(*device);
             lateBindingLineTests(*device);
             return 0;
         }

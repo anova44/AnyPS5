@@ -105,6 +105,10 @@ public:
         static_cast<void>(bytes);
         return false;
     }
+    // The calling thread's current ordering point for guest CPU writes: a proof begun while it is
+    // returned reflects every CPU write ordered before the work the thread is executing, and a CPU
+    // write found later under the same value raced that work. 0 when the thread has none.
+    virtual std::uint64_t OrderingPoint() { return 0; }
 };
 
 enum class HeapNotice : std::uint32_t { Title, Host, Cpu, Driver, Device, Release, Mapping, Shared, Count };
@@ -210,6 +214,7 @@ public:
         std::uint64_t dirtiedOpenedUnwritten = 0;
         std::uint64_t dirtiedWritten = 0;
         std::uint64_t dirtiedReleased = 0;
+        std::uint64_t noticesDeferred = 0;
     };
 
     TextureService(BindlessTable& table, std::shared_ptr<BindlessResolver> resolver, std::shared_ptr<BindlessMemory> memory, Options options);
@@ -289,6 +294,8 @@ private:
         Binding binding = Binding::Old;
         bool swept = false;
         bool dirty = false;
+        bool deferred = false;
+        std::uint64_t provenPoint = 0;
     };
     struct SlotRef {
         std::uint32_t slot = 0;
@@ -341,6 +348,7 @@ private:
     void countBinding(const Entry& entry, bool add);
     void rebind(const DeviceImageKeys::Key& key, Entry& entry);
     void drainNotices();
+    void releaseDeferred();
     void applyNotice(std::uint64_t begin, std::uint64_t end, HeapNotice kind, const void* image);
     void reproveDirty(Recorder& recorder, Lock& lock);
     void sweep(Lock& lock);
@@ -391,6 +399,8 @@ private:
     bool takingMisses = false;
     std::unordered_map<std::uint64_t, std::vector<const DeviceImageKeys::Key*>> byBlock;
     std::vector<DeviceImageKeys::Key> dirtyKeys;
+    std::vector<DeviceImageKeys::Key> deferredKeys;
+    std::uint64_t deferredPoint = 0;
     std::multimap<std::uint64_t, std::uint64_t> sweptSet;
     std::uint64_t lastSweepBumps = ~std::uint64_t{0};
     std::uint64_t lateLineAt = 0;

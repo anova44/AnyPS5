@@ -23,6 +23,7 @@ public:
     std::size_t Arm(std::uint64_t address, std::size_t bytes) override;
     bool Armed(std::uint64_t address, std::size_t bytes) override;
     bool Watched(std::uint64_t address, std::size_t bytes) override;
+    std::uint64_t OrderingPoint() override;
 };
 
 class DriverBindlessResolver final : public BindlessResolver {

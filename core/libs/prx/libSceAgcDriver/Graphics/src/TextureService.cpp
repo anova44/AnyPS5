@@ -39,6 +39,7 @@ constexpr std::uint64_t TopWords = SummaryWords / 64u;
 struct NoticeRegion {
     std::atomic<std::uint64_t> held[RegionWords];
     std::atomic<std::uint64_t> dirty[RegionWords];
+    std::atomic<std::uint64_t> ordered[RegionWords];
     std::atomic<std::uint64_t> summary[SummaryWords];
     std::atomic<std::uint64_t> top[TopWords];
 };
@@ -111,11 +112,16 @@ void HoldRange(std::uint64_t begin, std::uint64_t end) {
     });
 }
 
-bool MarkDirty(std::uint64_t begin, std::uint64_t end) {
+// `ordered` marks a notice whose write is ordered against the work being recorded (a trap, a driver or
+// GPU store, a release, a mapping change); a collect stamp of a guest CPU write is not. The ordered
+// bit is set before the dirty bit and taken after it, so a drain never sees an ordered notice's dirty
+// bit without its ordered bit.
+bool MarkDirty(std::uint64_t begin, std::uint64_t end, bool ordered) {
     bool marked = false;
     ForRegionWords(begin, end, [&](std::uint64_t index, NoticeRegion& region, std::uint64_t word, std::uint64_t mask) {
         const auto bits = region.held[word].load(std::memory_order_relaxed) & mask;
         if (bits == 0u) return true;
+        if (ordered) region.ordered[word].fetch_or(bits, std::memory_order_acq_rel);
         region.dirty[word].fetch_or(bits, std::memory_order_acq_rel);
         region.summary[word / 64u].fetch_or(std::uint64_t{1} << (word % 64u), std::memory_order_acq_rel);
         region.top[word / 4096u].fetch_or(std::uint64_t{1} << ((word / 64u) % 64u), std::memory_order_acq_rel);
@@ -138,7 +144,9 @@ void TakeDirtyBlocks(Visit&& visit) {
                     const auto summaryWord = topWord * 64u + static_cast<std::uint64_t>(std::countr_zero(tops));
                     for (auto words = region->summary[summaryWord].exchange(0u, std::memory_order_acq_rel); words != 0u; words &= words - 1u) {
                         const auto word = summaryWord * 64u + static_cast<std::uint64_t>(std::countr_zero(words));
-                        for (auto blocks = region->dirty[word].exchange(0u, std::memory_order_acq_rel); blocks != 0u; blocks &= blocks - 1u) visit(static_cast<std::uint64_t>(index) * RegionBlocks + word * 64u + static_cast<std::uint64_t>(std::countr_zero(blocks)));
+                        const auto dirty = region->dirty[word].exchange(0u, std::memory_order_acq_rel);
+                        const auto ordered = region->ordered[word].exchange(0u, std::memory_order_acq_rel);
+                        for (auto blocks = dirty | ordered; blocks != 0u; blocks &= blocks - 1u) visit(static_cast<std::uint64_t>(index) * RegionBlocks + word * 64u + static_cast<std::uint64_t>(std::countr_zero(blocks)), (ordered & blocks & (~blocks + 1u)) != 0u);
                     }
                 }
             }
@@ -151,12 +159,12 @@ std::atomic<std::uint64_t> reprovedTotal{0};
 void TrapSink(std::uintptr_t begin, std::uintptr_t end, unsigned reason) {
     if (!noticesRegistered.load(std::memory_order_acquire)) return;
     const auto kind = storingImage != nullptr ? HeapNotice::Driver : reason == GuestWriteWatch::GuestWriteTrapHost ? HeapNotice::Host : HeapNotice::Title;
-    if (MarkDirty(begin, end)) noticeCounts[static_cast<std::size_t>(kind)].fetch_add(1u, std::memory_order_relaxed);
+    if (MarkDirty(begin, end, true)) noticeCounts[static_cast<std::size_t>(kind)].fetch_add(1u, std::memory_order_relaxed);
 }
 
 void SharedSink(std::uintptr_t begin, std::uintptr_t end) {
     if (!noticesRegistered.load(std::memory_order_acquire)) return;
-    if (MarkDirty(begin, end)) noticeCounts[static_cast<std::size_t>(HeapNotice::Shared)].fetch_add(1u, std::memory_order_relaxed);
+    if (MarkDirty(begin, end, true)) noticeCounts[static_cast<std::size_t>(HeapNotice::Shared)].fetch_add(1u, std::memory_order_relaxed);
 }
 
 void StampSink(std::uint64_t address, std::uint64_t bytes, GuestMemory::WriteBumpSource source) {
@@ -337,7 +345,7 @@ void TextureService::PushNotice(std::uint64_t begin, std::uint64_t end, HeapNoti
         NoteDeviceWrite(begin, end, image);
         return;
     }
-    if (MarkDirty(begin, end)) noticeCounts[static_cast<std::size_t>(kind)].fetch_add(1u, std::memory_order_relaxed);
+    if (MarkDirty(begin, end, kind != HeapNotice::Cpu)) noticeCounts[static_cast<std::size_t>(kind)].fetch_add(1u, std::memory_order_relaxed);
 }
 
 std::uint64_t TextureService::ReprovedTotal() {
@@ -372,7 +380,7 @@ TextureService::TextureService(BindlessTable& table, std::shared_ptr<BindlessRes
         const TextureService* expected = nullptr;
         Require(noticeOwner.compare_exchange_strong(expected, this, std::memory_order_acq_rel), "only one late-binding texture service may run at a time: write notices go to one owner");
         noticesRegistered.store(true, std::memory_order_release);
-        TakeDirtyBlocks([](std::uint64_t) {});
+        TakeDirtyBlocks([](std::uint64_t, bool) {});
         {
             std::lock_guard lock(deviceNoticeMutex);
             deviceNotices.clear();
@@ -796,6 +804,7 @@ void TextureService::install(const DeviceImageKeys::Key& key, BindlessResolution
 }
 
 void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder, Lock& lock, const BindlessPrepared* early) {
+    const auto point = memory->OrderingPoint();
     lock.unlock();
     const auto started = std::chrono::steady_clock::now();
     BindlessPrepared prepared;
@@ -834,6 +843,7 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
         kept.perUse = fresh.perUse;
         kept.dcc = fresh.dcc;
         kept.follows = fresh.follows;
+        found->second.provenPoint = point;
         if (!kept.perUse && perUseKeys.erase(key) != 0u) ++perUseEpoch;
         else if (kept.perUse && perUseKeys.insert(key).second) ++perUseEpoch;
         rebind(found->first, found->second);
@@ -889,6 +899,7 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
     bool swept = false;
     const auto binding = classify(fresh, swept);
     found->second = Entry{value, std::move(fresh), lastUsed, binding, swept, false};
+    found->second.provenPoint = point;
     index(found->first, found->second);
     countBinding(found->second, true);
     ++surfaceEpoch;
@@ -1414,6 +1425,7 @@ void TextureService::Revalidate(Recorder& recorder) {
     checkMapping(recorder);
     if (options.lateBinding) {
         sweep(lock);
+        releaseDeferred();
         drainNotices();
         reproveDirty(recorder, lock);
     }
@@ -1598,6 +1610,7 @@ void TextureService::applyNotice(std::uint64_t begin, std::uint64_t end, HeapNot
                 ++totals.noticesFollowed;
                 continue;
             }
+            found->second.deferred = false;
             found->second.dirty = true;
             dirtyKeys.push_back(*key);
             ++totals.noticesDirtied;
@@ -1625,33 +1638,68 @@ const TextureService* TextureService::NoticeOwner() {
     return noticeOwner.load(std::memory_order_acquire);
 }
 
+void TextureService::releaseDeferred() {
+    for (const auto& key : std::exchange(deferredKeys, {})) {
+        auto found = entries.find(key);
+        if (found == entries.end() || !found->second.deferred) continue;
+        found->second.deferred = false;
+        if (found->second.dirty) continue;
+        found->second.dirty = true;
+        dirtyKeys.push_back(key);
+        ++totals.noticesDirtied;
+        if (options.lateLines) ++totals.dirtiedWritten;
+    }
+}
+
 void TextureService::drainNotices() {
     if (noticeOwner.load(std::memory_order_acquire) != this) return;
+    const auto point = memory->OrderingPoint();
+    if (point == 0u || point != deferredPoint) releaseDeferred();
     std::set<DeviceNotice> devices;
     {
         std::lock_guard lock(deviceNoticeMutex);
         devices.swap(deviceNotices);
     }
     for (const auto& notice : devices) applyNotice(notice.begin, notice.end, HeapNotice::Device, notice.image);
-    std::vector<std::uint64_t> blocks;
-    TakeDirtyBlocks([&](std::uint64_t block) { blocks.push_back(block); });
+    std::vector<std::pair<std::uint64_t, bool>> blocks;
+    TakeDirtyBlocks([&](std::uint64_t block, bool ordered) { blocks.emplace_back(block, ordered); });
     totals.dirtyBlocks += blocks.size();
-    for (const auto block : blocks) {
+    for (const auto& [block, ordered] : blocks) {
         const auto found = byBlock.find(block);
         if (found == byBlock.end()) continue;
         memory->Collect(block * NoticeBlockBytes, static_cast<std::size_t>(NoticeBlockBytes));
         for (const auto* key : found->second) {
             auto entry = entries.find(*key);
             if (entry == entries.end() || entry->second.dirty) continue;
+            if (entry->second.deferred) {
+                if (!ordered) continue;
+                entry->second.deferred = false;
+                entry->second.dirty = true;
+                dirtyKeys.push_back(*key);
+                ++totals.noticesDirtied;
+                if (options.lateLines) ++totals.dirtiedWritten;
+                continue;
+            }
             const auto& resolution = entry->second.resolution;
             const auto bytes = static_cast<std::size_t>(resolution.bytes);
             const bool noticed = entry->second.swept || memory->Armed(resolution.address, bytes);
-            if (noticed && memory->Unchanged(resolution.address, bytes, resolution.generation) && resolver->Current(resolution)) {
+            const bool current = resolver->Current(resolution);
+            if (noticed && memory->Unchanged(resolution.address, bytes, resolution.generation) && current) {
                 ++totals.noticesFiltered;
                 continue;
             }
+            // A collect stamp over an entry proven after this thread's ordering point is a CPU write that
+            // raced the work being recorded: the proof saw every write ordered before that work, so the
+            // entry waits for the next ordering point (or present) instead of every serve in between.
+            if (!ordered && noticed && current && point != 0u && entry->second.provenPoint == point) {
+                entry->second.deferred = true;
+                deferredKeys.push_back(*key);
+                deferredPoint = point;
+                ++totals.noticesDeferred;
+                continue;
+            }
             if (options.lateLines) {
-                if (!resolver->Current(resolution)) {
+                if (!current) {
                     ++totals.dirtiedReleased;
                 } else if (noticed) {
                     ++totals.dirtiedWritten;
@@ -1723,8 +1771,8 @@ std::optional<std::string> TextureService::TakeLateBindingLine(std::uint64_t now
     }
     const auto serves = now.serves - was.serves;
     char text[2048];
-    std::snprintf(text, sizeof(text), "[late-binding] %.1f s: entries follow %llu, snapshot %llu (%llu swept), old path %llu (%llu per-use, %llu in shared views, %llu other); notices %s; dirtied %llu, device writes followed %llu, dirty blocks drained %llu (%llu entries in them unchanged); re-proved %llu (%.1f ms); old-path checks %llu; arms %llu (%.1f ms), traps fired %llu (%.2f ms in the handler on the writing thread), host-opened pages %llu, armed pages %llu; sweeps %llu (%.1f ms); serve %.1f ms over %llu calls (%.3f ms each, max %.2f ms); presents without a wait %llu, misses repaired a present late %llu; entries dirtied from drained blocks by cause: trap run opened %llu (%llu with no write over their own pages), pages written %llu, texture released %llu",
-        seconds, static_cast<unsigned long long>(now.followEntries), static_cast<unsigned long long>(now.snapshotEntries), static_cast<unsigned long long>(now.sweptEntries), static_cast<unsigned long long>(now.oldEntries), static_cast<unsigned long long>(now.oldPerUse), static_cast<unsigned long long>(now.oldShared), static_cast<unsigned long long>(now.oldOther), notices.c_str(), delta(now.noticesDirtied, was.noticesDirtied), delta(now.noticesFollowed, was.noticesFollowed), delta(now.dirtyBlocks, was.dirtyBlocks), delta(now.noticesFiltered, was.noticesFiltered), delta(now.reproved, was.reproved), Milliseconds(now.reproveNanoseconds - was.reproveNanoseconds), delta(now.oldChecked, was.oldChecked), delta(now.armed, was.armed), Milliseconds(now.armNanoseconds - was.armNanoseconds), delta(trap[0], trapReported[0]), Milliseconds(trap[1] - std::min(trap[1], trapReported[1])), delta(trap[3], trapReported[3]), static_cast<unsigned long long>(trap[2]), delta(now.sweeps, was.sweeps), Milliseconds(now.sweepNanoseconds - was.sweepNanoseconds), Milliseconds(now.serveNanoseconds - was.serveNanoseconds), static_cast<unsigned long long>(serves), serves == 0u ? 0.0 : Milliseconds(now.serveNanoseconds - was.serveNanoseconds) / static_cast<double>(serves), Milliseconds(now.maxServeNanoseconds), delta(now.unwaitedPresents, was.unwaitedPresents), delta(ring.lateMisses, lateMissesReported), delta(now.dirtiedOpened, was.dirtiedOpened), delta(now.dirtiedOpenedUnwritten, was.dirtiedOpenedUnwritten), delta(now.dirtiedWritten, was.dirtiedWritten), delta(now.dirtiedReleased, was.dirtiedReleased));
+    std::snprintf(text, sizeof(text), "[late-binding] %.1f s: entries follow %llu, snapshot %llu (%llu swept), old path %llu (%llu per-use, %llu in shared views, %llu other); notices %s; dirtied %llu, device writes followed %llu, dirty blocks drained %llu (%llu entries in them unchanged); re-proved %llu (%.1f ms); old-path checks %llu; arms %llu (%.1f ms), traps fired %llu (%.2f ms in the handler on the writing thread), host-opened pages %llu, armed pages %llu; sweeps %llu (%.1f ms); serve %.1f ms over %llu calls (%.3f ms each, max %.2f ms); presents without a wait %llu, misses repaired a present late %llu; entries dirtied from drained blocks by cause: trap run opened %llu (%llu with no write over their own pages), pages written %llu, texture released %llu; stamped entries proven after the serving thread's ordering point and held for the next %llu",
+        seconds, static_cast<unsigned long long>(now.followEntries), static_cast<unsigned long long>(now.snapshotEntries), static_cast<unsigned long long>(now.sweptEntries), static_cast<unsigned long long>(now.oldEntries), static_cast<unsigned long long>(now.oldPerUse), static_cast<unsigned long long>(now.oldShared), static_cast<unsigned long long>(now.oldOther), notices.c_str(), delta(now.noticesDirtied, was.noticesDirtied), delta(now.noticesFollowed, was.noticesFollowed), delta(now.dirtyBlocks, was.dirtyBlocks), delta(now.noticesFiltered, was.noticesFiltered), delta(now.reproved, was.reproved), Milliseconds(now.reproveNanoseconds - was.reproveNanoseconds), delta(now.oldChecked, was.oldChecked), delta(now.armed, was.armed), Milliseconds(now.armNanoseconds - was.armNanoseconds), delta(trap[0], trapReported[0]), Milliseconds(trap[1] - std::min(trap[1], trapReported[1])), delta(trap[3], trapReported[3]), static_cast<unsigned long long>(trap[2]), delta(now.sweeps, was.sweeps), Milliseconds(now.sweepNanoseconds - was.sweepNanoseconds), Milliseconds(now.serveNanoseconds - was.serveNanoseconds), static_cast<unsigned long long>(serves), serves == 0u ? 0.0 : Milliseconds(now.serveNanoseconds - was.serveNanoseconds) / static_cast<double>(serves), Milliseconds(now.maxServeNanoseconds), delta(now.unwaitedPresents, was.unwaitedPresents), delta(ring.lateMisses, lateMissesReported), delta(now.dirtiedOpened, was.dirtiedOpened), delta(now.dirtiedOpenedUnwritten, was.dirtiedOpenedUnwritten), delta(now.dirtiedWritten, was.dirtiedWritten), delta(now.dirtiedReleased, was.dirtiedReleased), delta(now.noticesDeferred, was.noticesDeferred));
     lateReported = now;
     trapReported = trap;
     lateMissesReported = ring.lateMisses;

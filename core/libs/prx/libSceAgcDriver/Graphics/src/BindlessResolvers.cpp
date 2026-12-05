@@ -129,6 +129,10 @@ bool GuestBindlessMemory::Watched(std::uint64_t address, std::size_t bytes) {
     return GuestMemory::Watched(address, bytes);
 }
 
+std::uint64_t GuestBindlessMemory::OrderingPoint() {
+    return GuestMemory::CollectEpoch();
+}
+
 DriverBindlessResolver::DriverBindlessResolver(const Context& context, InterfaceLookup lookup) : context(context), lookup(lookup != nullptr ? std::move(lookup) : InterfaceLookup(&ShaderRecompiler::ResourceMaterializer::FindBindlessInterface)) {
 }
 
