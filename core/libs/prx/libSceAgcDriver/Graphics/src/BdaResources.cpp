@@ -184,6 +184,8 @@ void dropChunk(FaultArena& arena, const std::shared_ptr<BdaFaultChunk>& chunk, s
 
 }
 
+BdaResources::BdaResources(bool reportOnly) : reportOnly(reportOnly) {}
+
 BdaResources::BdaResources(const Context& context, bool reportOnly) : reportOnly(reportOnly) {
     static_assert(std::endian::native == std::endian::little);
     Require(ShaderRecompiler::BdaAbi::FaultBufferBytes <= context.limits.maxStorageBufferRange, "BDA fault buffer exceeds storage buffer range limit");
@@ -276,7 +278,8 @@ bool BdaResources::TakeFaultSlot(const Context& context) {
         }
     }
     std::shared_ptr<BdaFaultChunk> chunk;
-    if (source != arena.chunks.rend()) {
+    const bool created = source == arena.chunks.rend();
+    if (!created) {
         chunk = *source;
     } else {
         const auto stride = shared ? faultStride(context, slotBytes) : slotBytes;
@@ -289,6 +292,11 @@ bool BdaResources::TakeFaultSlot(const Context& context) {
         chunk->slots = static_cast<std::size_t>(slots);
         chunk->slotBytes = slotBytes;
         for (auto slot = slots; slot-- > 0;) chunk->free.push_back(slot * stride);
+        if (shared) arena.chunks.reserve(arena.chunks.size() + 1);
+    }
+    if (reclaimed) dropped.reserve(arena.chunks.size());
+    arena.holders.insert(this);
+    if (created) {
         if (shared) arena.chunks.push_back(chunk);
         arena.counts.slots += chunk->slots;
         ++arena.counts.chunks;
@@ -296,7 +304,6 @@ bool BdaResources::TakeFaultSlot(const Context& context) {
     faultOffset = chunk->free.back();
     chunk->free.pop_back();
     faultChunk = chunk;
-    arena.holders.insert(this);
     ++arena.counts.held;
     if (retake) ++arena.counts.retaken;
     bool spare = false;
@@ -322,7 +329,7 @@ std::uint32_t BdaResources::StorePageSlots() {
     return slots;
 }
 
-BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memory, bool reportOnly) : reportOnly(reportOnly) {
+BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memory, bool reportOnly) : BdaResources(reportOnly) {
     namespace Abi = ShaderRecompiler::BdaAbi;
     static_assert(std::endian::native == std::endian::little);
     Require(Abi::FaultBufferBytes <= context.limits.maxStorageBufferRange, "BDA fault buffer exceeds storage buffer range limit");

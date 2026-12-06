@@ -168,6 +168,63 @@ void snapshotTableTests(const Context& context, const BdaTestAccess& access) {
     ::operator delete(block, std::align_val_t{piece});
 }
 
+void failedBuildFaultSlotTests(const Context& context, const BdaTestAccess& access) {
+    constexpr std::size_t piece = 65536;
+    void* block = ::operator new(piece, std::align_val_t{piece});
+    std::memset(block, 0x5a, piece);
+    auto importing = context;
+    importing.hostImportAlignment = piece;
+    const auto change = [&](bool add) {
+        auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
+        if (add) GuestAllocations::GuestAllocationsAdd_nid_postfix(mutation, block, piece, true, true, true);
+        else GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, block);
+        GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);
+    };
+    change(true);
+    alignas(256) static std::array<std::byte, 1024> source{};
+    const auto address = reinterpret_cast<std::uint64_t>(source.data());
+    std::array<std::byte, 512> bytes{};
+    const auto prepare = [&](std::uint8_t fill, std::uint64_t shift) {
+        bytes.fill(static_cast<std::byte>(fill));
+        auto memory = std::make_unique<GuestBufferMemory>(importing);
+        memory->AcquireRegistered();
+        memory->AddSnapshot({address + shift, bytes});
+        memory->Upload(true);
+        return memory;
+    };
+    {
+        auto held = prepare(0xa1, 0);
+        auto holder = std::make_unique<BdaResources>(importing, *held);
+        auto starved = prepare(0xa2, 256);
+        auto without = importing;
+        without.bufferPool.reset();
+        const auto before = BdaResources::FaultSlots(importing.device);
+        Require(holder->HoldsFaultSlot() && before.slots > before.held, "the failed BDA build test has no free fault slot to take");
+        Require(starved->AddressStoreSpans().empty(), "the failed BDA build test allocates store pages before its table");
+        std::string failure;
+        const auto attempts = access.allocationAttempts();
+        access.limitMemory(0);
+        try {
+            BdaResources failing(without, *starved);
+        } catch (const std::exception& error) {
+            failure = error.what();
+        }
+        access.limitMemory(std::nullopt);
+        const auto after = BdaResources::FaultSlots(importing.device);
+        Require(failure.find("vkAllocateMemory buffer") != std::string::npos && access.allocationAttempts() != attempts, "a BDA build with no device memory did not fail at the allocation of its table: " + failure);
+        Require(after.held == before.held && after.slots == before.slots, "a BDA build that failed after it took a fault slot still holds it: " + std::to_string(after.held) + " held where " + std::to_string(before.held) + " were");
+        starved->WriteBack();
+        starved.reset();
+        held->WriteBack();
+        holder.reset();
+        held.reset();
+    }
+    ClearSnapshotCopies(importing.device);
+    ClearUploadCopies(importing.device);
+    change(false);
+    ::operator delete(block, std::align_val_t{piece});
+}
+
 void importCrossingTests(const Context& context, const BdaTestAccess& access) {
     constexpr std::size_t half = 65536;
     void* block = ::operator new(2 * half, std::align_val_t{half});
@@ -6020,6 +6077,7 @@ void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
     fixedReadOnlyRangeMirrorTests(context, access);
     addressTableKeyTests();
     snapshotTableTests(context, access);
+    failedBuildFaultSlotTests(context, access);
     importSpanTests(context);
     importRunGrowthTests(context);
     importRunReplacedTests(context);
